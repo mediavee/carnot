@@ -932,6 +932,7 @@ mod tests {
             effort: ReasoningEffort::High,
             cache_ttl: CacheTtl::Short,
             skip_tail_cache_write: false,
+            skip_conv_cache_writes: false,
             native_web: NativeWebConfig::default(),
             ephemeral_tail_notes: vec![],
         };
@@ -1015,6 +1016,7 @@ mod tests {
             effort: ReasoningEffort::Medium,
             cache_ttl: CacheTtl::Short,
             skip_tail_cache_write: false,
+            skip_conv_cache_writes: false,
             native_web: NativeWebConfig::default(),
             ephemeral_tail_notes: vec![],
         };

@@ -238,7 +238,11 @@ async fn async_main(cli: Cli, cwd: PathBuf) -> i32 {
             }
         };
         let timeout = Duration::from_millis(pending.registration.timeout_ms.max(1_000));
-        let bridge = Arc::new(HostRpcBridge::new(Arc::clone(&pending.stdout), timeout));
+        let tool_timeout = pending.registration.effective_tool_timeout();
+        let bridge = Arc::new(
+            HostRpcBridge::new(Arc::clone(&pending.stdout), timeout)
+                .with_tool_timeout(tool_timeout),
+        );
         let sys_append = pending.registration.system_prompt_append.clone();
         let host_mod: Arc<dyn carnot::Module> = Arc::new(HostRpcModule::from_registration(
             pending.registration.clone(),

@@ -90,6 +90,11 @@ pub struct ProviderRequest {
     /// up to the previous turn's boundary without paying a `1.25x`/`2.0x` cache-write surcharge
     /// on the discarded tail + compaction prompt.
     pub skip_tail_cache_write: bool,
+    /// When `true` (used by one-shot compaction calls when the rolling cache has already expired),
+    /// suppress conversation-level `cache_control` breakpoints (`BP3`/`BP4`, plus `BP2` when its
+    /// TTL matches the expired rolling tier) so throwaway compaction pays 1.0× input instead of
+    /// 1.25×/2.0× cache-write on a dead context while keeping `BP1` (`system[0]`) warm.
+    pub skip_conv_cache_writes: bool,
     /// Optional provider-native server-side web search & fetch configuration.
     pub native_web: NativeWebConfig,
     /// Ephemeral per-turn tail notes attached AFTER all provider prompt-cache breakpoints so

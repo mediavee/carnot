@@ -4047,3 +4047,70 @@ async fn e2e_bash_streams_live_tool_update_events_and_pty_roundtrip() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn e2e_resume_preserves_runtime_model_effort_cache_ttl_and_anthropic_prefix() {
+    let dir = std::env::temp_dir().join(format!("carnot-resume-e2e-{}", uuid::Uuid::new_v4()));
+    let sdir = dir.join("sessions");
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let faux1 = Arc::new(FauxProvider::new(vec![ScriptedTurn::text("turn 1 done")]));
+    let agent1 = CarnotBuilder::new(dir.clone())
+        .session_dir(sdir.clone())
+        .model("claude-opus-5-5")
+        .effort(carnot::ReasoningEffort::High)
+        .cache_ttl(carnot::CacheTtl::Hybrid)
+        .provider(Arc::clone(&faux1) as Arc<dyn carnot::Provider>)
+        .sandbox(false)
+        .build()
+        .expect("build 1");
+
+    // Mutate runtime effort & cache_ttl dynamically (as RPC hosts do) before running Turn 1.
+    agent1.set_effort(carnot::ReasoningEffort::Xhigh).await;
+    agent1.set_cache_ttl(carnot::CacheTtl::Long).await;
+    agent1.prompt("initial task").await.expect("p1");
+
+    let session_file = agent1.session_file().await.expect("session file");
+    let req_before = faux1.recorded_requests().pop().expect("req1");
+    drop(agent1);
+
+    // Resume WITHOUT explicit .model() / .effort() / .cache_ttl() overrides: CarnotBuilder must
+    // restore the persisted model, effort, and cache_ttl so Anthropic's wire prefix stays warm.
+    let faux2 = Arc::new(FauxProvider::new(vec![ScriptedTurn::text("turn 2 done")]));
+    let agent2 = CarnotBuilder::new(dir.clone())
+        .session_dir(sdir)
+        .resume_session(session_file)
+        .provider(Arc::clone(&faux2) as Arc<dyn carnot::Provider>)
+        .sandbox(false)
+        .build()
+        .expect("build resumed");
+
+    assert_eq!(agent2.current_model().await, "claude-opus-5-5");
+    assert_eq!(
+        agent2.current_effort().await,
+        carnot::ReasoningEffort::Xhigh
+    );
+    assert_eq!(agent2.current_cache_ttl().await, carnot::CacheTtl::Long);
+
+    agent2.prompt("follow-up after restart").await.expect("p2");
+    let req_after = faux2.recorded_requests().pop().expect("req2");
+
+    let anth = carnot::AnthropicProvider::new("test-key".into());
+    let body_before = anth.build_body(&req_before);
+    let body_after = anth.build_body(&req_after);
+    assert_eq!(body_before["model"], body_after["model"]);
+    assert_eq!(body_before["output_config"], body_after["output_config"]);
+    assert_eq!(body_before["system"], body_after["system"]);
+    assert_eq!(body_before["tools"], body_after["tools"]);
+    assert_eq!(
+        body_before["messages"][0], body_after["messages"][0],
+        "Turn-1 BP2 message must remain byte-identical across save+resume"
+    );
+    assert_eq!(
+        body_after.pointer("/messages/2/content/0/cache_control/ttl"),
+        Some(&json!("1h")),
+        "restored CacheTtl::Long must keep 1h rolling breakpoint after restart"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

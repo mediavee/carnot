@@ -12,7 +12,7 @@
 
 mod image;
 
-use carnot_core::{CarnotError, Message, Result, Role, ToolSpec, Usage};
+use carnot_core::{CacheTtl, CarnotError, Message, ReasoningEffort, Result, Role, ToolSpec, Usage};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -33,6 +33,10 @@ pub enum SessionEntry {
         cache_key_id: Option<String>,
         created_unix_ms: u64,
         model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<ReasoningEffort>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_ttl: Option<CacheTtl>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_root: Option<PathBuf>,
         static_system_prompt: String,
@@ -85,6 +89,17 @@ pub enum SessionEntry {
         id: String,
         kind: String,
         data: serde_json::Value,
+        timestamp_unix_ms: u64,
+    },
+    /// Persisted runtime model / effort / cache-TTL update so resuming a session preserves
+    /// exact wire parameters and prompt-cache retention across process restarts.
+    RuntimeConfig {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<ReasoningEffort>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_ttl: Option<CacheTtl>,
         timestamp_unix_ms: u64,
     },
 }
@@ -160,6 +175,71 @@ pub struct SessionHeaderSummary {
     pub created_unix_ms: u64,
 }
 
+/// Last persisted runtime model / effort / cache-TTL settings in a session JSONL file, used by
+/// `--resume` / `CarnotBuilder` to preserve exact provider wire parameters across restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRuntimeSnapshot {
+    pub model: String,
+    pub effort: Option<ReasoningEffort>,
+    pub cache_ttl: Option<CacheTtl>,
+}
+
+/// Scans a session JSONL file for its `Header` and any subsequent `RuntimeConfig` entries without
+/// deserializing message payloads, returning the effective `(model, effort, cache_ttl)` to restore.
+pub fn read_session_runtime_snapshot(path: &Path) -> Option<SessionRuntimeSnapshot> {
+    use std::io::{BufRead, BufReader};
+    let f = File::open(path).ok()?;
+    let reader = BufReader::new(f);
+    let mut snap: Option<SessionRuntimeSnapshot> = None;
+    for (idx, line_res) in reader.lines().enumerate() {
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            match serde_json::from_str::<SessionEntry>(trimmed).ok()? {
+                SessionEntry::Header {
+                    model,
+                    effort,
+                    cache_ttl,
+                    ..
+                } => {
+                    snap = Some(SessionRuntimeSnapshot {
+                        model,
+                        effort,
+                        cache_ttl,
+                    });
+                }
+                _ => return None,
+            }
+            continue;
+        }
+        if !trimmed.contains("\"runtime_config\"") {
+            continue;
+        }
+        if let Ok(SessionEntry::RuntimeConfig {
+            model,
+            effort,
+            cache_ttl,
+            ..
+        }) = serde_json::from_str::<SessionEntry>(trimmed)
+            && let Some(ref mut s) = snap
+        {
+            if let Some(m) = model {
+                s.model = m;
+            }
+            if let Some(e) = effort {
+                s.effort = Some(e);
+            }
+            if let Some(t) = cache_ttl {
+                s.cache_ttl = Some(t);
+            }
+        }
+    }
+    snap
+}
+
 /// Reads only the first line (`Header`) of a session JSONL file without loading the full trace.
 pub fn read_session_header(path: &Path) -> Option<SessionHeaderSummary> {
     use std::io::{BufRead, BufReader};
@@ -200,6 +280,8 @@ pub struct SessionStore {
     pub path: Option<PathBuf>,
     writer: Option<File>,
     pub model: String,
+    pub effort: Option<ReasoningEffort>,
+    pub cache_ttl: Option<CacheTtl>,
     pub workspace_root: Option<PathBuf>,
     pub static_system_prompt: String,
     pub tools: Vec<ToolSpec>,
@@ -222,8 +304,10 @@ pub struct SessionStore {
     /// learned from observed provider usage so trailing and post-compaction estimates converge.
     token_calibration: f64,
     token_calibration_samples: u32,
-    /// Unix timestamp (ms) of the most recent recorded session activity (used to detect cold provider caches).
+    /// Unix timestamp (ms) of the most recent recorded session activity.
     last_activity_unix_ms: Option<u64>,
+    /// Unix timestamp (ms) of the most recent provider `Usage` entry (accurate provider cache warmth).
+    last_usage_unix_ms: Option<u64>,
 }
 
 impl SessionStore {
@@ -247,16 +331,45 @@ impl SessionStore {
             session_dir,
             workspace_root,
             model,
+            None,
+            None,
             static_system_prompt,
             tools,
             None,
         )
     }
 
+    pub fn create_with_runtime(
+        session_dir: Option<&Path>,
+        workspace_root: Option<PathBuf>,
+        model: String,
+        effort: ReasoningEffort,
+        cache_ttl: CacheTtl,
+        static_system_prompt: String,
+        tools: Vec<ToolSpec>,
+    ) -> Result<Self> {
+        Self::create_with_workspace_and_cache_key(
+            session_dir,
+            workspace_root,
+            model,
+            Some(effort),
+            Some(cache_ttl),
+            static_system_prompt,
+            tools,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor forwards all explicit header fields"
+    )]
     fn create_with_workspace_and_cache_key(
         session_dir: Option<&Path>,
         workspace_root: Option<PathBuf>,
         model: String,
+        effort: Option<ReasoningEffort>,
+        cache_ttl: Option<CacheTtl>,
         static_system_prompt: String,
         tools: Vec<ToolSpec>,
         inherited_cache_key_id: Option<String>,
@@ -281,6 +394,8 @@ impl SessionStore {
             path,
             writer,
             model: model.clone(),
+            effort,
+            cache_ttl,
             workspace_root: workspace_root.clone(),
             static_system_prompt: static_system_prompt.clone(),
             tools: tools.clone(),
@@ -296,6 +411,7 @@ impl SessionStore {
             token_calibration: 1.0,
             token_calibration_samples: 0,
             last_activity_unix_ms: None,
+            last_usage_unix_ms: None,
         };
 
         let header_cache_key = (cache_key_id != session_id).then_some(cache_key_id);
@@ -306,6 +422,8 @@ impl SessionStore {
                 cache_key_id: header_cache_key,
                 created_unix_ms: now_unix_ms(),
                 model,
+                effort,
+                cache_ttl,
                 workspace_root,
                 static_system_prompt,
                 tools,
@@ -387,6 +505,8 @@ impl SessionStore {
             session_id,
             cache_key_id,
             model,
+            effort,
+            cache_ttl,
             workspace_root,
             static_system_prompt,
             tools,
@@ -414,6 +534,8 @@ impl SessionStore {
             path: stored_path,
             writer,
             model,
+            effort,
+            cache_ttl,
             workspace_root,
             static_system_prompt,
             tools,
@@ -429,6 +551,7 @@ impl SessionStore {
             token_calibration: 1.0,
             token_calibration_samples: 0,
             last_activity_unix_ms: None,
+            last_usage_unix_ms: None,
         };
 
         for entry in entries {
@@ -458,7 +581,7 @@ impl SessionStore {
     ///
     /// The original session file on disk is NEVER modified.
     pub fn fork(&self, session_dir: Option<&Path>) -> Result<Self> {
-        Self::from_forked_snapshot_with_cache_key(
+        let mut forked = Self::from_forked_snapshot_with_cache_key(
             session_dir,
             self.workspace_root.clone(),
             self.model.clone(),
@@ -467,7 +590,11 @@ impl SessionStore {
             &self.active_messages,
             self.checkpoint_index,
             Some(self.cache_key_id.clone()),
-        )
+        )?;
+        if self.effort.is_some() || self.cache_ttl.is_some() {
+            forked.record_runtime_config(None, self.effort, self.cache_ttl)?;
+        }
+        Ok(forked)
     }
 
     /// Builds a new `SessionStore` seeded from a parent conversation snapshot (used by
@@ -514,6 +641,8 @@ impl SessionStore {
             session_dir,
             workspace_root,
             model,
+            None,
+            None,
             static_system_prompt,
             tools,
             inherited_cache_key_id,
@@ -770,6 +899,41 @@ impl SessionStore {
         self.last_activity_unix_ms
     }
 
+    /// Unix timestamp (ms) of the most recent provider `Usage` response recorded in this session.
+    pub fn last_usage_unix_ms(&self) -> Option<u64> {
+        self.last_usage_unix_ms
+    }
+
+    /// Best-available timestamp (ms) of when the provider's prompt cache was last warmed: prefers
+    /// `last_usage_unix_ms` (immune to non-provider local entries such as `Message`, `Checkpoint`,
+    /// `Custom`, or crash-repair writes), falling back to `last_activity_unix_ms` for sessions
+    /// without recorded usage entries (e.g. freshly forked snapshots).
+    pub fn last_cache_activity_unix_ms(&self) -> Option<u64> {
+        self.last_usage_unix_ms.or(self.last_activity_unix_ms)
+    }
+
+    /// Persists a runtime model / effort / cache-TTL change to the JSONL log so resuming this
+    /// session preserves exact provider wire parameters without busting the prompt cache.
+    pub fn record_runtime_config(
+        &mut self,
+        model: Option<String>,
+        effort: Option<ReasoningEffort>,
+        cache_ttl: Option<CacheTtl>,
+    ) -> Result<()> {
+        if model.is_none() && effort.is_none() && cache_ttl.is_none() {
+            return Ok(());
+        }
+        self.append_entry(
+            SessionEntry::RuntimeConfig {
+                model,
+                effort,
+                cache_ttl,
+                timestamp_unix_ms: now_unix_ms(),
+            },
+            true,
+        )
+    }
+
     /// Opportunistically prunes oversized stale `ToolResult` text blocks outside the last
     /// `keep_tail_count` messages when the caller has confirmed the provider's rolling prompt cache
     /// is already cold. Zero LLM calls, zero cache breaks, lossless JSONL durability.
@@ -949,8 +1113,13 @@ impl SessionStore {
     fn apply_in_memory(&mut self, entry: &SessionEntry) {
         match entry {
             SessionEntry::Header {
-                created_unix_ms, ..
+                effort,
+                cache_ttl,
+                created_unix_ms,
+                ..
             } => {
+                self.effort = *effort;
+                self.cache_ttl = *cache_ttl;
                 self.last_activity_unix_ms = Some(*created_unix_ms);
             }
             SessionEntry::Usage {
@@ -959,6 +1128,7 @@ impl SessionStore {
                 ..
             } => {
                 self.last_activity_unix_ms = Some(*timestamp_unix_ms);
+                self.last_usage_unix_ms = Some(*timestamp_unix_ms);
                 let billed = usage.total_context_tokens();
                 if billed > 0 {
                     self.observe_provider_calibration(billed);
@@ -1081,6 +1251,22 @@ impl SessionStore {
                 timestamp_unix_ms, ..
             } => {
                 self.last_activity_unix_ms = Some(*timestamp_unix_ms);
+            }
+            SessionEntry::RuntimeConfig {
+                model,
+                effort,
+                cache_ttl,
+                ..
+            } => {
+                if let Some(m) = model {
+                    self.model.clone_from(m);
+                }
+                if let Some(e) = effort {
+                    self.effort = Some(*e);
+                }
+                if let Some(t) = cache_ttl {
+                    self.cache_ttl = Some(*t);
+                }
             }
         }
     }

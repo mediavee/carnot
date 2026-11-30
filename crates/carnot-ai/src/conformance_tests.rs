@@ -135,6 +135,7 @@ fn sample_request(model: &str, messages: Vec<Message>) -> ProviderRequest {
         effort: ReasoningEffort::High,
         max_output_tokens: 4096,
         skip_tail_cache_write: false,
+        skip_conv_cache_writes: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
     }

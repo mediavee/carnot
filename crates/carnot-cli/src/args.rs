@@ -480,10 +480,12 @@ impl Cli {
         self.profile.unwrap_or(CliProfile::Carnot)
     }
 
+    #[cfg(test)]
     pub(crate) fn effective_effort(&self) -> CliEffort {
         self.effort.unwrap_or(CliEffort::High)
     }
 
+    #[cfg(test)]
     pub(crate) fn effective_cache_ttl(&self) -> &str {
         self.cache_ttl.as_deref().unwrap_or("hybrid")
     }

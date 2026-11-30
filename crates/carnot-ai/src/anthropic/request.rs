@@ -184,7 +184,9 @@ impl AnthropicProvider {
 
         drop_unanswered_server_tool_uses(&mut wire_messages);
         let last_idx = wire_messages.len().saturating_sub(1);
-        let rolling_bp_idx = if req.skip_tail_cache_write {
+        let rolling_bp_idx = if req.skip_conv_cache_writes {
+            None
+        } else if req.skip_tail_cache_write {
             // One-shot compaction call: hit the warm prefix cached on the previous turn
             // (`last_idx - 2`) without paying a 1.25x/2.0x cache-write surcharge on the
             // discarded tail + compaction prompt.
@@ -203,13 +205,16 @@ impl AnthropicProvider {
                 //   BP3: checkpoint_index > 0 (`conv_cc` = 5m)
                 //   BP4: rolling_bp_idx > 0 (`conv_cc` = 5m)
                 let cc_for_msg: Option<&Value> = if idx == 0 {
-                    if req.skip_tail_cache_write && msg_count == 1 {
+                    if (req.skip_tail_cache_write && msg_count == 1)
+                        || (req.skip_conv_cache_writes && req.cache_ttl != CacheTtl::Hybrid)
+                    {
                         None
                     } else {
                         Some(&static_cc)
                     }
-                } else if (is_cp && Some(idx) != rolling_bp_idx && idx != last_idx)
-                    || Some(idx) == rolling_bp_idx
+                } else if !req.skip_conv_cache_writes
+                    && ((is_cp && Some(idx) != rolling_bp_idx && idx != last_idx)
+                        || Some(idx) == rolling_bp_idx)
                 {
                     Some(&conv_cc)
                 } else {

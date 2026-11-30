@@ -33,27 +33,32 @@ pub(crate) async fn build_agent_full(
     extra_modules: Vec<Arc<dyn carnot::Module>>,
     system_prompt_append: Option<String>,
 ) -> carnot::Result<(Arc<carnot::Agent>, Arc<McpManager>)> {
-    let raw_ttl = cli.effective_cache_ttl();
-    let ttl = CacheTtl::parse(raw_ttl).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("invalid --cache-ttl `{raw_ttl}` (expected short|hybrid|long, or 5m|1h|24h)"),
-        )
-    })?;
+    let explicit_ttl = if let Some(ref raw_ttl) = cli.cache_ttl {
+        Some(CacheTtl::parse(raw_ttl).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "invalid --cache-ttl `{raw_ttl}` (expected short|hybrid|long, or 5m|1h|24h)"
+                ),
+            )
+        })?)
+    } else {
+        None
+    };
     let reg_opt = ProviderRegistry::load_default(&cli.provider_configs).ok();
     let default_provider = cli.resolved_provider(reg_opt.as_ref());
-    let (effective_provider, effective_model) = if let Some(ref m) = cli.model {
+    let (effective_provider, effective_model, explicit_provider) = if let Some(ref m) = cli.model {
         if let Some(ref reg) = reg_opt {
             if let Some((prov, mid)) = reg.resolve_model_spec(m, cli.provider.as_deref()) {
-                (prov, Some(mid))
+                (prov, Some(mid), true)
             } else {
-                (default_provider, Some(m.clone()))
+                (default_provider, Some(m.clone()), cli.provider.is_some())
             }
         } else {
-            (default_provider, Some(m.clone()))
+            (default_provider, Some(m.clone()), cli.provider.is_some())
         }
     } else {
-        (default_provider, None)
+        (default_provider, None, cli.provider.is_some())
     };
 
     let sys_override = if let Some(ref spf) = cli.system_prompt_file {
@@ -72,9 +77,6 @@ pub(crate) async fn build_agent_full(
     let mut b = CarnotBuilder::new(cwd.clone())
         .profile(cli.effective_profile().into())
         .model_opt(effective_model)
-        .effort(cli.effective_effort().into())
-        .provider_name(effective_provider)
-        .cache_ttl(ttl)
         .persist_session(!cli.no_session)
         .system_prompt_override(sys_override)
         .system_prompt_append(system_prompt_append)
@@ -87,6 +89,17 @@ pub(crate) async fn build_agent_full(
         .ask_user(interactive_surface)
         .trust_workspace_mcp(cli.trust_workspace_mcp)
         .trust_workspace_extensions(cli.trust_workspace_extensions);
+    b = if explicit_provider {
+        b.provider_name(effective_provider)
+    } else {
+        b.default_provider_name(effective_provider)
+    };
+    if let Some(effort) = cli.effort {
+        b = b.effort(effort.into());
+    }
+    if let Some(ttl) = explicit_ttl {
+        b = b.cache_ttl(ttl);
+    }
     if let Some(reg) = reg_opt {
         b = b.provider_registry(reg);
     }

@@ -776,4 +776,175 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn tmpdir_expansion_handles_leading_forms_and_preserves_confinement() {
+        let base = std::env::temp_dir().join(format!("carnot-tmpdir-exp-{}", uuid::Uuid::new_v4()));
+        let ws = base.join("ws");
+        let scratch = base.join("scratch");
+        fs::create_dir_all(ws.join("sub")).expect("ws");
+        fs::create_dir_all(scratch.join("suitem")).expect("scratch");
+        let target = scratch.join("suitem/group1.txt");
+        fs::write(&target, "hello from tmpdir\n").expect("write");
+
+        let scratch_canon = fs::canonicalize(&scratch).expect("canon scratch");
+        let target_canon = fs::canonicalize(&target).expect("canon target");
+
+        // Leading `$TMPDIR/...`, `${TMPDIR}/...`, and bare `$TMPDIR` expand cleanly when allowed.
+        for raw in [
+            "$TMPDIR/suitem/group1.txt",
+            "${TMPDIR}/suitem/group1.txt",
+            "$TMPDIR//suitem/group1.txt",
+        ] {
+            let resolved = path::resolve_confined_path_with_tmpdir(
+                &ws,
+                std::slice::from_ref(&scratch),
+                raw,
+                Some(&scratch),
+            )
+            .expect("expand allowed TMPDIR path");
+            assert_eq!(resolved, target_canon, "mismatch for `{raw}`");
+        }
+        assert_eq!(
+            path::resolve_confined_path_with_tmpdir(
+                &ws,
+                std::slice::from_ref(&scratch),
+                "$TMPDIR",
+                Some(&scratch),
+            )
+            .expect("bare $TMPDIR"),
+            scratch_canon
+        );
+        assert_eq!(
+            path::resolve_confined_path_with_tmpdir(
+                &ws,
+                std::slice::from_ref(&scratch),
+                "${TMPDIR}",
+                Some(&scratch),
+            )
+            .expect("bare ${TMPDIR}"),
+            scratch_canon
+        );
+
+        // Confinement MUST reject `$TMPDIR` when it lies outside `workspace_root` + `extra_roots`.
+        assert!(
+            path::resolve_confined_path_with_tmpdir(
+                &ws,
+                &[],
+                "$TMPDIR/suitem/group1.txt",
+                Some(&scratch),
+            )
+            .is_err(),
+            "TMPDIR outside allowed roots must still be blocked by confinement"
+        );
+
+        // Confinement MUST reject traversal escaping `$TMPDIR` (e.g. `$TMPDIR/../../etc/passwd`).
+        assert!(
+            path::resolve_confined_path_with_tmpdir(
+                &ws,
+                std::slice::from_ref(&scratch),
+                "$TMPDIR/../../etc/passwd",
+                Some(&scratch),
+            )
+            .is_err(),
+            "parent traversal out of TMPDIR must be blocked"
+        );
+
+        // Non-exact prefix (`$TMPDIR_OTHER`) and non-leading (`sub/$TMPDIR/x`) must NOT expand.
+        assert_eq!(
+            path::expand_leading_tmpdir("$TMPDIR_OTHER/a.txt", Some(&scratch)),
+            std::path::PathBuf::from("$TMPDIR_OTHER/a.txt")
+        );
+        assert_eq!(
+            path::expand_leading_tmpdir("sub/$TMPDIR/a.txt", Some(&scratch)),
+            std::path::PathBuf::from("sub/$TMPDIR/a.txt")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn file_tools_read_write_edit_and_grep_expand_tmpdir() {
+        let base =
+            std::env::temp_dir().join(format!("carnot-tmpdir-tools-{}", uuid::Uuid::new_v4()));
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).expect("ws");
+
+        // Use the active process `TMPDIR` when set (matching real worker invocations), otherwise
+        // fall back to workspace `.carnot/tmp`.
+        let (scratch_root, extra_roots) =
+            if let Some(env_dir) = std::env::var_os("TMPDIR").filter(|v| !v.is_empty()) {
+                let p = std::path::PathBuf::from(env_dir);
+                (p.clone(), vec![p])
+            } else {
+                let ws_tmp = ws.join(".carnot").join("tmp");
+                fs::create_dir_all(&ws_tmp).expect("ws_tmp");
+                (ws_tmp, Vec::new())
+            };
+        let unique_sub = format!("carnot-suitem-{}", uuid::Uuid::new_v4());
+        let sub_dir = scratch_root.join(&unique_sub);
+        fs::create_dir_all(&sub_dir).expect("sub_dir");
+
+        let mut cfg = carnot_core::CarnotConfig::new(ws.clone());
+        cfg.extra_writable_roots = extra_roots;
+        let cas = Arc::new(CasStore::open(&ws).expect("cas"));
+        let reg = crate::ToolRegistry::with_canonical_lid_tools(&cfg, cas);
+
+        let rel_expr = format!("$TMPDIR/{unique_sub}/group1.txt");
+        let braced_expr = format!("${{TMPDIR}}/{unique_sub}/group1.txt");
+
+        // Write via `$TMPDIR/...`
+        let w_out = reg
+            .get("Write")
+            .expect("Write")
+            .execute(
+                json!({"file_path": rel_expr, "content": "alpha_token\nbeta_token\n"}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("write");
+        assert!(!w_out.is_error, "Write failed: {}", w_out.text_only());
+
+        // Read via `${TMPDIR}/...`
+        let r_out = reg
+            .get("Read")
+            .expect("Read")
+            .execute(json!({"file_path": braced_expr}), CancellationToken::new())
+            .await
+            .expect("read");
+        assert!(!r_out.is_error, "Read failed: {}", r_out.text_only());
+        assert!(r_out.text_only().contains("alpha_token"));
+
+        // Edit via `$TMPDIR/...`
+        let e_out = reg
+            .get("Edit")
+            .expect("Edit")
+            .execute(
+                json!({
+                    "file_path": rel_expr,
+                    "old_string": "beta_token",
+                    "new_string": "gamma_token"
+                }),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("edit");
+        assert!(!e_out.is_error, "Edit failed: {}", e_out.text_only());
+
+        // Grep via `$TMPDIR/<subdir>`
+        let g_out = reg
+            .get("Grep")
+            .expect("Grep")
+            .execute(
+                json!({"pattern": "gamma_token", "path": format!("$TMPDIR/{unique_sub}")}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("grep");
+        assert!(!g_out.is_error, "Grep failed: {}", g_out.text_only());
+        assert!(g_out.text_only().contains("gamma_token"));
+
+        let _ = fs::remove_dir_all(&sub_dir);
+        let _ = fs::remove_dir_all(&base);
+    }
 }

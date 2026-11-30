@@ -244,7 +244,7 @@ impl Agent {
             let reclaimed = {
                 let mut s = self.session.lock().await;
                 let cache_expired = s
-                    .last_activity_unix_ms()
+                    .last_cache_activity_unix_ms()
                     .is_some_and(|last| now_ms.saturating_sub(last) >= ttl_ms);
                 if cache_expired && s.active_messages().len() >= 8 {
                     s.prune_cold_tool_results(4, 2_000, 24_000)?
@@ -377,6 +377,7 @@ impl Agent {
                     effort: turn_effort,
                     max_output_tokens: eff_cfg.max_output_tokens,
                     skip_tail_cache_write: false,
+                    skip_conv_cache_writes: false,
                     native_web: eff_cfg.native_web.clone(),
                     ephemeral_tail_notes: ephemeral_notes.clone(),
                 };

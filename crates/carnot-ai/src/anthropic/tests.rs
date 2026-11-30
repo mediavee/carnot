@@ -25,6 +25,7 @@ fn places_four_cache_breakpoints_and_skips_thinking_blocks() {
         effort: ReasoningEffort::High,
         max_output_tokens: 32_768,
         skip_tail_cache_write: false,
+        skip_conv_cache_writes: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
     };
@@ -73,6 +74,7 @@ fn hybrid_4slot_ladder_promotes_turn1_to_1h_with_monotonic_ttls() {
         effort: ReasoningEffort::High,
         max_output_tokens: 32_768,
         skip_tail_cache_write: false,
+        skip_conv_cache_writes: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
     };
@@ -124,6 +126,7 @@ fn skip_tail_cache_write_keeps_warm_prefix_without_writing_dead_tail() {
         effort: ReasoningEffort::Low,
         max_output_tokens: 64_000,
         skip_tail_cache_write: true,
+        skip_conv_cache_writes: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
     };
@@ -249,6 +252,7 @@ fn exhaustive_cache_control_invariants_never_violate_anthropic_rules() {
                             effort: ReasoningEffort::High,
                             max_output_tokens: 32_768,
                             skip_tail_cache_write: skip_tail,
+                            skip_conv_cache_writes: false,
                             native_web: native_web.clone(),
                             ephemeral_tail_notes: Vec::new(),
                         };
@@ -363,6 +367,7 @@ fn ephemeral_tail_notes_never_capture_cache_breakpoints_on_turn1_or_multiturn() 
         effort: ReasoningEffort::High,
         max_output_tokens: 4096,
         skip_tail_cache_write: false,
+        skip_conv_cache_writes: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: vec!["[ephemeral] unattended turn".into()],
     };
@@ -457,6 +462,7 @@ fn unanswered_server_tool_use_is_not_replayed() {
         effort: ReasoningEffort::Medium,
         max_output_tokens: 32_768,
         skip_tail_cache_write: false,
+        skip_conv_cache_writes: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
     };
@@ -489,6 +495,7 @@ fn server_call_request(messages: Vec<Message>) -> ProviderRequest {
         effort: ReasoningEffort::Medium,
         max_output_tokens: 32_768,
         skip_tail_cache_write: false,
+        skip_conv_cache_writes: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
     }
@@ -568,4 +575,197 @@ fn pending_server_call_in_the_last_message_is_kept() {
         ["srvtoolu_pending"],
         "after pause_turn the API resumes the pending call"
     );
+}
+
+#[test]
+fn compaction_bp4_aligns_with_preceding_turn_for_tool_result_and_assistant_endings() {
+    let p = AnthropicProvider::new("test-key".into());
+    let origin = Some(ContentOrigin::new(API_ID, "anthropic", "claude-opus-5-5"));
+    let base_turn = vec![
+        Arc::new(Message::user_text("turn 1 goal")),
+        Arc::new(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "tu_1".into(),
+                name: "Read".into(),
+                input: json!({"file_path": "a.rs"}),
+                invalid_json: None,
+                provider_meta: None,
+                origin: origin.clone(),
+            }],
+        }),
+        Arc::new(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "tu_1".into(),
+                content: vec![ToolResultBlock::text("contents of a.rs")],
+                is_error: false,
+            }],
+        }),
+    ];
+    let make_req =
+        |messages: Vec<Arc<Message>>, skip_tail: bool, skip_conv: bool| ProviderRequest {
+            model: "claude-opus-5-5".into(),
+            static_system_prompt: "STATIC".into(),
+            tools: vec![],
+            prefix_hash: "ph".into(),
+            session_id: "sess".into(),
+            messages,
+            checkpoint_index: Some(0),
+            cache_ttl: CacheTtl::Long,
+            effort: ReasoningEffort::High,
+            max_output_tokens: 16_384,
+            skip_tail_cache_write: skip_tail,
+            skip_conv_cache_writes: skip_conv,
+            native_web: carnot_core::NativeWebConfig::default(),
+            ephemeral_tail_notes: Vec::new(),
+        };
+
+    // Preceding warm turn: BP4 lands on wire message index 2 (`user: [tool_result 1]`).
+    let prev_body = p.build_body(&make_req(base_turn.clone(), false, false));
+    assert!(
+        prev_body
+            .pointer("/messages/2/content/0/cache_control")
+            .is_some()
+    );
+    let prev_msgs = prev_body["messages"].as_array().expect("prev msgs");
+
+    // Case (a): session ended on `user: [tool_result 2]` so `[carnot:compaction-request]` merges
+    // into `last_idx` (wire index 4); BP4 MUST land on wire index 2 and match `prev_body` exactly!
+    let mut case_a = base_turn.clone();
+    case_a.push(Arc::new(Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: "tu_2".into(),
+            name: "Read".into(),
+            input: json!({"file_path": "b.rs"}),
+            invalid_json: None,
+            provider_meta: None,
+            origin,
+        }],
+    }));
+    case_a.push(Arc::new(Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: "tu_2".into(),
+            content: vec![ToolResultBlock::text("contents of b.rs")],
+            is_error: false,
+        }],
+    }));
+    case_a.push(Arc::new(Message::user_text(
+        "[carnot:compaction-request]\nsummarize",
+    )));
+    let body_a = p.build_body(&make_req(case_a, true, false));
+    let msgs_a = body_a["messages"].as_array().expect("msgs a");
+    assert_eq!(msgs_a.len(), 5);
+    assert_eq!(
+        &msgs_a[0..=2],
+        &prev_msgs[0..=2],
+        "case (a) warm compaction prefix + BP4 must match preceding turn byte-for-byte"
+    );
+    assert!(
+        body_a
+            .pointer("/messages/4/content/0/cache_control")
+            .is_none()
+    );
+    assert!(
+        body_a
+            .pointer("/messages/4/content/1/cache_control")
+            .is_none()
+    );
+
+    // Case (b): session ended on `assistant: [text]` so `[carnot:compaction-request]` becomes a
+    // new `last_idx` (wire index 4); BP4 MUST still land on wire index 2 and match `prev_body`!
+    let mut case_b = base_turn;
+    case_b.push(Arc::new(Message::assistant_text("settled reply")));
+    case_b.push(Arc::new(Message::user_text(
+        "[carnot:compaction-request]\nsummarize",
+    )));
+    let body_b = p.build_body(&make_req(case_b, true, false));
+    let msgs_b = body_b["messages"].as_array().expect("msgs b");
+    assert_eq!(msgs_b.len(), 5);
+    assert_eq!(
+        &msgs_b[0..=2],
+        &prev_msgs[0..=2],
+        "case (b) warm compaction prefix + BP4 must match preceding turn byte-for-byte"
+    );
+    assert!(
+        body_b
+            .pointer("/messages/4/content/0/cache_control")
+            .is_none()
+    );
+}
+
+#[test]
+fn skip_conv_cache_writes_suppresses_dead_conversation_breakpoints_on_cold_compaction() {
+    let p = AnthropicProvider::new("test-key".into());
+    let msgs = vec![
+        Arc::new(Message::user_text("u0")),
+        Arc::new(Message::assistant_text("a0")),
+        Arc::new(Message::user_text("u1_cp")),
+        Arc::new(Message::assistant_text("a1")),
+        Arc::new(Message::user_text("[carnot:compaction-request]")),
+    ];
+
+    // CacheTtl::Long (1h everywhere): when rolling cache is cold (>1h), all message breakpoints
+    // (BP2, BP3, BP4) are suppressed so we pay 1.0x input instead of 2.0x 1h cache write, while
+    // BP1 (`system[0]`) stays cached for the upcoming post-compaction session.
+    let long_body = p.build_body(&ProviderRequest {
+        model: "claude-opus-5-5".into(),
+        static_system_prompt: "STATIC".into(),
+        tools: vec![],
+        prefix_hash: "ph".into(),
+        session_id: "sess".into(),
+        messages: msgs.clone(),
+        checkpoint_index: Some(2),
+        cache_ttl: CacheTtl::Long,
+        effort: ReasoningEffort::High,
+        max_output_tokens: 16_384,
+        skip_tail_cache_write: true,
+        skip_conv_cache_writes: true,
+        native_web: carnot_core::NativeWebConfig::default(),
+        ephemeral_tail_notes: Vec::new(),
+    });
+    assert!(long_body.pointer("/system/0/cache_control").is_some());
+    for i in 0..5 {
+        assert!(
+            long_body
+                .pointer(&format!("/messages/{i}/content/0/cache_control"))
+                .is_none(),
+            "Long cold compaction must not emit cache_control on messages[{i}]"
+        );
+    }
+
+    // CacheTtl::Hybrid (1h static / 5m rolling): BP1 + BP2 (1h) stay eligible while BP3/BP4 (5m)
+    // are suppressed!
+    let hybrid_body = p.build_body(&ProviderRequest {
+        model: "claude-opus-5-5".into(),
+        static_system_prompt: "STATIC".into(),
+        tools: vec![],
+        prefix_hash: "ph".into(),
+        session_id: "sess".into(),
+        messages: msgs,
+        checkpoint_index: Some(2),
+        cache_ttl: CacheTtl::Hybrid,
+        effort: ReasoningEffort::High,
+        max_output_tokens: 16_384,
+        skip_tail_cache_write: true,
+        skip_conv_cache_writes: true,
+        native_web: carnot_core::NativeWebConfig::default(),
+        ephemeral_tail_notes: Vec::new(),
+    });
+    assert!(hybrid_body.pointer("/system/0/cache_control").is_some());
+    assert!(
+        hybrid_body
+            .pointer("/messages/0/content/0/cache_control")
+            .is_some()
+    );
+    for i in 1..5 {
+        assert!(
+            hybrid_body
+                .pointer(&format!("/messages/{i}/content/0/cache_control"))
+                .is_none(),
+            "Hybrid cold compaction must not emit conversation cache_control on messages[{i}]"
+        );
+    }
 }

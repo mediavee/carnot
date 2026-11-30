@@ -309,6 +309,7 @@ impl OpenAiProvider {
                 req.checkpoint_index,
                 req.cache_ttl,
                 req.skip_tail_cache_write,
+                req.skip_conv_cache_writes,
                 &compat,
                 &req.model,
             );
@@ -829,12 +830,17 @@ fn attach_cache_control_to_message(msg: &mut Value, cc: &Value) -> bool {
 /// - BP2: Turn-1 initial user/context message (1h when supported)
 /// - BP3: `checkpoint_index` message (rolling TTL)
 /// - BP4: final cacheable tail message (rolling TTL; skipped during compaction when `skip_tail_cache_write` is true)
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal cache breakpoint planner takes explicit request flags without a throwaway struct"
+)]
 fn apply_openai_cache_control(
     messages: &mut [Value],
     msg_end_wire_idx: &[Option<usize>],
     checkpoint_index: Option<usize>,
     cache_ttl: CacheTtl,
     skip_tail_cache_write: bool,
+    skip_conv_cache_writes: bool,
     compat: &crate::catalog::CompatFlags,
     model: &str,
 ) {
@@ -855,12 +861,17 @@ fn apply_openai_cache_control(
     }
 
     // BP2: Turn-1 context message (AGENTS.md + workspace-facts + goal)
-    if let Some(&Some(turn1_wire)) = msg_end_wire_idx.first()
+    if (!skip_conv_cache_writes || cache_ttl == CacheTtl::Hybrid)
+        && let Some(&Some(turn1_wire)) = msg_end_wire_idx.first()
         && turn1_wire < messages.len()
         && !used.contains(&turn1_wire)
         && attach_cache_control_to_message(&mut messages[turn1_wire], &static_cc)
     {
         used.push(turn1_wire);
+    }
+
+    if skip_conv_cache_writes {
+        return;
     }
 
     // BP3: stable checkpoint boundary (walk backward if exact checkpoint message has `content: null`,
@@ -946,6 +957,7 @@ mod tests {
             effort: ReasoningEffort::High,
             max_output_tokens: 4096,
             skip_tail_cache_write: skip_tail,
+            skip_conv_cache_writes: false,
             native_web: NativeWebConfig::default(),
             ephemeral_tail_notes: Vec::new(),
         }

@@ -383,9 +383,48 @@ async fn serve_rpc_loop(
             continue;
         }
 
+        let has_id = req.get("id").is_some_and(|v| !v.is_null());
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or(Value::Null);
+
+        if matches!(
+            method,
+            "host/progress"
+                | "host/heartbeat"
+                | "host/tool_progress"
+                | "host/keepalive"
+                | "notifications/progress"
+        ) {
+            let req_id = params
+                .get("id")
+                .or_else(|| params.get("request_id"))
+                .or_else(|| params.get("requestId"))
+                .and_then(Value::as_str);
+            let call_id = params
+                .get("call_id")
+                .or_else(|| params.get("callId"))
+                .and_then(Value::as_str);
+            let message = params
+                .get("message")
+                .or_else(|| params.get("status"))
+                .or_else(|| params.get("text"))
+                .and_then(Value::as_str);
+            let acknowledged = if let Some(ref br) = bridge {
+                br.touch_keepalive(req_id, call_id, message).await
+            } else {
+                0
+            };
+            if has_id {
+                let ack = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "acknowledged": acknowledged }
+                });
+                write_frame(&stdout, &ack).await?;
+            }
+            continue;
+        }
 
         if method == "prompt" {
             bg_tasks.retain(|h| !h.is_finished());
@@ -943,7 +982,12 @@ async fn serve_rpc_loop(
                 agent.abort().await;
                 json!({"jsonrpc": "2.0", "id": id, "result": {"aborted": true}})
             }
-            "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {"pong": true}}),
+            "ping" => {
+                if let Some(ref br) = bridge {
+                    let _ = br.touch_keepalive(None, None, None).await;
+                }
+                json!({"jsonrpc": "2.0", "id": id, "result": {"pong": true}})
+            }
             other => json!({
                 "jsonrpc": "2.0",
                 "id": id,

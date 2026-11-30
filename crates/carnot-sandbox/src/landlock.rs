@@ -179,7 +179,7 @@ fn run_landlock_exec(spec_json: &str) -> ! {
         .arg("-c")
         .arg(&spec.shell_cmd)
         .exec();
-    eprintln!("carnot-sandbox: failed to exec {shell}: {err}");
+    eprintln!("carnot-sandbox: failed to exec {}: {err}", shell.display());
     std::process::exit(126);
 }
 

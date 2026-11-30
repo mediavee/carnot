@@ -65,12 +65,24 @@ impl Agent {
                 "agent is busy running a prompt; cancel first before loading a session".into(),
             ));
         };
-        let loaded = SessionStore::load(session_path)?;
+        let mut loaded = SessionStore::load(session_path)?;
+        let _ = loaded.repair_dangling_tool_uses()?;
         let sid = loaded.session_id.clone();
         let has_msgs = !loaded.active_messages().is_empty();
         let (hydrated_goal, hydrated_followups) =
             hydrate_anchors_from_session(loaded.active_messages());
         let loaded_date = last_date_tag_in_messages(loaded.active_messages());
+        let saved_effort = loaded.effort;
+        let saved_ttl = loaded.cache_ttl;
+        {
+            let mut rt = self.runtime.lock().await;
+            if let Some(e) = saved_effort {
+                rt.effort = e;
+            }
+            if let Some(ttl) = saved_ttl {
+                rt.cache_ttl = ttl;
+            }
+        }
         *self.session.lock().await = loaded;
         *self.turn1_injected.lock().await = has_msgs;
         *self.raw_user_goal.lock().await = hydrated_goal;
@@ -425,6 +437,7 @@ impl Agent {
             ));
         };
         let mut rt = self.runtime.lock().await;
+        let saved_model = model.clone();
         rt.model = model;
         rt.provider = provider;
         if let Some(cw) = context_window {
@@ -440,13 +453,22 @@ impl Agent {
         drop(rt);
         *self.last_prefix_state.lock().await = None;
         *self.last_prompt_context_tokens.lock().await = None;
-        self.session.lock().await.reset_token_calibration();
+        {
+            let mut s = self.session.lock().await;
+            s.reset_token_calibration();
+            let _ = s.record_runtime_config(Some(saved_model), None, None);
+        }
         Ok(())
     }
 
     /// Updates the reasoning effort for subsequent turns on this session.
     pub async fn set_effort(&self, effort: ReasoningEffort) {
         self.runtime.lock().await.effort = effort;
+        let _ = self
+            .session
+            .lock()
+            .await
+            .record_runtime_config(None, Some(effort), None);
     }
 
     /// Updates reasoning effort ONLY when the active provider/model preserves its prompt cache
@@ -457,6 +479,12 @@ impl Agent {
             return false;
         }
         rt.effort = effort;
+        drop(rt);
+        let _ = self
+            .session
+            .lock()
+            .await
+            .record_runtime_config(None, Some(effort), None);
         true
     }
 
@@ -484,6 +512,11 @@ impl Agent {
     /// Updates the live prompt-cache retention policy for subsequent provider requests.
     pub async fn set_cache_ttl(&self, ttl: CacheTtl) {
         self.runtime.lock().await.cache_ttl = ttl;
+        let _ = self
+            .session
+            .lock()
+            .await
+            .record_runtime_config(None, None, Some(ttl));
     }
 
     pub async fn current_context_window(&self) -> u64 {

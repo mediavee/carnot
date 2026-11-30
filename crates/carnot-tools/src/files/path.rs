@@ -87,15 +87,63 @@ fn resolve_with_symlinks(candidate: &Path, depth: usize) -> std::result::Result<
     Ok(normalize_lexical(&resolved))
 }
 
+/// Expands a leading `$TMPDIR` or `${TMPDIR}` path token against `tmpdir` (bare or followed by
+/// a path separator), leaving other prefixes such as `$TMPDIR_OTHER` or non-leading occurrences
+/// untouched. All downstream lexical normalization, symlink resolution, and confinement checks
+/// still run on the expanded path.
+pub(super) fn expand_leading_tmpdir(raw: &str, tmpdir: Option<&Path>) -> PathBuf {
+    let Some(base) = tmpdir.filter(|p| !p.as_os_str().is_empty()) else {
+        return PathBuf::from(raw);
+    };
+    let rest_opt = if raw == "$TMPDIR" || raw == "${TMPDIR}" {
+        Some("")
+    } else {
+        raw.strip_prefix("$TMPDIR/")
+            .or_else(|| raw.strip_prefix("${TMPDIR}/"))
+            .or_else(|| raw.strip_prefix("$TMPDIR\\"))
+            .or_else(|| raw.strip_prefix("${TMPDIR}\\"))
+    };
+    let Some(rest) = rest_opt else {
+        return PathBuf::from(raw);
+    };
+    let trimmed = rest.trim_start_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(trimmed)
+    }
+}
+
 /// Resolves `raw` relative to `workspace_root` and enforces confinement within
 /// `workspace_root` or `extra_roots` (resolving symlinks, including dangling symlinks,
-/// on the longest existing ancestor).
+/// on the longest existing ancestor). Expands a leading `$TMPDIR` / `${TMPDIR}` before
+/// confinement validation.
 pub fn resolve_confined_path(
     workspace_root: &Path,
     extra_roots: &[PathBuf],
     raw: &str,
 ) -> std::result::Result<PathBuf, String> {
+    let env_tmpdir = std::env::var_os("TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let ws_tmp = workspace_root.join(".carnot").join("tmp");
+            ws_tmp.is_dir().then_some(ws_tmp)
+        });
+    resolve_confined_path_with_tmpdir(workspace_root, extra_roots, raw, env_tmpdir.as_deref())
+}
+
+pub(super) fn resolve_confined_path_with_tmpdir(
+    workspace_root: &Path,
+    extra_roots: &[PathBuf],
+    raw: &str,
+    tmpdir: Option<&Path>,
+) -> std::result::Result<PathBuf, String> {
     if raw.is_empty() || raw.contains('\0') {
+        return Err("invalid empty or NUL path".into());
+    }
+    let expanded = expand_leading_tmpdir(raw, tmpdir);
+    if expanded.to_string_lossy().contains('\0') {
         return Err("invalid empty or NUL path".into());
     }
     let ws_canon =
@@ -105,13 +153,10 @@ pub fn resolve_confined_path(
         allowed_roots.push(fs::canonicalize(r).unwrap_or_else(|_| normalize_lexical(r)));
     }
 
-    let candidate = {
-        let p = Path::new(raw);
-        if p.is_absolute() {
-            normalize_lexical(p)
-        } else {
-            normalize_lexical(&ws_canon.join(p))
-        }
+    let candidate = if expanded.is_absolute() {
+        normalize_lexical(&expanded)
+    } else {
+        normalize_lexical(&ws_canon.join(&expanded))
     };
 
     let resolved = resolve_with_symlinks(&candidate, 0)?;

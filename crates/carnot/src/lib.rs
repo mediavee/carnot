@@ -108,7 +108,10 @@ pub use carnot_protocol::{
 pub use carnot_sandbox::{
     SandboxBackendInfo, detect_sandbox_backend, try_handle_landlock_exec_arg,
 };
-pub use carnot_session::{SessionHeaderSummary, read_session_header};
+pub use carnot_session::{
+    SessionHeaderSummary, SessionRuntimeSnapshot, read_session_header,
+    read_session_runtime_snapshot,
+};
 pub use carnot_tools::{Tool, ToolRegistry};
 
 use std::path::PathBuf;
@@ -121,7 +124,10 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct CarnotBuilder {
     config: CarnotConfig,
+    explicit_provider: bool,
     explicit_model: bool,
+    explicit_effort: bool,
+    explicit_cache_ttl: bool,
     provider: Option<Arc<dyn Provider>>,
     provider_registry: Option<ProviderRegistry>,
     extra_adapters: Vec<Arc<dyn ApiAdapter>>,
@@ -157,7 +163,10 @@ impl CarnotBuilder {
     pub fn new(workspace_root: PathBuf) -> Self {
         Self {
             config: CarnotConfig::new(workspace_root),
+            explicit_provider: false,
             explicit_model: false,
+            explicit_effort: false,
+            explicit_cache_ttl: false,
             provider: None,
             provider_registry: None,
             extra_adapters: Vec::new(),
@@ -197,7 +206,10 @@ impl CarnotBuilder {
 
     pub fn config(mut self, config: CarnotConfig) -> Self {
         self.config = config;
+        self.explicit_provider = true;
         self.explicit_model = true;
+        self.explicit_effort = true;
+        self.explicit_cache_ttl = true;
         self
     }
 
@@ -234,6 +246,7 @@ impl CarnotBuilder {
 
     pub fn effort(mut self, effort: ReasoningEffort) -> Self {
         self.config.effort = effort;
+        self.explicit_effort = true;
         self
     }
 
@@ -442,6 +455,16 @@ impl CarnotBuilder {
 
     pub fn provider_name(mut self, provider: impl Into<String>) -> Self {
         self.config.provider = provider.into();
+        self.explicit_provider = true;
+        self
+    }
+
+    /// Sets the fallback provider used when no explicit provider is configured or restored from
+    /// a resumed session.
+    pub fn default_provider_name(mut self, provider: impl Into<String>) -> Self {
+        if !self.explicit_provider {
+            self.config.provider = provider.into();
+        }
         self
     }
 
@@ -458,6 +481,7 @@ impl CarnotBuilder {
 
     pub fn cache_ttl(mut self, ttl: CacheTtl) -> Self {
         self.config.cache_ttl = ttl;
+        self.explicit_cache_ttl = true;
         self
     }
 
@@ -602,7 +626,32 @@ impl CarnotBuilder {
         for adapter in self.extra_adapters {
             registry.register_adapter(adapter);
         }
+        let mut resumed_model_restored = false;
+        if let Some(ref resume_path) = self.resume_session
+            && let Some(snap) = read_session_runtime_snapshot(resume_path)
+        {
+            if !self.explicit_model && !snap.model.is_empty() {
+                self.config.model = snap.model;
+                resumed_model_restored = true;
+                if !self.explicit_provider
+                    && let Some(routed) = registry.catalog().provider_for_model(&self.config.model)
+                {
+                    self.config.provider = routed.to_string();
+                }
+            }
+            if !self.explicit_effort
+                && let Some(effort) = snap.effort
+            {
+                self.config.effort = effort;
+            }
+            if !self.explicit_cache_ttl
+                && let Some(ttl) = snap.cache_ttl
+            {
+                self.config.cache_ttl = ttl;
+            }
+        }
         if !self.explicit_model
+            && !resumed_model_restored
             && let Some((_, entry)) = registry.catalog().find_provider(&self.config.provider)
             && let Some(ref default_model) = entry.default_model
         {

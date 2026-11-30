@@ -86,14 +86,58 @@ impl SandboxPolicy {
     }
 }
 
-/// Prefers `/bin/bash` when available so `Bash` tool invocations support standard Bash syntax
-/// (`set -o pipefail`, `[[ ... ]]`, `source`, arrays, `<(...)`), falling back to `/bin/sh` on minimal images.
-fn resolve_shell_binary() -> &'static str {
-    if Path::new("/bin/bash").is_file() {
-        "/bin/bash"
-    } else {
-        "/bin/sh"
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_shell_binary_from(candidates: &[&Path], path_env: Option<&std::ffi::OsStr>) -> PathBuf {
+    for candidate in candidates {
+        if is_executable_file(candidate) {
+            return candidate.to_path_buf();
+        }
+    }
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join("bash");
+            if is_executable_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("/bin/sh")
+}
+
+/// Prefers an executable `bash` binary (`/bin/bash`, `/usr/bin/bash`, `/usr/local/bin/bash`,
+/// `/opt/homebrew/bin/bash`, or `bash` on `PATH`) so `Bash` tool invocations support standard
+/// Bash syntax (`set -o pipefail`, `[[ ... ]]`, `source`, arrays, `{a,b}`, `<(...)`), falling
+/// back to `/bin/sh` only when `bash` is truly absent.
+pub(crate) fn resolve_shell_binary() -> &'static Path {
+    static CACHED: LazyLock<PathBuf> = LazyLock::new(|| {
+        resolve_shell_binary_from(
+            &[
+                Path::new("/bin/bash"),
+                Path::new("/usr/bin/bash"),
+                Path::new("/usr/local/bin/bash"),
+                Path::new("/opt/homebrew/bin/bash"),
+            ],
+            std::env::var_os("PATH").as_deref(),
+        )
+    });
+    CACHED.as_path()
 }
 
 /// Builds a host-side `std::process::Command` for `git` that neutralizes repo-controlled
@@ -525,15 +569,9 @@ fn working_bwrap_binary() -> Option<&'static Path> {
     static CACHED: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
         let bin = resolve_bwrap_binary()?;
         let ok = std::process::Command::new(&bin)
-            .args([
-                "--unshare-all",
-                "--ro-bind",
-                "/",
-                "/",
-                resolve_shell_binary(),
-                "-c",
-                "true",
-            ])
+            .args(["--unshare-all", "--ro-bind", "/", "/"])
+            .arg(resolve_shell_binary())
+            .args(["-c", "true"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -663,7 +701,9 @@ fn build_linux_bwrap_command(
     }
 
     let chdir = cwd.to_string_lossy().to_string();
-    c.args(["--chdir", &chdir, resolve_shell_binary(), "-c", shell_cmd]);
+    c.args(["--chdir", &chdir])
+        .arg(resolve_shell_binary())
+        .args(["-c", shell_cmd]);
     c
 }
 
@@ -1050,5 +1090,88 @@ mod tests {
             "original",
             "outside file must remain untouched"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_shell_binary_prefers_usr_bin_bash_and_path_over_bin_sh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("carnot-shell-res-{}", uuid::Uuid::new_v4()));
+        let bin_dir = base.join("bin");
+        let usr_bin = base.join("usr_bin");
+        let path_dir = base.join("path_bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin");
+        std::fs::create_dir_all(&usr_bin).expect("usr_bin");
+        std::fs::create_dir_all(&path_dir).expect("path_bin");
+
+        let missing_bin_bash = bin_dir.join("bash");
+        let usr_bash = usr_bin.join("bash");
+        let path_bash = path_dir.join("bash");
+        let real_target = base.join("real_bash");
+        std::fs::write(&real_target, "#!/bin/sh\n").expect("write target");
+        std::fs::set_permissions(&real_target, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        std::os::unix::fs::symlink(&real_target, &usr_bash).expect("symlink usr_bash");
+
+        // 1. `/bin/bash` absent, `/usr/bin/bash` is an executable symlink -> picks `/usr/bin/bash`.
+        assert_eq!(
+            resolve_shell_binary_from(&[&missing_bin_bash, &usr_bash], None),
+            usr_bash
+        );
+
+        // 2. Non-executable file at `/bin/bash` must be skipped in favor of executable `/usr/bin/bash`.
+        std::fs::write(&missing_bin_bash, "not executable").expect("non-exec");
+        std::fs::set_permissions(&missing_bin_bash, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        assert_eq!(
+            resolve_shell_binary_from(&[&missing_bin_bash, &usr_bash], None),
+            usr_bash
+        );
+
+        // 3. When fixed candidates are missing, falls back to executable `bash` on PATH.
+        std::fs::write(&path_bash, "#!/bin/sh\n").expect("path bash");
+        std::fs::set_permissions(&path_bash, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod path bash");
+        let joined_path = std::env::join_paths([&path_dir]).expect("join_paths");
+        assert_eq!(
+            resolve_shell_binary_from(&[&missing_bin_bash], Some(joined_path.as_os_str())),
+            path_bash
+        );
+
+        // 4. When bash is truly absent everywhere, falls back to `/bin/sh`.
+        assert_eq!(
+            resolve_shell_binary_from(&[&missing_bin_bash], None),
+            PathBuf::from("/bin/sh")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsandboxed_shell_supports_bash_syntax_when_bash_installed() {
+        if resolve_shell_binary() == Path::new("/bin/sh") {
+            return;
+        }
+        let ws = std::env::temp_dir().join(format!("carnot-bash-syn-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).expect("ws");
+        let policy = SandboxPolicy::for_workspace(ws.clone(), false, false);
+        let out = build_sandboxed_shell(
+            &policy,
+            "arr=(alpha beta); printf '%s ' {1,2} \"${arr[1]}\"",
+            &BTreeMap::new(),
+        )
+        .expect("cmd")
+        .output()
+        .await
+        .expect("run");
+        assert!(
+            out.status.success(),
+            "bash syntax failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "1 2 beta ");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

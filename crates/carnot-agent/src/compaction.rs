@@ -162,24 +162,16 @@ pub fn hydrate_anchors_from_session(messages: &[Arc<Message>]) -> (Option<String
     (goal, followups)
 }
 
-/// Chooses the optimal compaction effort:
-/// - On models whose effort parameter preserves the prompt cache (e.g. Claude 5.5 `output_config.effort`,
-///   verified empirically at 99.1% cache hit), cap compaction at `Medium` (`Low` stays `Low`) so
-///   high/max-effort sessions don't burn excessive thinking tokens just to write a handoff.
-/// - On legacy `thinking.budget_tokens` models (or unknown providers), preserve exact `config.effort`
-///   so prompt caches are never invalidated.
+/// Chooses the compaction effort.
+///
+/// Always preserves `session_effort` verbatim: mutating `output_config.effort` on adaptive/native
+/// thinking models (e.g. Claude Opus 5.5 `high` -> `medium`) invalidates Anthropic's message
+/// prompt cache right after `system[0]`, turning a 0.05× cache read into a full cache miss.
 pub fn compaction_effort_for_provider(
     session_effort: ReasoningEffort,
-    effort_preserves_cache: bool,
+    _effort_preserves_cache: bool,
 ) -> ReasoningEffort {
-    if effort_preserves_cache {
-        match session_effort {
-            ReasoningEffort::Low => ReasoningEffort::Low,
-            _ => ReasoningEffort::Medium,
-        }
-    } else {
-        session_effort
-    }
+    session_effort
 }
 
 /// Deterministically reconstructs `(modified_files, read_only_files)` from the persisted session
@@ -380,9 +372,19 @@ async fn try_semantic_llm_handoff(
             provider.effort_preserves_cache(&config.model),
         );
 
-        // Reuse the warm conversation prefix verbatim (`system`, `tools`, `messages`, `cache_ttl`)
-        // with `skip_tail_cache_write: true` so the existing prefix hits at 0.05x while the
-        // discarded tail + compaction request pays 1.0x instead of 1.25x/2.0x cache-write.
+        let rolling_ttl_ms = provider.rolling_cache_ttl_ms(&config.model, config.cache_ttl);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let rolling_cache_cold = s
+            .last_cache_activity_unix_ms()
+            .is_none_or(|last| now_ms.saturating_sub(last) >= rolling_ttl_ms);
+
+        // Reuse the warm conversation prefix verbatim (`system`, `tools`, `messages`, `cache_ttl`,
+        // `effort`) with `skip_tail_cache_write: true` so the existing prefix hits at 0.05x while
+        // the discarded tail + compaction request pays 1.0x instead of 1.25x/2.0x cache-write.
+        // When the rolling cache is already expired/cold, also set `skip_conv_cache_writes: true`
+        // so we pay 1.0x input instead of 1.25x/2.0x cache-write on a dead context.
         let wire_tools = crate::tool_search::effective_tools_for_provider(
             &tools.specs(),
             provider.supports_native_tool_search(),
@@ -399,6 +401,7 @@ async fn try_semantic_llm_handoff(
             effort: compaction_effort,
             max_output_tokens: config.max_output_tokens.min(16_384),
             skip_tail_cache_write: true,
+            skip_conv_cache_writes: rolling_cache_cold,
             native_web: config.native_web.clone(),
             ephemeral_tail_notes: Vec::new(),
         }
@@ -824,24 +827,22 @@ Phase 2:\nLine A\nLine B\n\n\
     }
 
     #[test]
-    fn compaction_effort_caps_at_medium_only_when_cache_safe() {
-        assert_eq!(
-            compaction_effort_for_provider(ReasoningEffort::Max, true),
-            ReasoningEffort::Medium
-        );
-        assert_eq!(
-            compaction_effort_for_provider(ReasoningEffort::High, true),
-            ReasoningEffort::Medium
-        );
-        assert_eq!(
-            compaction_effort_for_provider(ReasoningEffort::Low, true),
-            ReasoningEffort::Low
-        );
-        // Budget-thinking models preserve exact session effort so cache is never busted
-        assert_eq!(
-            compaction_effort_for_provider(ReasoningEffort::Max, false),
-            ReasoningEffort::Max
-        );
+    fn compaction_effort_preserves_session_effort_verbatim() {
+        for preserves in [true, false] {
+            for effort in [
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+                ReasoningEffort::Xhigh,
+                ReasoningEffort::Max,
+            ] {
+                assert_eq!(
+                    compaction_effort_for_provider(effort, preserves),
+                    effort,
+                    "compaction must preserve {effort:?} verbatim so prompt cache never misses"
+                );
+            }
+        }
     }
 
     #[test]

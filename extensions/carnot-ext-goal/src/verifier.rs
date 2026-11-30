@@ -296,6 +296,7 @@ pub(crate) async fn run_llm_verifier(
         effort,
         max_output_tokens: 1_024,
         skip_tail_cache_write: true,
+        skip_conv_cache_writes: false,
         native_web: NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
     };

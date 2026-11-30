@@ -154,10 +154,12 @@ impl Agent {
             provider.supports_native_tool_search(),
         );
         let session_dir = persist_session.then_some(config.session_dir.as_path());
-        let session = SessionStore::create_with_workspace(
+        let session = SessionStore::create_with_runtime(
             session_dir,
             Some(config.workspace_root.clone()),
             config.model.clone(),
+            config.effort,
+            config.cache_ttl,
             effective_static_system_prompt(&config),
             tool_specs,
         )?;

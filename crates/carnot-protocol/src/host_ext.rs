@@ -13,16 +13,20 @@ use carnot_ext::{
     BoundaryAction, BoxFuture, CompactionHookAction, CompactionHookContext, Module,
     PromptInjection, ToolGateDecision, TurnBoundarySnapshot,
 };
-use carnot_tools::{BoxFuture as ToolBoxFuture, Tool};
+use carnot_tools::{BoxFuture as ToolBoxFuture, Tool, ToolProgressSink};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
-use tokio::sync::{Mutex, oneshot};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Mutex, Notify, oneshot};
 use tokio_util::sync::CancellationToken;
+
+/// Default idle timeout for `host/tool_call` (30m) so long-running host tools such as subagent
+/// delegation don't fail prematurely even if heartbeats are infrequent.
+pub const DEFAULT_HOST_TOOL_TIMEOUT_MS: u64 = 1_800_000;
 
 fn default_obj_schema() -> Value {
     json!({"type": "object", "properties": {}})
@@ -41,6 +45,9 @@ pub struct HostToolDecl {
     pub input_schema: Value,
     #[serde(default)]
     pub defer_loading: bool,
+    /// Optional per-tool idle timeout override in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
 }
 
 /// Handshake payload sent by a host in `host/register` when `--host-extension` is enabled.
@@ -54,24 +61,74 @@ pub struct HostRegistration {
     /// `"before_compact"`, `"select_effort"`.
     #[serde(default)]
     pub hooks: Vec<String>,
-    /// Per-callback timeout in milliseconds (default 300s to allow interactive approval gates).
+    /// Per-callback timeout in milliseconds for lifecycle hooks (default 300s to allow interactive
+    /// approval gates).
     #[serde(default = "default_host_timeout_ms")]
     pub timeout_ms: u64,
+    /// Idle timeout in milliseconds for `host/tool_call` invocations (defaults to `max(timeout_ms,
+    /// 1_800_000)` = 30m, and automatically resets on host progress/heartbeat/ping frames).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_timeout_ms: Option<u64>,
+}
+
+impl HostRegistration {
+    /// Resolves the effective idle timeout for `host/tool_call` invocations.
+    pub fn effective_tool_timeout(&self) -> Duration {
+        let ms = self
+            .tool_timeout_ms
+            .unwrap_or_else(|| self.timeout_ms.max(DEFAULT_HOST_TOOL_TIMEOUT_MS))
+            .max(1_000);
+        Duration::from_millis(ms)
+    }
+}
+
+#[derive(Clone)]
+enum BridgeOutput {
+    Stdout(Arc<Mutex<tokio::io::Stdout>>),
+    Custom(Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>),
+}
+
+impl BridgeOutput {
+    async fn write_frame(&self, frame: &Value) -> std::io::Result<()> {
+        let mut s = serde_json::to_string(frame).unwrap_or_else(|_| "{}".into());
+        s.push('\n');
+        match self {
+            Self::Stdout(stdout) => {
+                let mut w = stdout.lock().await;
+                w.write_all(s.as_bytes()).await?;
+                w.flush().await
+            }
+            Self::Custom(writer) => {
+                let mut w = writer.lock().await;
+                w.write_all(s.as_bytes()).await?;
+                w.flush().await
+            }
+        }
+    }
+}
+
+struct PendingCall {
+    tx: oneshot::Sender<Result<Value>>,
+    call_id: Option<String>,
+    keepalive: Arc<Notify>,
+    progress: Option<ToolProgressSink>,
 }
 
 /// Shared bidirectional JSON-RPC 2.0 writer + pending-response router for engine -> host requests.
 pub struct HostRpcBridge {
-    stdout: Arc<Mutex<tokio::io::Stdout>>,
+    output: BridgeOutput,
     next_id: AtomicU64,
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>,
+    pending: Arc<Mutex<HashMap<String, PendingCall>>>,
     closed: AtomicBool,
     timeout: Duration,
+    tool_timeout: Duration,
 }
 
 impl std::fmt::Debug for HostRpcBridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostRpcBridge")
             .field("timeout_ms", &self.timeout.as_millis())
+            .field("tool_timeout_ms", &self.tool_timeout.as_millis())
             .field("closed", &self.closed.load(Ordering::Acquire))
             .finish_non_exhaustive()
     }
@@ -81,8 +138,8 @@ impl std::fmt::Debug for HostRpcBridge {
 /// `pending` and emits a best-effort `host/cancel` notification so the parent host can cancel work.
 struct PendingCallGuard {
     id: String,
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value>>>>>,
-    stdout: Arc<Mutex<tokio::io::Stdout>>,
+    pending: Arc<Mutex<HashMap<String, PendingCall>>>,
+    output: BridgeOutput,
     armed: bool,
 }
 
@@ -99,7 +156,7 @@ impl Drop for PendingCallGuard {
         }
         let id = self.id.clone();
         let pending = Arc::clone(&self.pending);
-        let stdout = Arc::clone(&self.stdout);
+        let output = self.output.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let was_pending = pending.lock().await.remove(&id).is_some();
@@ -109,11 +166,7 @@ impl Drop for PendingCallGuard {
                         "method": "host/cancel",
                         "params": { "id": id },
                     });
-                    let mut s = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".into());
-                    s.push('\n');
-                    let mut w = stdout.lock().await;
-                    let _ = w.write_all(s.as_bytes()).await;
-                    let _ = w.flush().await;
+                    let _ = output.write_frame(&frame).await;
                 }
             });
         }
@@ -123,12 +176,36 @@ impl Drop for PendingCallGuard {
 impl HostRpcBridge {
     pub fn new(stdout: Arc<Mutex<tokio::io::Stdout>>, timeout: Duration) -> Self {
         Self {
-            stdout,
+            output: BridgeOutput::Stdout(stdout),
             next_id: AtomicU64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
             closed: AtomicBool::new(false),
             timeout,
+            tool_timeout: timeout,
         }
+    }
+
+    /// Constructs a bridge backed by an arbitrary async writer (useful for tests & custom transports).
+    pub fn with_writer<W: AsyncWrite + Send + Unpin + 'static>(
+        writer: W,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            output: BridgeOutput::Custom(Arc::new(Mutex::new(Box::new(writer)))),
+            next_id: AtomicU64::new(1),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            closed: AtomicBool::new(false),
+            timeout,
+            tool_timeout: timeout,
+        }
+    }
+
+    /// Overrides the idle timeout applied to `host/tool_call` invocations (separate from lifecycle
+    /// hook callbacks).
+    #[must_use]
+    pub fn with_tool_timeout(mut self, tool_timeout: Duration) -> Self {
+        self.tool_timeout = tool_timeout;
+        self
     }
 
     /// Sends a JSON-RPC 2.0 request from engine to host and awaits its correlated response.
@@ -145,6 +222,19 @@ impl HostRpcBridge {
         params: Value,
         cancel: CancellationToken,
     ) -> Result<Value> {
+        self.call_cancellable_with_options(method, params, cancel, None, None, None)
+            .await
+    }
+
+    async fn call_cancellable_with_options(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: CancellationToken,
+        call_id: Option<String>,
+        timeout_override: Option<Duration>,
+        progress: Option<ToolProgressSink>,
+    ) -> Result<Value> {
         if self.closed.load(Ordering::Acquire) {
             return Err(CarnotError::Extension {
                 extension: "host-rpc".into(),
@@ -155,8 +245,17 @@ impl HostRpcBridge {
             return Err(CarnotError::Cancelled);
         }
 
+        let idle_timeout = timeout_override.unwrap_or_else(|| {
+            if method == "host/tool_call" {
+                self.tool_timeout
+            } else {
+                self.timeout
+            }
+        });
+
         let id = format!("hreq-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
+        let keepalive = Arc::new(Notify::new());
         {
             let mut map = self.pending.lock().await;
             if self.closed.load(Ordering::Acquire) {
@@ -165,13 +264,21 @@ impl HostRpcBridge {
                     message: format!("host bridge closed before {method}"),
                 });
             }
-            map.insert(id.clone(), tx);
+            map.insert(
+                id.clone(),
+                PendingCall {
+                    tx,
+                    call_id,
+                    keepalive: Arc::clone(&keepalive),
+                    progress,
+                },
+            );
         }
 
         let mut guard = PendingCallGuard {
             id: id.clone(),
             pending: Arc::clone(&self.pending),
-            stdout: Arc::clone(&self.stdout),
+            output: self.output.clone(),
             armed: true,
         };
 
@@ -181,16 +288,7 @@ impl HostRpcBridge {
             "method": method,
             "params": params,
         });
-        let write_res = {
-            let mut s = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".into());
-            s.push('\n');
-            let mut w = self.stdout.lock().await;
-            match w.write_all(s.as_bytes()).await {
-                Ok(()) => w.flush().await,
-                Err(e) => Err(e),
-            }
-        };
-        if let Err(e) = write_res {
+        if let Err(e) = self.output.write_frame(&frame).await {
             guard.disarm();
             self.pending.lock().await.remove(&id);
             return Err(CarnotError::Extension {
@@ -199,27 +297,85 @@ impl HostRpcBridge {
             });
         }
 
-        let outcome = tokio::select! {
-            () = cancel.cancelled() => Err(CarnotError::Cancelled),
-            res = tokio::time::timeout(self.timeout, rx) => match res {
-                Ok(Ok(inner)) => {
+        let sleep = tokio::time::sleep(idle_timeout);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(CarnotError::Cancelled),
+                res = &mut rx => {
                     guard.disarm();
-                    inner
+                    return if let Ok(inner) = res {
+                        inner
+                    } else {
+                        Err(CarnotError::Extension {
+                            extension: "host-rpc".into(),
+                            message: format!("host channel closed while awaiting {method}"),
+                        })
+                    };
                 }
-                Ok(Err(_)) => {
-                    guard.disarm();
-                    Err(CarnotError::Extension {
-                        extension: "host-rpc".into(),
-                        message: format!("host channel closed while awaiting {method}"),
-                    })
+                () = keepalive.notified() => {
+                    sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                 }
-                Err(_) => Err(CarnotError::Extension {
+                () = &mut sleep => return Err(CarnotError::Extension {
                     extension: "host-rpc".into(),
                     message: format!("host callback `{method}` timed out"),
                 }),
             }
+        }
+    }
+
+    /// Resets the idle timeout deadline for matching pending engine -> host request(s) and
+    /// optionally forwards a live progress string to any attached [`ToolProgressSink`].
+    ///
+    /// - If `req_id` is `Some`, extends that specific `hreq-*` callback.
+    /// - Else if `call_id` is `Some`, extends pending `host/tool_call`(s) with that `call_id`.
+    /// - Else (global heartbeat / `ping`), extends all currently pending callbacks.
+    pub async fn touch_keepalive(
+        &self,
+        req_id: Option<&str>,
+        call_id: Option<&str>,
+        message: Option<&str>,
+    ) -> usize {
+        let mut sinks: Vec<ToolProgressSink> = Vec::new();
+        let touched = {
+            let map = self.pending.lock().await;
+            let mut count = 0usize;
+            if let Some(id) = req_id {
+                if let Some(entry) = map.get(id) {
+                    entry.keepalive.notify_one();
+                    if let Some(ref sink) = entry.progress {
+                        sinks.push(Arc::clone(sink));
+                    }
+                    count = 1;
+                }
+            } else if let Some(cid) = call_id {
+                for entry in map.values() {
+                    if entry.call_id.as_deref() == Some(cid) {
+                        entry.keepalive.notify_one();
+                        if let Some(ref sink) = entry.progress {
+                            sinks.push(Arc::clone(sink));
+                        }
+                        count += 1;
+                    }
+                }
+            } else {
+                for entry in map.values() {
+                    entry.keepalive.notify_one();
+                    if let Some(ref sink) = entry.progress {
+                        sinks.push(Arc::clone(sink));
+                    }
+                    count += 1;
+                }
+            }
+            count
         };
-        outcome
+        if let Some(msg) = message.map(str::trim).filter(|s| !s.is_empty()) {
+            for sink in sinks {
+                sink(msg.to_string());
+            }
+        }
+        touched
     }
 
     /// Routes an incoming JSON-RPC response frame (no `"method"` field) to its waiting caller.
@@ -228,7 +384,7 @@ impl HostRpcBridge {
         let Some(id) = frame.get("id").and_then(Value::as_str) else {
             return false;
         };
-        let Some(tx) = self.pending.lock().await.remove(id) else {
+        let Some(entry) = self.pending.lock().await.remove(id) else {
             return false;
         };
         let res = if let Some(err) = frame.get("error") {
@@ -243,7 +399,7 @@ impl HostRpcBridge {
         } else {
             Ok(frame.get("result").cloned().unwrap_or(Value::Null))
         };
-        let _ = tx.send(res);
+        let _ = entry.tx.send(res);
         true
     }
 
@@ -252,8 +408,8 @@ impl HostRpcBridge {
     pub async fn fail_all(&self, reason: &str) {
         self.closed.store(true, Ordering::Release);
         let mut map = self.pending.lock().await;
-        for (_, tx) in map.drain() {
-            let _ = tx.send(Err(CarnotError::Extension {
+        for (_, entry) in map.drain() {
+            let _ = entry.tx.send(Err(CarnotError::Extension {
                 extension: "host-rpc".into(),
                 message: reason.to_string(),
             }));
@@ -266,10 +422,14 @@ impl HostRpcBridge {
 pub struct HostRpcTool {
     spec: ToolSpec,
     bridge: Arc<HostRpcBridge>,
+    timeout_override: Option<Duration>,
 }
 
 impl HostRpcTool {
     pub fn new(decl: HostToolDecl, bridge: Arc<HostRpcBridge>) -> Self {
+        let timeout_override = decl
+            .timeout_ms
+            .map(|ms| Duration::from_millis(ms.max(1_000)));
         Self {
             spec: ToolSpec {
                 name: decl.name,
@@ -278,21 +438,24 @@ impl HostRpcTool {
                 defer_loading: decl.defer_loading,
             },
             bridge,
+            timeout_override,
         }
     }
 
-    fn run_with_id(
+    fn run_with_progress(
         &self,
         call_id: &str,
         input: Value,
         cancel: CancellationToken,
+        progress: Option<ToolProgressSink>,
     ) -> ToolBoxFuture<'_, Result<ToolOutput>> {
         let cid = call_id.to_string();
         let name = self.spec.name.clone();
         let bridge = Arc::clone(&self.bridge);
+        let timeout_override = self.timeout_override;
         Box::pin(async move {
             let res = bridge
-                .call_cancellable(
+                .call_cancellable_with_options(
                     "host/tool_call",
                     json!({
                         "call_id": cid,
@@ -300,6 +463,9 @@ impl HostRpcTool {
                         "input": input,
                     }),
                     cancel,
+                    (!cid.is_empty()).then_some(cid),
+                    timeout_override,
+                    progress,
                 )
                 .await;
             match res {
@@ -325,7 +491,7 @@ impl Tool for HostRpcTool {
         input: Value,
         cancel: CancellationToken,
     ) -> ToolBoxFuture<'_, Result<ToolOutput>> {
-        self.run_with_id("", input, cancel)
+        self.run_with_progress("", input, cancel, None)
     }
 
     fn execute_with_id<'a>(
@@ -334,7 +500,17 @@ impl Tool for HostRpcTool {
         input: Value,
         cancel: CancellationToken,
     ) -> ToolBoxFuture<'a, Result<ToolOutput>> {
-        self.run_with_id(call_id, input, cancel)
+        self.run_with_progress(call_id, input, cancel, None)
+    }
+
+    fn execute_with_progress<'a>(
+        &'a self,
+        call_id: &'a str,
+        input: Value,
+        cancel: CancellationToken,
+        progress: Option<ToolProgressSink>,
+    ) -> ToolBoxFuture<'a, Result<ToolOutput>> {
+        self.run_with_progress(call_id, input, cancel, progress)
     }
 }
 
@@ -713,5 +889,143 @@ impl Module for HostRpcModule {
                 _ => Ok(CompactionHookAction::Continue),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncBufReadExt;
+
+    #[test]
+    fn host_registration_defaults_tool_timeout_to_30m_and_honors_override() {
+        let reg: HostRegistration = serde_json::from_value(json!({})).expect("parse default");
+        assert_eq!(reg.timeout_ms, 300_000);
+        assert_eq!(
+            reg.effective_tool_timeout(),
+            Duration::from_millis(DEFAULT_HOST_TOOL_TIMEOUT_MS)
+        );
+
+        let custom: HostRegistration = serde_json::from_value(json!({
+            "timeout_ms": 60_000,
+            "tool_timeout_ms": 3_600_000,
+        }))
+        .expect("parse custom");
+        assert_eq!(custom.timeout_ms, 60_000);
+        assert_eq!(custom.effective_tool_timeout(), Duration::from_secs(3_600));
+    }
+
+    #[tokio::test]
+    async fn host_tool_call_extends_deadline_on_heartbeats_and_forwards_progress() {
+        let (client_writer, server_reader) = tokio::io::duplex(4096);
+        let bridge = Arc::new(
+            HostRpcBridge::with_writer(client_writer, Duration::from_millis(120))
+                .with_tool_timeout(Duration::from_millis(120)),
+        );
+        let tool = HostRpcTool::new(
+            HostToolDecl {
+                name: "delegate".into(),
+                description: "Run delegated worker".into(),
+                input_schema: json!({"type": "object"}),
+                defer_loading: false,
+                timeout_ms: None,
+            },
+            Arc::clone(&bridge),
+        );
+
+        let seen_progress = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = Arc::clone(&seen_progress);
+        let sink: ToolProgressSink = Arc::new(move |msg: String| {
+            seen_bg.lock().expect("lock").push(msg);
+        });
+
+        let tool_task = tokio::spawn(async move {
+            tool.execute_with_progress(
+                "toolu_delegate_1",
+                json!({"task": "analyze"}),
+                CancellationToken::new(),
+                Some(sink),
+            )
+            .await
+            .expect("tool execute")
+        });
+
+        // Read the outgoing `host/tool_call` frame to learn its `hreq-*` id.
+        let mut lines = tokio::io::BufReader::new(server_reader).lines();
+        let req_line = lines.next_line().await.expect("read").expect("line");
+        let req_frame: Value = serde_json::from_str(&req_line).expect("json");
+        assert_eq!(req_frame["method"], "host/tool_call");
+        let req_id = req_frame["id"].as_str().expect("id").to_string();
+
+        // Wait well past the 120ms idle timeout (4 x 60ms = 240ms total), sending heartbeats by
+        // `req_id`, `call_id`, and global heartbeat (`None`/`None`, as on `ping`).
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            bridge
+                .touch_keepalive(Some(&req_id), None, Some("worker started"))
+                .await,
+            1
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            bridge
+                .touch_keepalive(None, Some("toolu_delegate_1"), Some("50% complete"))
+                .await,
+            1
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(bridge.touch_keepalive(None, None, None).await, 1);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Deliver the final tool result after 240ms (> 2x idle timeout).
+        let delivered = bridge
+            .deliver_response(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": "delegate finished cleanly"}],
+                    "is_error": false
+                }
+            }))
+            .await;
+        assert!(delivered, "response must match still-alive pending call");
+
+        let out = tool_task.await.expect("join");
+        assert!(!out.is_error, "unexpected error: {}", out.text_only());
+        assert_eq!(out.text_only(), "delegate finished cleanly");
+        assert_eq!(
+            *seen_progress.lock().expect("lock"),
+            vec!["worker started".to_string(), "50% complete".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn host_tool_call_still_times_out_when_no_heartbeats_arrive() {
+        let (client_writer, _server_reader) = tokio::io::duplex(4096);
+        let bridge = Arc::new(
+            HostRpcBridge::with_writer(client_writer, Duration::from_millis(80))
+                .with_tool_timeout(Duration::from_millis(80)),
+        );
+        let tool = HostRpcTool::new(
+            HostToolDecl {
+                name: "delegate".into(),
+                description: "Run delegated worker".into(),
+                input_schema: json!({"type": "object"}),
+                defer_loading: false,
+                timeout_ms: None,
+            },
+            bridge,
+        );
+
+        let out = tool
+            .execute_with_id("toolu_stalled", json!({}), CancellationToken::new())
+            .await
+            .expect("tool execute");
+        assert!(out.is_error, "stalled call without heartbeats must fail");
+        assert!(
+            out.text_only().contains("timed out"),
+            "expected timeout message, got: {}",
+            out.text_only()
+        );
     }
 }
