@@ -10,6 +10,8 @@
 //!   - Compaction safety: never strands an orphan `tool_result` (S-1) and strips `Thinking` /
 //!     `redacted_thinking` blocks from the kept tail (S-2) so Anthropic signatures stay valid.
 
+mod image;
+
 use carnot_core::{CarnotError, Message, Result, Role, ToolSpec, Usage};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -347,7 +349,11 @@ impl SessionStore {
                     valid_end = line_end;
                 }
                 Ok(line_str) => match serde_json::from_str::<SessionEntry>(line_str) {
-                    Ok(entry) => {
+                    Ok(mut entry) => {
+                        // Sessions written before images were capped still hold oversized ones.
+                        if let SessionEntry::Message { message, .. } = &mut entry {
+                            image::fit_message_images(message);
+                        }
                         entries.push(entry);
                         valid_end = line_end;
                     }
@@ -552,7 +558,8 @@ impl SessionStore {
         Ok(store)
     }
 
-    pub fn push_message(&mut self, message: Message) -> Result<usize> {
+    pub fn push_message(&mut self, mut message: Message) -> Result<usize> {
+        image::fit_message_images(&mut message);
         let id = uuid::Uuid::now_v7().to_string();
         let entry = SessionEntry::Message {
             id: id.clone(),
