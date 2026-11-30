@@ -182,6 +182,7 @@ impl AnthropicProvider {
             wire_messages.push((role_str.into(), blocks, is_cp));
         }
 
+        drop_unanswered_server_tool_uses(&mut wire_messages);
         let last_idx = wire_messages.len().saturating_sub(1);
         let rolling_bp_idx = if req.skip_tail_cache_write {
             // One-shot compaction call: hit the warm prefix cached on the previous turn
@@ -328,35 +329,6 @@ fn encode_blocks(
     model: &str,
     require_thinking_signature: bool,
 ) -> Vec<Value> {
-    let mut out = encode_each_block(blocks, provider_id, model, require_thinking_signature);
-    drop_unanswered_server_tool_uses(&mut out);
-    out
-}
-
-/// Drops `server_tool_use` blocks whose result never came back in the same message.
-///
-/// A response can end right after one (seen with `tool_search_tool_regex` following a client
-/// `tool_use`); replaying it unanswered is an HTTP 400 on every later request of the session.
-fn drop_unanswered_server_tool_uses(blocks: &mut Vec<Value>) {
-    let answered: std::collections::HashSet<String> = blocks
-        .iter()
-        .filter_map(|b| b.get("tool_use_id").and_then(Value::as_str))
-        .map(str::to_owned)
-        .collect();
-    blocks.retain(|b| {
-        b.get("type").and_then(Value::as_str) != Some("server_tool_use")
-            || b.get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| answered.contains(id))
-    });
-}
-
-fn encode_each_block(
-    blocks: &[ContentBlock],
-    provider_id: &str,
-    model: &str,
-    require_thinking_signature: bool,
-) -> Vec<Value> {
     blocks
         .iter()
         .filter_map(|b| match b {
@@ -464,4 +436,30 @@ fn encode_each_block(
             }
         })
         .collect()
+}
+
+/// Drops `server_tool_use` blocks whose result appears nowhere in the request.
+///
+/// A response can end right after one (seen with `tool_search_tool_regex` following a client
+/// `tool_use`); replaying it unanswered is an HTTP 400 on every later request of the session.
+/// The last message is kept whole: after `pause_turn` its pending call is what the API resumes,
+/// and the result of an earlier call may sit in a later assistant message.
+fn drop_unanswered_server_tool_uses(messages: &mut [(String, Vec<Value>, bool)]) {
+    let answered: std::collections::HashSet<String> = messages
+        .iter()
+        .flat_map(|(_, blocks, _)| blocks)
+        .filter_map(|b| b.get("tool_use_id").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    let Some((_, earlier)) = messages.split_last_mut() else {
+        return;
+    };
+    for (_, blocks, _) in earlier {
+        blocks.retain(|b| {
+            b.get("type").and_then(Value::as_str) != Some("server_tool_use")
+                || b.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| answered.contains(id))
+        });
+    }
 }

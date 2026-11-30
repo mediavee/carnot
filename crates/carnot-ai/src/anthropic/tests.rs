@@ -475,3 +475,97 @@ fn unanswered_server_tool_use_is_not_replayed() {
         "only the answered server call is replayed"
     );
 }
+
+fn server_call_request(messages: Vec<Message>) -> ProviderRequest {
+    ProviderRequest {
+        model: "claude-opus-5-5".into(),
+        static_system_prompt: "STATIC".into(),
+        tools: Vec::new(),
+        prefix_hash: "abc".into(),
+        session_id: "sess-1".into(),
+        messages: messages.into_iter().map(Arc::new).collect(),
+        checkpoint_index: None,
+        cache_ttl: CacheTtl::Short,
+        effort: ReasoningEffort::Medium,
+        max_output_tokens: 32_768,
+        skip_tail_cache_write: false,
+        native_web: carnot_core::NativeWebConfig::default(),
+        ephemeral_tail_notes: Vec::new(),
+    }
+}
+
+fn opaque(raw: Value) -> ContentBlock {
+    ContentBlock::Opaque {
+        raw,
+        origin: Some(carnot_core::ContentOrigin {
+            api: API_ID.into(),
+            provider: "anthropic".into(),
+            model: "claude-opus-5-5".into(),
+        }),
+    }
+}
+
+fn server_tool_use_ids(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+        .filter(|b| b["type"] == "server_tool_use")
+        .filter_map(|b| b["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn server_call_answered_in_a_later_assistant_message_is_kept() {
+    let p = AnthropicProvider::new("test-key".into());
+    let req = server_call_request(vec![
+        Message::user_text("go"),
+        Message {
+            role: Role::Assistant,
+            content: vec![opaque(
+                json!({"type": "server_tool_use", "id": "srvtoolu_paused", "name": "web_search", "input": {}}),
+            )],
+        },
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                opaque(
+                    json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_paused", "content": []}),
+                ),
+                ContentBlock::Text {
+                    text: "done".into(),
+                },
+            ],
+        },
+    ]);
+    assert_eq!(
+        server_tool_use_ids(&p.build_body(&req)),
+        ["srvtoolu_paused"],
+        "a result in a later message answers the call"
+    );
+}
+
+#[test]
+fn pending_server_call_in_the_last_message_is_kept() {
+    let p = AnthropicProvider::new("test-key".into());
+    let req = server_call_request(vec![
+        Message::user_text("go"),
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Text {
+                    text: "searching".into(),
+                },
+                opaque(
+                    json!({"type": "server_tool_use", "id": "srvtoolu_pending", "name": "web_search", "input": {}}),
+                ),
+            ],
+        },
+    ]);
+    assert_eq!(
+        server_tool_use_ids(&p.build_body(&req)),
+        ["srvtoolu_pending"],
+        "after pause_turn the API resumes the pending call"
+    );
+}
