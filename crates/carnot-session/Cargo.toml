@@ -11,8 +11,10 @@ description = "Crash-safe append-only branching JSONL session store for Carnot"
 workspace = true
 
 [dependencies]
+base64.workspace = true
 blake3.workspace = true
 carnot-core.workspace = true
+image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

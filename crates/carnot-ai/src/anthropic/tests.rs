@@ -399,3 +399,173 @@ fn ephemeral_tail_notes_never_capture_cache_breakpoints_on_turn1_or_multiturn() 
         "ephemeral tail note must NEVER capture rolling BP4 on multi-turn runs"
     );
 }
+
+#[test]
+fn unanswered_server_tool_use_is_not_replayed() {
+    let p = AnthropicProvider::new("test-key".into());
+    let origin = Some(carnot_core::ContentOrigin {
+        api: API_ID.into(),
+        provider: "anthropic".into(),
+        model: "claude-opus-5-5".into(),
+    });
+    let server_use = |id: &str| ContentBlock::Opaque {
+        raw: json!({"type": "server_tool_use", "id": id, "name": "web_search", "input": {}}),
+        origin: origin.clone(),
+    };
+    let req = ProviderRequest {
+        model: "claude-opus-5-5".into(),
+        static_system_prompt: "STATIC".into(),
+        tools: Vec::new(),
+        prefix_hash: "abc".into(),
+        session_id: "sess-1".into(),
+        messages: vec![
+            Arc::new(Message::user_text("go")),
+            Arc::new(Message {
+                role: Role::Assistant,
+                content: vec![
+                    server_use("srvtoolu_answered"),
+                    ContentBlock::Opaque {
+                        raw: json!({
+                            "type": "web_search_tool_result",
+                            "tool_use_id": "srvtoolu_answered",
+                            "content": [],
+                        }),
+                        origin: origin.clone(),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "toolu_1".into(),
+                        name: "Bash".into(),
+                        input: json!({}),
+                        invalid_json: None,
+                        provider_meta: None,
+                        origin: origin.clone(),
+                    },
+                    server_use("srvtoolu_orphan"),
+                ],
+            }),
+            Arc::new(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "toolu_1".into(),
+                    content: vec![ToolResultBlock::text("ok")],
+                    is_error: false,
+                }],
+            }),
+        ],
+        checkpoint_index: None,
+        cache_ttl: CacheTtl::Short,
+        effort: ReasoningEffort::Medium,
+        max_output_tokens: 32_768,
+        skip_tail_cache_write: false,
+        native_web: carnot_core::NativeWebConfig::default(),
+        ephemeral_tail_notes: Vec::new(),
+    };
+    let body = p.build_body(&req);
+    let ids: Vec<&str> = body
+        .pointer("/messages/1/content")
+        .and_then(Value::as_array)
+        .expect("assistant content")
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("server_tool_use"))
+        .filter_map(|b| b.get("id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        ids,
+        ["srvtoolu_answered"],
+        "only the answered server call is replayed"
+    );
+}
+
+fn server_call_request(messages: Vec<Message>) -> ProviderRequest {
+    ProviderRequest {
+        model: "claude-opus-5-5".into(),
+        static_system_prompt: "STATIC".into(),
+        tools: Vec::new(),
+        prefix_hash: "abc".into(),
+        session_id: "sess-1".into(),
+        messages: messages.into_iter().map(Arc::new).collect(),
+        checkpoint_index: None,
+        cache_ttl: CacheTtl::Short,
+        effort: ReasoningEffort::Medium,
+        max_output_tokens: 32_768,
+        skip_tail_cache_write: false,
+        native_web: carnot_core::NativeWebConfig::default(),
+        ephemeral_tail_notes: Vec::new(),
+    }
+}
+
+fn opaque(raw: Value) -> ContentBlock {
+    ContentBlock::Opaque {
+        raw,
+        origin: Some(carnot_core::ContentOrigin {
+            api: API_ID.into(),
+            provider: "anthropic".into(),
+            model: "claude-opus-5-5".into(),
+        }),
+    }
+}
+
+fn server_tool_use_ids(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+        .filter(|b| b["type"] == "server_tool_use")
+        .filter_map(|b| b["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn server_call_answered_in_a_later_assistant_message_is_kept() {
+    let p = AnthropicProvider::new("test-key".into());
+    let req = server_call_request(vec![
+        Message::user_text("go"),
+        Message {
+            role: Role::Assistant,
+            content: vec![opaque(
+                json!({"type": "server_tool_use", "id": "srvtoolu_paused", "name": "web_search", "input": {}}),
+            )],
+        },
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                opaque(
+                    json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_paused", "content": []}),
+                ),
+                ContentBlock::Text {
+                    text: "done".into(),
+                },
+            ],
+        },
+    ]);
+    assert_eq!(
+        server_tool_use_ids(&p.build_body(&req)),
+        ["srvtoolu_paused"],
+        "a result in a later message answers the call"
+    );
+}
+
+#[test]
+fn pending_server_call_in_the_last_message_is_kept() {
+    let p = AnthropicProvider::new("test-key".into());
+    let req = server_call_request(vec![
+        Message::user_text("go"),
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Text {
+                    text: "searching".into(),
+                },
+                opaque(
+                    json!({"type": "server_tool_use", "id": "srvtoolu_pending", "name": "web_search", "input": {}}),
+                ),
+            ],
+        },
+    ]);
+    assert_eq!(
+        server_tool_use_ids(&p.build_body(&req)),
+        ["srvtoolu_pending"],
+        "after pause_turn the API resumes the pending call"
+    );
+}
