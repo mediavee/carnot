@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.2] - 2026-11-30
+
+### Fixes
+- Stop replaying a `server_tool_use` whose result never came back (a response can end right after one): the Anthropic API refused every later request of the session with HTTP 400. A call answered in a later message, or still pending after `pause_turn`, is kept.
+- Scale images to a 1568 px long edge when they enter a session and when a stored session loads: full-size screenshots broke Anthropic's many-image limit (HTTP 400) once a request carried more than 20 images. Sessions already stuck resume.
+
 ## [0.1.1] - 2026-11-27
 
 ### Performance & footprint
