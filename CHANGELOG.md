@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Features
+- `turn_start` events carry `message_id`, the session entry id the assistant message of that request is journaled under, reserved before it streams: a host can match live output to the journal. A retry of the same request (transient stream error, emergency compaction) announces the same id again; a request that is stopped, fails for good or ends in an empty refusal leaves its id unused. Consumers that ignore unknown fields are unaffected.
+
 ## [0.1.3] - 2026-12-01
 
 ### Features

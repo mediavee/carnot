@@ -312,6 +312,10 @@ impl Agent {
         let mut consecutive_emergency_compactions: u32 = 0;
         let mut last_compaction_turn: Option<u64> = None;
         let mut consecutive_stream_retries: u32 = 0;
+        // The entry id announced for the reply being requested. A retry of the same request
+        // (transient stream error, emergency compaction) announces it again, so the id a host
+        // bound while the failed attempt streamed is still the one journaled.
+        let mut reserved_message_id: Option<String> = None;
         let mut consecutive_max_tokens: u8 = 0;
         let mut consecutive_pause_turns: u8 = 0;
         let mut idle_turn_streak: u32 = 0;
@@ -463,9 +467,13 @@ impl Agent {
                 });
             }
 
+            let message_id = reserved_message_id
+                .get_or_insert_with(carnot_session::new_entry_id)
+                .clone();
             self.events.push(AgentEvent::TurnStart {
                 turn: turn_num,
                 context_tokens_est: ctx_est,
+                message_id: Some(message_id.clone()),
             });
 
             // Stream provider response, starting gate-verified eager read-only tools mid-stream!
@@ -697,9 +705,10 @@ impl Agent {
                 // triggers an immediate 0-token refusal classifier; usage and TurnEnd are still
                 // recorded so the session remains cleanly resumable.
                 if !(stop_reason == StopReason::Refusal && assistant_msg.content.is_empty()) {
-                    s.push_message(assistant_msg.clone())?;
+                    s.push_message_with_id(assistant_msg.clone(), message_id)?;
                 }
             }
+            reserved_message_id = None;
             self.events.push(AgentEvent::UsageRecorded {
                 turn: turn_num,
                 usage,
