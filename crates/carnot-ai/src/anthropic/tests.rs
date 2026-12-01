@@ -750,10 +750,19 @@ fn subscription_cloaks_system_billing_header_tools_and_preserves_4slot_cache_lad
         token: "gw-regular-bearer-token".into(),
         source: "env:ANTHROPIC_AUTH_TOKEN".into(),
     };
-    let gw = AnthropicProvider::from_spec(gw_spec);
+    let gw = AnthropicProvider::from_spec(gw_spec.clone());
     assert!(
         !gw.is_subscription(),
         "non-oat Bearer gateway token must not trigger subscription cloaking"
+    );
+
+    // Explicit `compat.claude_subscription = Some(true)` forces subscription framing even behind
+    // a secret-hiding key proxy that issues an opaque Bearer token.
+    gw_spec.compat.claude_subscription = Some(true);
+    let proxied = AnthropicProvider::from_spec(gw_spec);
+    assert!(
+        proxied.is_subscription(),
+        "compat.claude_subscription=true must activate subscription framing for proxy tokens"
     );
 }
 

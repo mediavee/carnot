@@ -40,8 +40,12 @@ const CLAUDE_CODE_TOOLS: [&str; 17] = [
     "WebSearch",
 ];
 
-/// Returns `true` when `spec` authenticates with a Claude subscription OAuth credential.
+/// Returns `true` when `spec` authenticates with a Claude subscription OAuth credential
+/// (or explicitly enables subscription framing via `compat.claude_subscription`).
 pub(super) fn is_claude_subscription(spec: &ResolvedProviderSpec) -> bool {
+    if let Some(explicit) = spec.compat.claude_subscription {
+        return explicit;
+    }
     match &spec.auth {
         ResolvedAuth::ClaudeCode { .. } => true,
         ResolvedAuth::OAuth { .. } => spec.compat.claude_subscription_oauth == Some(true),
