@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3] - 2026-12-01
+
+### Features
+- Add Claude Pro/Max OAuth PKCE login (`carnot auth login anthropic`, including `--manual` copy-code `code#state` and JSON token exchange/refresh), `ANTHROPIC_OAUTH_TOKEN` support, and declarative `compat.claude_subscription` override for secret-hiding key proxies.
+- Add Anthropic subscription wire adaptation (`claude-cli` headers, subscription betas, `x-anthropic-billing-header`, identity block, static prompt relocation preserving the 4-breakpoint cache ladder, and Claude Code tool name round-tripping).
+- Add opt-in `ClaudeCodeSource` (`--claude-code-credentials`, `claude_code_credentials = true` in `~/.carnot/config.toml`, `CarnotBuilder::claude_code_credentials`) to reuse `~/.claude/.credentials.json` and macOS Keychain sign-ins with locked atomic write-back and `claude -p` fallback.
+
 ## [0.1.2] - 2026-11-30
 
 ### Fixes
