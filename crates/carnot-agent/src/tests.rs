@@ -298,3 +298,232 @@ async fn empty_refusal_halts_cleanly_without_persisting_empty_assistant_message(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A provider answering each request with the next step: a scripted reply, a stream that fails
+/// after its first delta, or one that streams until it is cancelled.
+#[derive(Debug)]
+enum Step {
+    Reply(ScriptedTurn),
+    Fail { retryable: bool },
+    UntilCancelled,
+}
+
+#[derive(Debug)]
+struct StepProvider {
+    steps: std::sync::Mutex<std::collections::VecDeque<Step>>,
+    streaming: Arc<tokio::sync::Notify>,
+}
+
+impl StepProvider {
+    fn new(steps: Vec<Step>) -> Self {
+        Self {
+            steps: std::sync::Mutex::new(steps.into()),
+            streaming: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+impl carnot_ai::Provider for StepProvider {
+    fn name(&self) -> &'static str {
+        "steps"
+    }
+
+    fn stream(
+        &self,
+        _request: carnot_ai::ProviderRequest,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> carnot_ai::BoxFuture<'_, Result<tokio::sync::mpsc::Receiver<carnot_ai::StreamEvent>>> {
+        use carnot_ai::StreamEvent;
+        let step = self
+            .steps
+            .lock()
+            .expect("steps")
+            .pop_front()
+            .unwrap_or(Step::Reply(ScriptedTurn::text("Done.")));
+        let streaming = Arc::clone(&self.streaming);
+        Box::pin(async move {
+            let (tx, rx) = tokio::sync::mpsc::channel(32);
+            tokio::spawn(async move {
+                match step {
+                    Step::Reply(turn) => {
+                        for block in &turn.blocks {
+                            let event = match block {
+                                ContentBlock::Text { text } => StreamEvent::TextDelta(text.clone()),
+                                ContentBlock::ToolUse {
+                                    id, name, input, ..
+                                } => StreamEvent::ToolCallReady {
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                    input: input.clone(),
+                                    invalid_json: None,
+                                },
+                                _ => continue,
+                            };
+                            let _ = tx.send(event).await;
+                        }
+                        let message = carnot_core::Message {
+                            role: Role::Assistant,
+                            content: turn.blocks,
+                        };
+                        let _ = tx
+                            .send(StreamEvent::Done {
+                                message,
+                                usage: carnot_core::Usage::default(),
+                                stop_reason: turn.stop_reason,
+                                rate_limits: Vec::new(),
+                            })
+                            .await;
+                    }
+                    Step::Fail { retryable } => {
+                        let _ = tx.send(StreamEvent::TextDelta("partial".into())).await;
+                        let _ = tx
+                            .send(StreamEvent::Error {
+                                message: "boom".into(),
+                                retryable,
+                            })
+                            .await;
+                    }
+                    Step::UntilCancelled => {
+                        let _ = tx.send(StreamEvent::TextDelta("partial".into())).await;
+                        streaming.notify_one();
+                        cancel.cancelled().await;
+                        let _ = tx
+                            .send(StreamEvent::Error {
+                                message: "cancelled".into(),
+                                retryable: false,
+                            })
+                            .await;
+                    }
+                }
+            });
+            Ok(rx)
+        })
+    }
+}
+
+/// The ids each request announced and the ids of the assistant messages the journal on disk holds.
+struct Ids {
+    announced: Vec<String>,
+    eager_before_persist: bool,
+    journaled: Vec<String>,
+}
+
+async fn run_steps(
+    name: &str,
+    steps: Vec<Step>,
+    cancel_while_streaming: bool,
+) -> (Ids, Result<RunOutcome>) {
+    let dir = std::env::temp_dir().join(format!("carnot-{name}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join("note.txt"), "hello").expect("write");
+    let mut cfg = CarnotConfig::new(dir.clone());
+    cfg.modules.sandbox = false;
+    cfg.session_dir = dir.join("sessions");
+    let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+    let tools = ToolRegistry::with_canonical_lid_tools(&cfg, cas);
+    let provider = Arc::new(StepProvider::new(steps));
+    let streaming = Arc::clone(&provider.streaming);
+    let agent = Arc::new(Agent::new(cfg, provider, tools, Vec::new(), true).expect("agent"));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    if cancel_while_streaming {
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            streaming.notified().await;
+            stop.cancel();
+        });
+    }
+    let outcome = agent.prompt_with_cancel("start", cancel).await;
+
+    let mut announced = Vec::new();
+    let mut eager_before_persist = false;
+    for envelope in agent.event_log().replay_after(0) {
+        match envelope.event {
+            AgentEvent::TurnStart { message_id, .. } => {
+                announced.push(message_id.expect("a request announces its message id"));
+            }
+            AgentEvent::ToolStart { eager: true, .. } => eager_before_persist = true,
+            _ => {}
+        }
+    }
+    let path = agent.session_file().await.expect("persisted session");
+    let journaled = std::fs::read_to_string(path)
+        .expect("journal")
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("entry"))
+        .filter(|entry| entry["entry_type"] == "message" && entry["message"]["role"] == "assistant")
+        .map(|entry| entry["id"].as_str().expect("id").to_string())
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    (
+        Ids {
+            announced,
+            eager_before_persist,
+            journaled,
+        },
+        outcome,
+    )
+}
+
+#[tokio::test]
+async fn each_assistant_message_is_journaled_under_the_id_its_request_announced() {
+    let (ids, outcome) = run_steps(
+        "announced-ids",
+        vec![
+            Step::Reply(ScriptedTurn::tool_calls(vec![(
+                "c1",
+                "Read",
+                json!({"file_path": "note.txt"}),
+            )])),
+            Step::Reply(ScriptedTurn::text("all done")),
+        ],
+        false,
+    )
+    .await;
+    assert_eq!(outcome.expect("run").final_text, "all done");
+    // The read started while its message streamed, before that message was journaled.
+    assert!(ids.eager_before_persist);
+    assert_eq!(ids.journaled, ids.announced);
+}
+
+#[tokio::test]
+async fn a_request_that_fails_mid_message_leaves_its_announced_id_unused() {
+    let (ids, outcome) = run_steps(
+        "failed-ids",
+        vec![
+            Step::Fail { retryable: true },
+            Step::Reply(ScriptedTurn::text("recovered")),
+        ],
+        false,
+    )
+    .await;
+    assert_eq!(outcome.expect("run").final_text, "recovered");
+    // The retry announces a new id; the failed request's id names nothing in the journal.
+    assert_eq!(ids.announced.len(), 2);
+    assert_ne!(ids.announced[0], ids.announced[1]);
+    assert_eq!(ids.journaled, ids.announced[1..]);
+
+    let (ids, outcome) = run_steps("fatal-ids", vec![Step::Fail { retryable: false }], false).await;
+    assert!(outcome.is_err());
+    assert_eq!(ids.announced.len(), 1);
+    assert_eq!(ids.journaled, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_stopped_request_leaves_its_announced_id_unused() {
+    let (ids, outcome) = run_steps(
+        "stopped-ids",
+        vec![
+            Step::Reply(ScriptedTurn::tool_calls(vec![(
+                "c1",
+                "Read",
+                json!({"file_path": "note.txt"}),
+            )])),
+            Step::UntilCancelled,
+        ],
+        true,
+    )
+    .await;
+    assert!(outcome.is_err());
+    assert_eq!(ids.announced.len(), 2);
+    assert_eq!(ids.journaled, ids.announced[..1]);
+}

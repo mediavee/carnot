@@ -463,9 +463,11 @@ impl Agent {
                 });
             }
 
+            let message_id = carnot_session::new_entry_id();
             self.events.push(AgentEvent::TurnStart {
                 turn: turn_num,
                 context_tokens_est: ctx_est,
+                message_id: Some(message_id.clone()),
             });
 
             // Stream provider response, starting gate-verified eager read-only tools mid-stream!
@@ -697,7 +699,7 @@ impl Agent {
                 // triggers an immediate 0-token refusal classifier; usage and TurnEnd are still
                 // recorded so the session remains cleanly resumable.
                 if !(stop_reason == StopReason::Refusal && assistant_msg.content.is_empty()) {
-                    s.push_message(assistant_msg.clone())?;
+                    s.push_message_with_id(assistant_msg.clone(), message_id)?;
                 }
             }
             self.events.push(AgentEvent::UsageRecorded {

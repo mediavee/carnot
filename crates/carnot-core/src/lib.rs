@@ -1067,6 +1067,11 @@ pub enum AgentEvent {
     TurnStart {
         turn: u64,
         context_tokens_est: u64,
+        /// Session entry id the assistant message this request streams is persisted under, so a
+        /// consumer can match live output to the journal. A message that is never persisted
+        /// (stopped, failed or retried request, empty refusal) leaves the id unused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
     },
     TextDelta {
         delta: String,
@@ -1580,5 +1585,29 @@ mod tests {
         m.record_prefix_retention(12_000, 9_000);
         // 19k / 22k
         assert!((m.prefix_retention_rate() - (19_000.0 / 22_000.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_turn_start_reads_with_or_without_its_message_id() {
+        let old: AgentEvent =
+            serde_json::from_str(r#"{"event":"turn_start","turn":1,"context_tokens_est":5}"#)
+                .expect("the shape before the message id");
+        assert!(matches!(
+            old,
+            AgentEvent::TurnStart {
+                message_id: None,
+                ..
+            }
+        ));
+        let new = serde_json::to_value(AgentEvent::TurnStart {
+            turn: 1,
+            context_tokens_est: 5,
+            message_id: Some("01a2".into()),
+        })
+        .expect("serialize");
+        assert_eq!(
+            new,
+            serde_json::json!({"event": "turn_start", "turn": 1, "context_tokens_est": 5, "message_id": "01a2"})
+        );
     }
 }

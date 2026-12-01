@@ -145,6 +145,11 @@ pub fn compute_static_prefix_hash(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// A fresh session entry id: a `UUIDv7`, so ids sort by the millisecond they were made.
+pub fn new_entry_id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -558,9 +563,14 @@ impl SessionStore {
         Ok(store)
     }
 
-    pub fn push_message(&mut self, mut message: Message) -> Result<usize> {
+    pub fn push_message(&mut self, message: Message) -> Result<usize> {
+        self.push_message_with_id(message, new_entry_id())
+    }
+
+    /// Persists *message* under *id*, an id from [`new_entry_id`] reserved before the message
+    /// existed (an assistant reply announced while it streams).
+    pub fn push_message_with_id(&mut self, mut message: Message, id: String) -> Result<usize> {
         image::fit_message_images(&mut message);
-        let id = uuid::Uuid::now_v7().to_string();
         let entry = SessionEntry::Message {
             id: id.clone(),
             parent_id: self.last_message_id.clone(),
