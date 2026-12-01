@@ -411,6 +411,11 @@ pub struct CompatFlags {
     /// require Claude Code wire headers, billing block, and tool-name casing.
     #[serde(default)]
     pub claude_subscription_oauth: Option<bool>,
+    /// Explicitly force (`true`) or disable (`false`) Claude Pro/Max subscription wire framing
+    /// regardless of credential shape (e.g. when a local key proxy swaps a dummy Bearer token
+    /// for a real `sk-ant-oat` credential upstream).
+    #[serde(default)]
+    pub claude_subscription: Option<bool>,
 }
 
 impl CompatFlags {
@@ -507,6 +512,7 @@ impl CompatFlags {
             claude_subscription_oauth: ov
                 .claude_subscription_oauth
                 .or(self.claude_subscription_oauth),
+            claude_subscription: ov.claude_subscription.or(self.claude_subscription),
         }
     }
 }
