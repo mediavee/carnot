@@ -360,7 +360,8 @@ async fn write_http_response(
     stream.shutdown().await
 }
 
-/// Extracts an authorization `code` from either a full pasted callback URL or a bare code string.
+/// Extracts an authorization `code` from a full pasted callback URL, a `code#state` token
+/// (Anthropic copy-code page format), a `code=...&state=...` query string, or a bare code.
 pub fn extract_code_from_manual_input(input: &str, expected_state: Option<&str>) -> Result<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -397,6 +398,43 @@ pub fn extract_code_from_manual_input(input: &str, expected_state: Option<&str>)
                     "pasted callback URL is missing `code` query parameter".into(),
                 )
             });
+    }
+    if let Some((code_part, state_part)) = trimmed.split_once('#') {
+        let code = code_part.trim();
+        let state = state_part.trim();
+        if let Some(exp) = expected_state
+            && !state.is_empty()
+            && state != exp
+        {
+            return Err(oauth_err(
+                "oauth",
+                "OAuth callback CSRF `state` mismatch".into(),
+            ));
+        }
+        if code.is_empty() {
+            return Err(oauth_err(
+                "oauth",
+                "pasted authorization code before `#` is empty".into(),
+            ));
+        }
+        return Ok(code.to_string());
+    }
+    if trimmed.contains("code=") {
+        let params: BTreeMap<String, String> = url::form_urlencoded::parse(trimmed.as_bytes())
+            .into_owned()
+            .collect();
+        if let Some(exp) = expected_state
+            && let Some(got) = params.get("state").map(String::as_str)
+            && got != exp
+        {
+            return Err(oauth_err(
+                "oauth",
+                "OAuth callback CSRF `state` mismatch".into(),
+            ));
+        }
+        if let Some(code) = params.get("code").filter(|s| !s.is_empty()) {
+            return Ok(code.clone());
+        }
     }
     Ok(trimmed.to_string())
 }

@@ -19,7 +19,7 @@ use crate::builder::{build_agent, build_agent_full, load_image_blocks, resolve_o
 use crate::doctor::{run_doctor, run_mcp_cmd};
 use crate::hosts::{CliAcpHost, CliRpcHost, list_rpc_models};
 use carnot::{
-    AcpHost, AgentEvent, ContentBlock, HostRpcBridge, HostRpcModule, ProviderRegistry, RpcHost,
+    AcpHost, AgentEvent, ContentBlock, HostRpcBridge, HostRpcModule, RpcHost,
     assert_prefix_invariance, read_host_registration, serve_acp_stdio_with_host, serve_http,
     serve_rpc_stdio_with_extension, serve_rpc_stdio_with_host, try_handle_landlock_exec_arg,
 };
@@ -103,7 +103,7 @@ fn main() {
                 println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
                 return;
             }
-            Commands::Providers => match ProviderRegistry::load_default(&cli.provider_configs) {
+            Commands::Providers => match cli.load_provider_registry() {
                 Ok(reg) => {
                     let out = json!({
                         "registered_api_adapters": reg.registered_apis(),
@@ -117,42 +117,40 @@ fn main() {
                     std::process::exit(1);
                 }
             },
-            Commands::Models { json, resolve, all } => {
-                match ProviderRegistry::load_default(&cli.provider_configs) {
-                    Ok(reg) => {
-                        if let Some(reference) = resolve {
-                            if let Some((prov, model)) = reg.resolve_model_spec(reference, None) {
-                                println!("{prov}/{model}");
-                                return;
-                            }
-                            eprintln!("models error: could not resolve `{reference}`");
-                            std::process::exit(1);
+            Commands::Models { json, resolve, all } => match cli.load_provider_registry() {
+                Ok(reg) => {
+                    if let Some(reference) = resolve {
+                        if let Some((prov, model)) = reg.resolve_model_spec(reference, None) {
+                            println!("{prov}/{model}");
+                            return;
                         }
-                        let models = list_rpc_models(&reg, *all);
-                        if *json {
-                            let out = json!({ "models": models });
-                            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
-                        } else if models.is_empty() {
-                            println!(
-                                "No models available (configure provider credentials first or pass --all)."
-                            );
-                        } else {
-                            println!("{:<20} {:<38} {:>10}", "provider", "model", "context");
-                            for m in models {
-                                let ctx = m
-                                    .context_window
-                                    .map_or_else(|| "-".into(), |c| format!("{}k", c / 1000));
-                                println!("{:<20} {:<38} {:>10}", m.provider, m.id, ctx);
-                            }
-                        }
-                        return;
-                    }
-                    Err(e) => {
-                        eprintln!("models error: {e}");
+                        eprintln!("models error: could not resolve `{reference}`");
                         std::process::exit(1);
                     }
+                    let models = list_rpc_models(&reg, *all);
+                    if *json {
+                        let out = json!({ "models": models });
+                        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+                    } else if models.is_empty() {
+                        println!(
+                            "No models available (configure provider credentials first or pass --all)."
+                        );
+                    } else {
+                        println!("{:<20} {:<38} {:>10}", "provider", "model", "context");
+                        for m in models {
+                            let ctx = m
+                                .context_window
+                                .map_or_else(|| "-".into(), |c| format!("{}k", c / 1000));
+                            println!("{:<20} {:<38} {:>10}", m.provider, m.id, ctx);
+                        }
+                    }
+                    return;
                 }
-            }
+                Err(e) => {
+                    eprintln!("models error: {e}");
+                    std::process::exit(1);
+                }
+            },
             _ => {}
         }
     }
@@ -328,11 +326,17 @@ async fn async_main(cli: Cli, cwd: PathBuf) -> i32 {
                         || !std::io::stdout().is_terminal()
                         || std::env::var_os("CARNOT_PLAIN").is_some()
                         || matches!(std::env::var("TERM").ok().as_deref(), Some("dumb"));
-                    let reg_opt = ProviderRegistry::load_default(&cli.provider_configs).ok();
+                    let reg_opt = cli.load_provider_registry().ok();
                     let default_provider = cli.resolved_provider(reg_opt.as_ref());
                     #[cfg(feature = "tui")]
                     let rc = if want_plain {
-                        repl::run_repl(agent, default_provider, cli.provider_configs.clone()).await
+                        repl::run_repl(
+                            agent,
+                            default_provider,
+                            cli.provider_configs.clone(),
+                            cli.claude_code_source(),
+                        )
+                        .await
                     } else {
                         carnot_tui::run_tui(
                             agent,
@@ -340,6 +344,7 @@ async fn async_main(cli: Cli, cwd: PathBuf) -> i32 {
                                 default_provider,
                                 provider_configs: cli.provider_configs.clone(),
                                 active_extensions: active_extension_badges(&cli),
+                                claude_code_credentials: cli.claude_code_credentials,
                             },
                         )
                         .await
@@ -347,7 +352,13 @@ async fn async_main(cli: Cli, cwd: PathBuf) -> i32 {
                     #[cfg(not(feature = "tui"))]
                     let rc = {
                         let _ = want_plain;
-                        repl::run_repl(agent, default_provider, cli.provider_configs.clone()).await
+                        repl::run_repl(
+                            agent,
+                            default_provider,
+                            cli.provider_configs.clone(),
+                            cli.claude_code_source(),
+                        )
+                        .await
                     };
                     mcp.shutdown_all().await;
                     return rc;

@@ -12,12 +12,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+mod claude_code;
 mod flows;
 mod pkce;
 mod store;
 #[cfg(test)]
 mod tests;
 
+pub use claude_code::{ClaudeCodeInspection, ClaudeCodeSource};
 pub use flows::{login_with_oauth, refresh_stored_token, save_manual_token};
 pub use pkce::{
     extract_code_from_manual_input, generate_oauth_state, generate_pkce_pair, now_epoch_secs,
@@ -58,11 +60,25 @@ pub enum OAuthFlow {
     PkceKeyExchange,
 }
 
+/// Wire encoding for OAuth 2.0 token exchange and refresh requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthTokenEncoding {
+    /// Standard RFC 6749 `application/x-www-form-urlencoded` body.
+    #[default]
+    Form,
+    /// JSON body (`application/json`), used by providers such as Anthropic's OAuth token endpoint.
+    Json,
+}
+
 /// Declarative per-provider OAuth 2.0 configuration in `providers.json` / `~/.carnot/providers.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OAuthConfig {
     #[serde(default)]
     pub flow: OAuthFlow,
+    /// Wire encoding for token exchange and refresh requests (`form` by default, or `json`).
+    #[serde(default)]
+    pub token_encoding: OAuthTokenEncoding,
     #[serde(default)]
     pub authorize_url: Option<String>,
     #[serde(default)]
@@ -80,10 +96,19 @@ pub struct OAuthConfig {
     pub client_secret_env: Option<String>,
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// Hostname used in loopback `redirect_uri` (defaults to `"127.0.0.1"`; set `"localhost"` when required).
+    #[serde(default)]
+    pub redirect_host: Option<String>,
     #[serde(default)]
     pub redirect_port: Option<u16>,
     #[serde(default)]
     pub callback_path: Option<String>,
+    /// Explicit `redirect_uri` for manual copy-code flows (e.g. a provider-hosted code display page).
+    #[serde(default)]
+    pub manual_redirect_uri: Option<String>,
+    /// Include `state` in the token exchange request body (required by some providers alongside `code`).
+    #[serde(default)]
+    pub send_state_on_exchange: bool,
     #[serde(default)]
     pub extra_auth_params: BTreeMap<String, String>,
     #[serde(default)]
@@ -127,6 +152,14 @@ impl OAuthConfig {
             .filter(|p| p.starts_with('/'))
             .unwrap_or("/callback")
     }
+
+    pub fn redirect_host(&self) -> &str {
+        self.redirect_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .unwrap_or("127.0.0.1")
+    }
 }
 
 /// Persisted OAuth/credential entry in `~/.carnot/auth.json`.
@@ -146,6 +179,8 @@ pub struct OAuthStoredToken {
     pub client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_encoding: Option<OAuthTokenEncoding>,
     #[serde(default)]
     pub updated_at_epoch_secs: u64,
 }

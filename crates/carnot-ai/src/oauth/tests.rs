@@ -408,6 +408,7 @@ async fn shared_manager_deduplicates_concurrent_expiry_and_401_refreshes() {
         scope: None,
         client_id: Some("cid".into()),
         token_url: Some(format!("http://{addr}/token")),
+        token_encoding: None,
         updated_at_epoch_secs: now_epoch_secs(),
     };
     store.save("sf-prof", expiring.clone()).expect("save");
@@ -496,6 +497,7 @@ fn auth_store_concurrent_saves_and_logout_during_refresh_are_safe() {
                 scope: None,
                 client_id: None,
                 token_url: None,
+                token_encoding: None,
                 updated_at_epoch_secs: now_epoch_secs(),
             },
         )
@@ -503,5 +505,257 @@ fn auth_store_concurrent_saves_and_logout_during_refresh_are_safe() {
     assert!(!updated);
     assert!(store.get("prof-0").expect("get").is_none());
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extract_code_parses_hash_state_and_rejects_mismatch() {
+    assert_eq!(
+        extract_code_from_manual_input("abc123#mine", Some("mine")).expect("matching state"),
+        "abc123",
+        "code#state with matching state must extract code"
+    );
+    assert_eq!(
+        extract_code_from_manual_input("abc123", Some("mine")).expect("bare code"),
+        "abc123",
+        "bare code without state must pass"
+    );
+    assert!(
+        extract_code_from_manual_input("abc123#theirs", Some("mine")).is_err(),
+        "mismatched state after # must be rejected"
+    );
+    assert!(
+        extract_code_from_manual_input("#mine", Some("mine")).is_err(),
+        "empty code before # must be rejected"
+    );
+    assert_eq!(
+        extract_code_from_manual_input("code=xyz&state=mine", Some("mine")).expect("query"),
+        "xyz",
+        "query-formatted paste must extract code"
+    );
+}
+
+#[tokio::test]
+async fn json_pkce_copy_code_and_json_refresh_match_anthropic_wire_format() {
+    let mock_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock");
+    let mock_addr = mock_listener.local_addr().expect("addr");
+    let server_task = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (mut s, _) = mock_listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).await.expect("read");
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let lower = req.to_ascii_lowercase();
+            assert!(
+                lower.contains("content-type: application/json"),
+                "JSON token encoding must send application/json: {req}"
+            );
+            let raw_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+            let parsed: serde_json::Value =
+                serde_json::from_str(raw_body).expect("JSON token request body");
+            let body = if attempt == 0 {
+                assert_eq!(
+                    parsed["grant_type"], "authorization_code",
+                    "exchange grant_type"
+                );
+                assert_eq!(parsed["code"], "copied-code", "exchange code");
+                assert_eq!(
+                    parsed["redirect_uri"], "https://platform.claude.com/oauth/code/callback",
+                    "manual redirect uri"
+                );
+                assert!(
+                    parsed["state"].as_str().is_some_and(|st| !st.is_empty()),
+                    "exchange must include state when send_state_on_exchange is true"
+                );
+                assert!(
+                    parsed["code_verifier"]
+                        .as_str()
+                        .is_some_and(|v| v.len() == 64),
+                    "exchange must include PKCE verifier"
+                );
+                r#"{"access_token":"sk-ant-oat01-a","refresh_token":"ref-a","expires_in":3600}"#
+            } else {
+                assert_eq!(parsed["grant_type"], "refresh_token", "refresh grant_type");
+                assert_eq!(parsed["refresh_token"], "ref-a", "refresh token sent");
+                assert_eq!(parsed["client_id"], "anthropic-cid", "client_id sent");
+                r#"{"access_token":"sk-ant-oat01-b","expires_in":7200}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).await.expect("write");
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("carnot-oauth-json-{}", Uuid::new_v4()));
+    let store = AuthStore::open(dir.join("auth.json"));
+    let mut extra_auth = BTreeMap::new();
+    extra_auth.insert("code".into(), "true".into());
+    let cfg = OAuthConfig {
+        flow: OAuthFlow::Pkce,
+        token_encoding: OAuthTokenEncoding::Json,
+        authorize_url: Some("https://claude.ai/oauth/authorize".into()),
+        token_url: Some(format!("http://{mock_addr}/v1/oauth/token")),
+        client_id: Some("anthropic-cid".into()),
+        scopes: vec!["user:inference".into()],
+        redirect_host: Some("localhost".into()),
+        manual_redirect_uri: Some("https://platform.claude.com/oauth/code/callback".into()),
+        send_state_on_exchange: true,
+        extra_auth_params: extra_auth,
+        ..Default::default()
+    };
+    let opts = OAuthLoginOptions {
+        manual_callback: true,
+        open_browser: false,
+        timeout: Duration::from_secs(10),
+        ..Default::default()
+    };
+
+    let captured_state = std::sync::Mutex::new(String::new());
+    let tok = login_with_oauth(
+        "anthropic",
+        &cfg,
+        &store,
+        &opts,
+        |prompt| {
+            if let OAuthPrompt::OpenUrl {
+                url,
+                callback_url,
+                manual_paste,
+            } = prompt
+            {
+                assert!(manual_paste, "manual_paste flag");
+                assert_eq!(
+                    callback_url, "https://platform.claude.com/oauth/code/callback",
+                    "prompt callback_url must use manual_redirect_uri"
+                );
+                let parsed = Url::parse(&url).expect("parse auth url");
+                let params: BTreeMap<String, String> = parsed.query_pairs().into_owned().collect();
+                assert_eq!(
+                    params.get("code").map(String::as_str),
+                    Some("true"),
+                    "code=true"
+                );
+                *captured_state.lock().expect("lock") =
+                    params.get("state").cloned().expect("state param");
+            }
+        },
+        || {
+            let st = captured_state.lock().expect("lock").clone();
+            Ok(format!("copied-code#{st}\n"))
+        },
+    )
+    .await
+    .expect("json pkce copy-code login");
+
+    assert_eq!(tok.access_token, "sk-ant-oat01-a", "initial token");
+    assert_eq!(
+        tok.token_encoding,
+        Some(OAuthTokenEncoding::Json),
+        "token_encoding must be persisted for cfg-less refresh"
+    );
+
+    // Refresh without passing `oauth_cfg`: stored `token_encoding: Some(Json)` must still send JSON!
+    let refreshed = refresh_stored_token("anthropic", None, &store)
+        .await
+        .expect("json refresh");
+    assert_eq!(refreshed.access_token, "sk-ant-oat01-b", "refreshed token");
+    assert_eq!(
+        refreshed.refresh_token.as_deref(),
+        Some("ref-a"),
+        "refresh must preserve prior refresh_token when omitted"
+    );
+
+    server_task.await.expect("server");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pkce_localhost_redirect_host_falls_back_when_preferred_port_is_busy() {
+    let busy = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("busy port");
+    let busy_port = busy.local_addr().expect("busy addr").port();
+
+    let mock_listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock");
+    let mock_addr = mock_listener.local_addr().expect("addr");
+    let server_task = tokio::spawn(async move {
+        let (mut s, _) = mock_listener.accept().await.expect("accept");
+        let mut buf = [0u8; 4096];
+        let _ = s.read(&mut buf).await.expect("read");
+        let body = r#"{"access_token":"tok-fb","refresh_token":"ref-fb","expires_in":3600}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(resp.as_bytes()).await.expect("write");
+    });
+
+    let dir = std::env::temp_dir().join(format!("carnot-oauth-fb-{}", Uuid::new_v4()));
+    let store = AuthStore::open(dir.join("auth.json"));
+    let cfg = OAuthConfig {
+        flow: OAuthFlow::Pkce,
+        authorize_url: Some("https://claude.ai/oauth/authorize".into()),
+        token_url: Some(format!("http://{mock_addr}/token")),
+        client_id: Some("cid".into()),
+        redirect_host: Some("localhost".into()),
+        redirect_port: Some(busy_port),
+        ..Default::default()
+    };
+    let opts = OAuthLoginOptions {
+        open_browser: false,
+        timeout: Duration::from_secs(10),
+        ..Default::default()
+    };
+
+    let tok = login_with_oauth(
+        "fb-test",
+        &cfg,
+        &store,
+        &opts,
+        |prompt| {
+            if let OAuthPrompt::OpenUrl { url, callback_url, .. } = prompt {
+                assert!(
+                    callback_url.starts_with("http://localhost:"),
+                    "redirect_host must use localhost: {callback_url}"
+                );
+                let cb = Url::parse(&callback_url).expect("parse cb");
+                let port = cb.port().expect("port");
+                assert_ne!(
+                    port, busy_port,
+                    "must fall back to a free port when preferred port is busy"
+                );
+                let parsed = Url::parse(&url).expect("parse auth url");
+                let state = parsed
+                    .query_pairs()
+                    .find(|(k, _)| k == "state")
+                    .map(|(_, v)| v.into_owned())
+                    .expect("state");
+                tokio::spawn(async move {
+                    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                        .await
+                        .expect("connect cb");
+                    let req = format!(
+                        "GET /callback?code=cb-code&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                    );
+                    stream.write_all(req.as_bytes()).await.expect("write cb");
+                    let mut sink = [0u8; 512];
+                    let _ = stream.read(&mut sink).await;
+                });
+            }
+        },
+        || unreachable!("loopback callback should not read stdin"),
+    )
+    .await
+    .expect("fallback login");
+
+    assert_eq!(tok.access_token, "tok-fb", "fallback token");
+    drop(busy);
+    server_task.await.expect("server");
     let _ = std::fs::remove_dir_all(&dir);
 }

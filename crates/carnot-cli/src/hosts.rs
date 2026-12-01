@@ -30,7 +30,7 @@ impl CliAcpHost {
 
 impl AcpHost for CliAcpHost {
     fn available_models(&self) -> Vec<AcpModelInfo> {
-        let Ok(reg) = ProviderRegistry::load_default(&self.cli.provider_configs) else {
+        let Ok(reg) = self.cli.load_provider_registry() else {
             return Vec::new();
         };
         let cat = reg.catalog();
@@ -57,7 +57,7 @@ impl AcpHost for CliAcpHost {
     }
 
     fn resolve_model(&self, model_id: &str) -> carnot::Result<ResolvedAcpModel> {
-        let reg = ProviderRegistry::load_default(&self.cli.provider_configs)?;
+        let reg = self.cli.load_provider_registry()?;
         let (prov_id, resolved_id) = reg.resolve_model_spec(model_id, None).unwrap_or_else(|| {
             (
                 self.cli.resolved_provider(Some(&reg)),
@@ -135,7 +135,7 @@ pub(crate) fn list_rpc_models(
 
 impl RpcHost for CliRpcHost {
     fn list_models(&self) -> Vec<RpcModelInfo> {
-        let Ok(reg) = ProviderRegistry::load_default(&self.cli.provider_configs) else {
+        let Ok(reg) = self.cli.load_provider_registry() else {
             return Vec::new();
         };
         list_rpc_models(&reg, false)
@@ -146,7 +146,7 @@ impl RpcHost for CliRpcHost {
         model_spec: &str,
         provider_override: Option<&str>,
     ) -> carnot::Result<ResolvedRpcModel> {
-        let reg = ProviderRegistry::load_default(&self.cli.provider_configs)?;
+        let reg = self.cli.load_provider_registry()?;
         let (prov_id, model_id) = reg
             .resolve_model_spec(model_spec, provider_override)
             .unwrap_or_else(|| {

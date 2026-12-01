@@ -1056,6 +1056,7 @@ async fn conformance_oauth_reactive_401_refresh_and_query_params() {
         scope: None,
         client_id: Some("cid".into()),
         token_url: Some(format!("http://{addr}/oauth/token")),
+        token_encoding: None,
         updated_at_epoch_secs: crate::oauth::now_epoch_secs(),
     };
     store.save("oauth-test", tok.clone()).expect("save");

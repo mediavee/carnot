@@ -9,7 +9,7 @@
 //! layered/overridden at runtime by `~/.carnot/providers.json` and explicit `--provider-config`.
 
 use crate::compat::json_merge_patch;
-use crate::oauth::{AuthStore, OAuthConfig, OAuthTokenManager};
+use crate::oauth::{AuthStore, ClaudeCodeSource, OAuthConfig, OAuthTokenManager};
 use carnot_core::{CarnotError, ModelPricing, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -28,6 +28,10 @@ pub struct ProviderCatalog {
     pub providers: BTreeMap<String, ProviderEntry>,
     #[serde(default)]
     pub models: BTreeMap<String, ModelEntry>,
+    /// Opt-in Claude Code sign-in source (`~/.claude/.credentials.json` + macOS Keychain).
+    /// Never populated implicitly; must be attached by the caller.
+    #[serde(skip)]
+    claude_code: Option<Arc<ClaudeCodeSource>>,
 }
 
 fn default_schema_version() -> u32 {
@@ -144,6 +148,7 @@ pub enum AuthScheme {
     Header,
     Query,
     Oauth,
+    ClaudeCode,
     None,
 }
 
@@ -185,6 +190,10 @@ pub enum ResolvedAuth {
         manager: Arc<OAuthTokenManager>,
         source: String,
     },
+    ClaudeCode {
+        claude_code: Arc<ClaudeCodeSource>,
+        source: String,
+    },
 }
 
 impl std::fmt::Debug for ResolvedAuth {
@@ -210,6 +219,11 @@ impl std::fmt::Debug for ResolvedAuth {
                 .finish(),
             Self::OAuth { source, .. } => f
                 .debug_struct("ResolvedAuth::OAuth")
+                .field("token", &"<redacted>")
+                .field("source", source)
+                .finish(),
+            Self::ClaudeCode { source, .. } => f
+                .debug_struct("ResolvedAuth::ClaudeCode")
                 .field("token", &"<redacted>")
                 .field("source", source)
                 .finish(),
@@ -246,15 +260,15 @@ impl ResolvedAuth {
 
     pub fn apply_to_request(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match self {
-            Self::None | Self::Query { .. } | Self::OAuth { .. } => req,
+            Self::None | Self::Query { .. } | Self::OAuth { .. } | Self::ClaudeCode { .. } => req,
             Self::Bearer { token, .. } => req.bearer_auth(token),
             Self::Header { name, value, .. } => req.header(name.as_str(), value.as_str()),
         }
     }
 
     /// Async auth application that supports proactive & compare-and-swap OAuth token refresh.
-    /// Returns the modified `RequestBuilder` and (for OAuth) the exact access token attached so
-    /// an HTTP `401` retry can pass it as `rejected_token` to deduplicate concurrent refreshes.
+    /// Returns the modified `RequestBuilder` and (for OAuth / Claude Code) the exact access token
+    /// attached so an HTTP `401` retry can pass it as `rejected_token` to deduplicate concurrent refreshes.
     pub async fn apply_to_request_async(
         &self,
         req: reqwest::RequestBuilder,
@@ -265,14 +279,20 @@ impl ResolvedAuth {
                 let token = manager.access_token(rejected_token).await?;
                 Ok((req.bearer_auth(&token), Some(token)))
             }
+            Self::ClaudeCode { claude_code, .. } => {
+                let token = claude_code.access_token(rejected_token).await?;
+                Ok((req.bearer_auth(&token), Some(token)))
+            }
             other => Ok((other.apply_to_request(req), None)),
         }
     }
 
-    /// True if this credential can be refreshed (e.g., OAuth with a stored `refresh_token`).
+    /// True if this credential can be refreshed (e.g., OAuth with a stored `refresh_token`,
+    /// or an opt-in Claude Code sign-in source).
     pub fn supports_refresh(&self) -> bool {
         match self {
             Self::OAuth { manager, .. } => manager.supports_refresh(),
+            Self::ClaudeCode { .. } => true,
             _ => false,
         }
     }
@@ -283,7 +303,8 @@ impl ResolvedAuth {
             Self::Bearer { source, .. }
             | Self::Header { source, .. }
             | Self::Query { source, .. }
-            | Self::OAuth { source, .. } => source,
+            | Self::OAuth { source, .. }
+            | Self::ClaudeCode { source, .. } => source,
         }
     }
 }
@@ -386,6 +407,10 @@ pub struct CompatFlags {
     /// Emit `""` instead of `null` for empty assistant `content` on tool-calling messages.
     #[serde(default)]
     pub empty_assistant_content_as_empty_string: Option<bool>,
+    /// OAuth tokens for this Anthropic provider represent a Claude Pro/Max subscription and
+    /// require Claude Code wire headers, billing block, and tool-name casing.
+    #[serde(default)]
+    pub claude_subscription_oauth: Option<bool>,
 }
 
 impl CompatFlags {
@@ -479,6 +504,9 @@ impl CompatFlags {
             empty_assistant_content_as_empty_string: ov
                 .empty_assistant_content_as_empty_string
                 .or(self.empty_assistant_content_as_empty_string),
+            claude_subscription_oauth: ov
+                .claude_subscription_oauth
+                .or(self.claude_subscription_oauth),
         }
     }
 }
@@ -750,6 +778,24 @@ impl ProviderCatalog {
         Ok(Arc::try_unwrap(arc).unwrap_or_else(|shared| (*shared).clone()))
     }
 
+    /// Attaches an opt-in [`ClaudeCodeSource`] so `claude-code` auth entries can reuse an
+    /// existing Claude Code sign-in.
+    #[must_use]
+    pub fn with_claude_code(mut self, source: Arc<ClaudeCodeSource>) -> Self {
+        self.claude_code = Some(source);
+        self
+    }
+
+    /// Sets or clears the opt-in [`ClaudeCodeSource`].
+    pub fn set_claude_code(&mut self, source: Option<Arc<ClaudeCodeSource>>) {
+        self.claude_code = source;
+    }
+
+    /// Returns the attached opt-in [`ClaudeCodeSource`], if configured.
+    pub fn claude_code(&self) -> Option<&Arc<ClaudeCodeSource>> {
+        self.claude_code.as_ref()
+    }
+
     pub fn merge_file(&mut self, path: &Path) -> Result<()> {
         let raw = std::fs::read_to_string(path).map_err(|e| CarnotError::Provider {
             provider: "catalog".into(),
@@ -987,7 +1033,12 @@ impl ProviderCatalog {
         let auth_chain = route
             .filter(|r| !r.auth_chain.is_empty())
             .map_or(entry.auth_chain.as_slice(), |r| r.auth_chain.as_slice());
-        let auth = resolve_auth_chain(canonical_id, auth_chain, entry.oauth.as_ref())?;
+        let auth = resolve_auth_chain(
+            canonical_id,
+            auth_chain,
+            entry.oauth.as_ref(),
+            self.claude_code.as_ref(),
+        )?;
 
         // Model-level API override > provider model_route API > provider default API
         let model_entry = effective_model.and_then(|m| self.find_model(m));
@@ -1082,6 +1133,7 @@ impl ProviderCatalog {
                     &entry.auth_chain,
                     entry.oauth.as_ref(),
                     &stored_tokens,
+                    self.claude_code.as_ref(),
                 ) {
                     Some(src) => (true, src),
                     None => (false, "missing".into()),
@@ -1113,6 +1165,7 @@ fn probe_auth_chain(
     chain: &[AuthEntry],
     oauth_cfg: Option<&OAuthConfig>,
     stored_tokens: &BTreeMap<String, crate::oauth::OAuthStoredToken>,
+    claude_code: Option<&Arc<ClaudeCodeSource>>,
 ) -> Option<String> {
     if chain.is_empty() {
         return Some("none".into());
@@ -1127,6 +1180,14 @@ fn probe_auth_chain(
                 && (!tok.is_expired() || tok.can_refresh(oauth_cfg))
             {
                 return Some(format!("oauth:{profile}"));
+            }
+            continue;
+        }
+        if matches!(entry.scheme, AuthScheme::ClaudeCode) {
+            if let Some(cc) = claude_code
+                && let Some(info) = cc.inspect_sync()
+            {
+                return Some(format!("claude-code:{}", info.source));
             }
             continue;
         }
@@ -1146,6 +1207,7 @@ fn resolve_auth_chain(
     provider_id: &str,
     chain: &[AuthEntry],
     oauth_cfg: Option<&OAuthConfig>,
+    claude_code: Option<&Arc<ClaudeCodeSource>>,
 ) -> Result<ResolvedAuth> {
     if chain.is_empty() {
         return Ok(ResolvedAuth::None);
@@ -1170,6 +1232,24 @@ fn resolve_auth_chain(
                 );
                 let manager = OAuthTokenManager::shared(profile, tok, oauth_cfg.cloned(), store);
                 return Ok(ResolvedAuth::OAuth { manager, source });
+            }
+            continue;
+        }
+        if matches!(entry.scheme, AuthScheme::ClaudeCode) {
+            if let Some(cc) = claude_code {
+                tried_hints.push("Claude Code sign-in".into());
+                if let Some(info) = cc.inspect_sync() {
+                    let source = format!("claude-code:{}", info.source);
+                    tracing::debug!(
+                        provider = %provider_id,
+                        auth_source = %source,
+                        "resolved Claude Code sign-in credentials"
+                    );
+                    return Ok(ResolvedAuth::ClaudeCode {
+                        claude_code: Arc::clone(cc),
+                        source,
+                    });
+                }
             }
             continue;
         }
@@ -1227,7 +1307,7 @@ fn resolve_auth_chain(
                     value,
                     source,
                 },
-                AuthScheme::Oauth | AuthScheme::None => ResolvedAuth::None,
+                AuthScheme::Oauth | AuthScheme::ClaudeCode | AuthScheme::None => ResolvedAuth::None,
             });
         }
     }
