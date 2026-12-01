@@ -376,6 +376,15 @@ impl carnot_ai::Provider for StepProvider {
                     }
                     Step::Fail { retryable } => {
                         let _ = tx.send(StreamEvent::TextDelta("partial".into())).await;
+                        // A read-only call ready mid-stream starts before the stream fails.
+                        let _ = tx
+                            .send(StreamEvent::ToolCallReady {
+                                id: "early".into(),
+                                name: "Read".into(),
+                                input: json!({"file_path": "note.txt"}),
+                                invalid_json: None,
+                            })
+                            .await;
                         let _ = tx
                             .send(StreamEvent::Error {
                                 message: "boom".into(),
@@ -486,7 +495,7 @@ async fn each_assistant_message_is_journaled_under_the_id_its_request_announced(
 }
 
 #[tokio::test]
-async fn a_request_that_fails_mid_message_leaves_its_announced_id_unused() {
+async fn a_retried_request_keeps_its_announced_id_and_a_failed_one_leaves_it_unused() {
     let (ids, outcome) = run_steps(
         "failed-ids",
         vec![
@@ -497,10 +506,12 @@ async fn a_request_that_fails_mid_message_leaves_its_announced_id_unused() {
     )
     .await;
     assert_eq!(outcome.expect("run").final_text, "recovered");
-    // The retry announces a new id; the failed request's id names nothing in the journal.
+    // A tool started while the failed attempt streamed: a host bound its reply then. The retry
+    // announces the same id, and the reply is journaled under it.
+    assert!(ids.eager_before_persist);
     assert_eq!(ids.announced.len(), 2);
-    assert_ne!(ids.announced[0], ids.announced[1]);
-    assert_eq!(ids.journaled, ids.announced[1..]);
+    assert_eq!(ids.announced[0], ids.announced[1]);
+    assert_eq!(ids.journaled, ids.announced[..1]);
 
     let (ids, outcome) = run_steps("fatal-ids", vec![Step::Fail { retryable: false }], false).await;
     assert!(outcome.is_err());

@@ -569,7 +569,16 @@ impl SessionStore {
 
     /// Persists *message* under *id*, an id from [`new_entry_id`] reserved before the message
     /// existed (an assistant reply announced while it streams).
+    ///
+    /// The id must be unique in the session: readers find an entry, and a host the reply it
+    /// streamed, by it. An id is journaled at most once; one announced for a request that
+    /// never completed is simply never written.
     pub fn push_message_with_id(&mut self, mut message: Message, id: String) -> Result<usize> {
+        if id.is_empty() {
+            return Err(CarnotError::Session(
+                "a message entry needs a non-empty id".into(),
+            ));
+        }
         image::fit_message_images(&mut message);
         let entry = SessionEntry::Message {
             id: id.clone(),
@@ -1205,6 +1214,20 @@ mod tests {
             "S-2: thinking must be stripped on compaction"
         );
         assert!(msgs[2].has_tool_result());
+    }
+
+    #[test]
+    fn a_message_needs_an_id_to_be_journaled_under() {
+        let mut s = SessionStore::create(None, "claude-opus-5-5".into(), "STATIC".into(), vec![])
+            .expect("create");
+        assert!(
+            s.push_message_with_id(Message::user_text("task"), String::new())
+                .is_err()
+        );
+        assert_eq!(s.active_messages().len(), 0);
+        s.push_message_with_id(Message::user_text("task"), new_entry_id())
+            .expect("an id");
+        assert_eq!(s.active_messages().len(), 1);
     }
 
     #[test]
