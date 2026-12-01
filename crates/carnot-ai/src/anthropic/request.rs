@@ -1,6 +1,6 @@
 //! Anthropic Messages wire request body construction and content-block encoding.
 
-use super::{API_ID, AnthropicProvider};
+use super::{API_ID, AnthropicProvider, subscription};
 use crate::ProviderRequest;
 use crate::compat::{can_replay_origin, normalize_tool_call_id};
 use carnot_core::{CacheTtl, ContentBlock, ReasoningEffort, Role, ToolResultBlock};
@@ -90,11 +90,17 @@ impl AnthropicProvider {
             }
             tools_json.push(wf);
         }
+        let is_sub = self.is_subscription();
         let allow_eager = compat.supports_eager_input_streaming.unwrap_or(true);
         let require_sig = compat.requires_thinking_signature.unwrap_or(true);
         for t in &req.tools {
+            let wire_name = if is_sub {
+                subscription::to_claude_code_name(&t.name)
+            } else {
+                t.name.as_str()
+            };
             let mut obj = json!({
-                "name": t.name,
+                "name": wire_name,
                 "description": t.description,
                 "input_schema": t.input_schema,
             });
@@ -102,20 +108,12 @@ impl AnthropicProvider {
                 if t.defer_loading {
                     m.insert("defer_loading".into(), json!(true));
                 }
-                if allow_eager && matches!(t.name.as_str(), "Edit" | "Write") {
+                if allow_eager && matches!(wire_name, "Edit" | "Write") {
                     m.insert("eager_input_streaming".into(), json!(true));
                 }
             }
             tools_json.push(obj);
         }
-        // BP1 (static prefix tier -> 1h in Hybrid): single breakpoint on static system prompt
-        // caches `tools` + `static_system_prompt` together (since both are frozen in Carnot),
-        // freeing a full cache_control slot for Turn-1 (AGENTS.md + workspace-facts + goal) on 1h!
-        let system_blocks = vec![json!({
-            "type": "text",
-            "text": req.static_system_prompt,
-            "cache_control": static_cc,
-        })];
 
         let allow_sys_role = self.supports_mid_system_role(&req.model);
         let mut wire_messages: Vec<(String, Vec<Value>, bool)> =
@@ -128,6 +126,7 @@ impl AnthropicProvider {
                 &self.spec.provider_id,
                 &req.model,
                 require_sig,
+                is_sub,
             );
             if blocks.is_empty() {
                 continue;
@@ -183,6 +182,55 @@ impl AnthropicProvider {
         }
 
         drop_unanswered_server_tool_uses(&mut wire_messages);
+
+        // BP1 (static prefix tier -> 1h in Hybrid): single breakpoint on static system prompt
+        // caches `tools` + `static_system_prompt` together (since both are frozen in Carnot),
+        // freeing a full cache_control slot for Turn-1 (AGENTS.md + workspace-facts + goal) on 1h!
+        //
+        // In Claude subscription OAuth mode, `system` must carry only the billing header and the
+        // Claude Code identity block; Carnot's static system prompt moves to index 0 of the first
+        // user message with BP1 attached so the 4-slot monotonic TTL ladder stays intact.
+        let mut moved_prefix_idx: Option<usize> = None;
+        let system_blocks = if is_sub {
+            let header = subscription::billing_header(first_user_text(&wire_messages));
+            let mut sys = vec![
+                json!({"type": "text", "text": header}),
+                json!({"type": "text", "text": subscription::CLAUDE_CODE_IDENTITY}),
+            ];
+            if !req.static_system_prompt.is_empty() {
+                if let Some((idx, (_, blocks, _))) = wire_messages
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, (r, _, _))| r == "user")
+                {
+                    blocks.insert(
+                        0,
+                        json!({
+                            "type": "text",
+                            "text": req.static_system_prompt,
+                            "cache_control": static_cc,
+                        }),
+                    );
+                    moved_prefix_idx = Some(idx);
+                } else {
+                    sys.push(json!({
+                        "type": "text",
+                        "text": req.static_system_prompt,
+                        "cache_control": static_cc,
+                    }));
+                }
+            } else if let Some(obj) = sys[1].as_object_mut() {
+                obj.insert("cache_control".into(), static_cc.clone());
+            }
+            sys
+        } else {
+            vec![json!({
+                "type": "text",
+                "text": req.static_system_prompt,
+                "cache_control": static_cc,
+            })]
+        };
+
         let last_idx = wire_messages.len().saturating_sub(1);
         let rolling_bp_idx = if req.skip_tail_cache_write {
             // One-shot compaction call: hit the warm prefix cached on the previous turn
@@ -198,7 +246,7 @@ impl AnthropicProvider {
             .enumerate()
             .map(|(idx, (role, mut blocks, is_cp))| {
                 // 4-slot monotonic TTL ladder (1h -> 1h -> 5m -> 5m in Hybrid, max 4 blocks total):
-                //   BP1: system[0] (`static_cc` = 1h) — covers tools + static system prompt
+                //   BP1: system[0] (or moved static prompt in subscription mode) (`static_cc` = 1h)
                 //   BP2: messages[0] (`static_cc` = 1h) — covers Turn-1 (AGENTS.md + workspace-facts + goal)
                 //   BP3: checkpoint_index > 0 (`conv_cc` = 5m)
                 //   BP4: rolling_bp_idx > 0 (`conv_cc` = 5m)
@@ -216,13 +264,17 @@ impl AnthropicProvider {
                     None
                 };
                 if let Some(cc) = cc_for_msg {
-                    // Attach cache_control only to the last non-thinking / non-server-tool-use block.
-                    if let Some(target) = blocks.iter_mut().rev().find(|b| {
-                        !matches!(
-                            b.get("type").and_then(Value::as_str),
-                            Some("thinking" | "redacted_thinking" | "server_tool_use")
-                        )
-                    }) && let Some(obj) = target.as_object_mut()
+                    // Attach cache_control only to the last non-thinking / non-server-tool-use block,
+                    // skipping index 0 when it holds the relocated static system prompt (BP1).
+                    let start = usize::from(moved_prefix_idx == Some(idx));
+                    if let Some(slice) = blocks.get_mut(start..)
+                        && let Some(target) = slice.iter_mut().rev().find(|b| {
+                            !matches!(
+                                b.get("type").and_then(Value::as_str),
+                                Some("thinking" | "redacted_thinking" | "server_tool_use")
+                            )
+                        })
+                        && let Some(obj) = target.as_object_mut()
                     {
                         obj.insert("cache_control".into(), cc.clone());
                     }
@@ -323,11 +375,26 @@ impl AnthropicProvider {
     }
 }
 
+fn first_user_text(messages: &[(String, Vec<Value>, bool)]) -> &str {
+    messages
+        .iter()
+        .find(|(role, _, _)| role == "user")
+        .and_then(|(_, blocks, _)| {
+            blocks.iter().find_map(|b| {
+                (b.get("type").and_then(Value::as_str) == Some("text"))
+                    .then(|| b.get("text").and_then(Value::as_str))
+                    .flatten()
+            })
+        })
+        .unwrap_or("")
+}
+
 fn encode_blocks(
     blocks: &[ContentBlock],
     provider_id: &str,
     model: &str,
     require_thinking_signature: bool,
+    subscription: bool,
 ) -> Vec<Value> {
     blocks
         .iter()
@@ -367,7 +434,7 @@ fn encode_blocks(
             } => Some(json!({
                 "type": "tool_use",
                 "id": normalize_tool_call_id(id),
-                "name": name,
+                "name": if subscription { subscription::to_claude_code_name(name) } else { name.as_str() },
                 "input": input,
             })),
             ContentBlock::ToolResult {

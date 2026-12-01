@@ -1,9 +1,10 @@
 //! CLI argument definitions, profiles, layered config merging, and extension flags.
 
 use crate::config;
-use carnot::{CacheTtl, Profile, ProviderRegistry, ReasoningEffort};
+use carnot::{CacheTtl, ClaudeCodeSource, Profile, ProviderRegistry, ReasoningEffort};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub(crate) enum Mode {
@@ -93,6 +94,10 @@ pub(crate) struct Cli {
     /// Explicit `providers.json` override/plugin catalog path(s) (repeatable)
     #[arg(long = "provider-config")]
     pub(crate) provider_configs: Vec<PathBuf>,
+
+    /// Opt-in reuse of an existing Claude Code sign-in (`~/.claude/.credentials.json` and macOS Keychain)
+    #[arg(long = "claude-code-credentials")]
+    pub(crate) claude_code_credentials: bool,
 
     /// Reasoning effort level (low, medium, high, xhigh, max; defaults to `high` or `~/.carnot/config.toml`)
     #[arg(long, value_enum)]
@@ -552,6 +557,9 @@ impl Cli {
         {
             self.exclude_tools.clone_from(tools);
         }
+        if !self.claude_code_credentials && cfg.claude_code_credentials == Some(true) {
+            self.claude_code_credentials = true;
+        }
         if !self.no_mcp && cfg.extensions.mcp == Some(false) {
             self.no_mcp = true;
         }
@@ -628,6 +636,20 @@ impl Cli {
     #[cfg(feature = "ext-codemode")]
     pub(crate) fn codemode_enabled(&self) -> bool {
         !self.no_codemode && (self.codemode || self.default_batteries())
+    }
+
+    pub(crate) fn claude_code_source(&self) -> Option<Arc<ClaudeCodeSource>> {
+        self.claude_code_credentials
+            .then(ClaudeCodeSource::default_locations)
+            .flatten()
+            .map(Arc::new)
+    }
+
+    pub(crate) fn load_provider_registry(&self) -> carnot::Result<ProviderRegistry> {
+        ProviderRegistry::load_default_with_claude_code(
+            &self.provider_configs,
+            self.claude_code_source(),
+        )
     }
 
     /// Resolves `--provider`, or auto-selects the first configured cloud provider before falling

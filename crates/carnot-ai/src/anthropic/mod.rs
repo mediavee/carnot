@@ -6,6 +6,7 @@
 
 mod request;
 mod stream;
+mod subscription;
 #[cfg(test)]
 mod tests;
 
@@ -112,7 +113,8 @@ impl AnthropicProvider {
         Self::from_spec(spec)
     }
 
-    pub fn from_spec(spec: ResolvedProviderSpec) -> Self {
+    pub fn from_spec(mut spec: ResolvedProviderSpec) -> Self {
+        subscription::normalize_subscription_auth(&mut spec);
         let client = crate::build_http_client_for_url(&spec.base_url);
         let cache_diagnosis = std::env::var("CARNOT_CACHE_DIAGNOSIS")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -122,6 +124,10 @@ impl AnthropicProvider {
             cache_diagnosis,
             last_message_id: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    pub(super) fn is_subscription(&self) -> bool {
+        subscription::is_claude_subscription(&self.spec)
     }
 
     #[must_use]
@@ -203,13 +209,41 @@ impl Provider for AnthropicProvider {
     ) -> BoxFuture<'_, Result<mpsc::Receiver<StreamEvent>>> {
         Box::pin(async move {
             let raw_url = messages_url(&self.spec.base_url);
+            let is_sub = self.is_subscription();
             let body = self.build_body(&request);
             let mut extra_headers: Vec<(String, String)> = Vec::new();
-            if !self.spec.headers.contains_key("anthropic-version") {
+            let has_header = |name: &str| {
+                self.spec
+                    .headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case(name))
+            };
+            if !has_header("anthropic-version") {
                 extra_headers.push(("anthropic-version".into(), "2023-06-01".into()));
+            }
+            if is_sub {
+                if !has_header("anthropic-dangerous-direct-browser-access") {
+                    extra_headers.push((
+                        "anthropic-dangerous-direct-browser-access".into(),
+                        "true".into(),
+                    ));
+                }
+                if !has_header("user-agent") {
+                    extra_headers.push(("user-agent".into(), subscription::user_agent()));
+                }
+                if !has_header("x-app") {
+                    extra_headers.push(("x-app".into(), "cli".into()));
+                }
             }
             // Data-driven betas (empty by default so gateways/Bedrock/Vertex never 400!)
             let mut betas = self.spec.betas.clone();
+            if is_sub {
+                for beta in subscription::SUBSCRIPTION_BETAS {
+                    if !betas.iter().any(|b| b == beta) {
+                        betas.push(beta.to_owned());
+                    }
+                }
+            }
             let compat = self.spec.effective_compat(&request.model);
             if request.native_web.fetch
                 && compat.supports_native_web_fetch.unwrap_or(false)
@@ -259,6 +293,8 @@ impl Provider for AnthropicProvider {
             let default_ttl = request.cache_ttl;
             let last_msg_id = Arc::clone(&self.last_message_id);
             let origin = ContentOrigin::new(API_ID, &self.spec.provider_id, &request.model);
+            let cc_tool_names: Option<Vec<String>> =
+                is_sub.then(|| request.tools.iter().map(|t| t.name.clone()).collect());
 
             tokio::spawn(async move {
                 let mut stream = resp.bytes_stream();
@@ -299,8 +335,14 @@ impl Provider for AnthropicProvider {
                     while let Some((end, delim_len)) = find_sse_frame_end(&raw_buf) {
                         let frame_bytes: Vec<u8> = raw_buf.drain(..end + delim_len).collect();
                         let frame_str = String::from_utf8_lossy(&frame_bytes[..end]);
-                        if let Some((err_msg, retryable)) =
-                            handle_sse_frame(&frame_str, &mut state, default_ttl, &tx).await
+                        if let Some((err_msg, retryable)) = handle_sse_frame(
+                            &frame_str,
+                            &mut state,
+                            default_ttl,
+                            cc_tool_names.as_deref(),
+                            &tx,
+                        )
+                        .await
                         {
                             let ev = if is_context_overflow(None, &err_msg) {
                                 StreamEvent::ContextOverflow(err_msg)
@@ -320,8 +362,14 @@ impl Provider for AnthropicProvider {
                 if !raw_buf.is_empty() {
                     let tail = String::from_utf8_lossy(&raw_buf);
                     if !tail.trim().is_empty()
-                        && let Some((err_msg, retryable)) =
-                            handle_sse_frame(&tail, &mut state, default_ttl, &tx).await
+                        && let Some((err_msg, retryable)) = handle_sse_frame(
+                            &tail,
+                            &mut state,
+                            default_ttl,
+                            cc_tool_names.as_deref(),
+                            &tx,
+                        )
+                        .await
                     {
                         let ev = if is_context_overflow(None, &err_msg) {
                             StreamEvent::ContextOverflow(err_msg)

@@ -45,6 +45,7 @@ pub struct TuiLaunchInfo {
     pub default_provider: String,
     pub provider_configs: Vec<PathBuf>,
     pub active_extensions: Vec<String>,
+    pub claude_code_credentials: bool,
 }
 
 /// RAII terminal guard that guarantees raw mode / alt screen / mouse / paste cleanup.
@@ -459,6 +460,7 @@ mod tests {
                 default_provider: "faux".into(),
                 provider_configs: Vec::new(),
                 active_extensions: vec!["web".into(), "memory".into()],
+                claude_code_credentials: false,
             },
             tx,
         )

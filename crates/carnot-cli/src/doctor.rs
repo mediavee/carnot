@@ -3,8 +3,8 @@
 use crate::args::{Cli, McpCommands, compiled_extensions};
 use crate::config;
 use carnot::{
-    CasStore, McpManager, ProviderRegistry, assert_prefix_invariance, detect_sandbox_backend,
-    discover_dropin_specs, load_mcp_configs,
+    CasStore, McpManager, assert_prefix_invariance, detect_sandbox_backend, discover_dropin_specs,
+    load_mcp_configs,
 };
 use carnot_ext::microskills::discover_agent_skills;
 use carnot_ext::prefix_guard::static_system_prompt;
@@ -17,7 +17,7 @@ pub(crate) fn run_doctor(cli: &Cli, cwd: &std::path::Path) -> i32 {
     let prefix = assert_prefix_invariance(|_date, _cwd, _sid| {
         (static_system_prompt().to_string(), canonical_tool_specs())
     });
-    let reg = ProviderRegistry::load_default(&cli.provider_configs);
+    let reg = cli.load_provider_registry();
     let (provider_status, selected_model, context_window) = match &reg {
         Ok(r) => {
             let target_prov = cli.resolved_provider(Some(r));

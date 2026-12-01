@@ -37,9 +37,19 @@ impl TuiApp {
             .collect()
     }
 
+    fn load_registry(&self) -> carnot::Result<ProviderRegistry> {
+        let cc = self
+            .launch
+            .claude_code_credentials
+            .then(carnot::ClaudeCodeSource::default_locations)
+            .flatten()
+            .map(Arc::new);
+        ProviderRegistry::load_default_with_claude_code(&self.launch.provider_configs, cc)
+    }
+
     pub(crate) fn open_model_picker(&mut self) {
         let mut all = Vec::new();
-        if let Ok(reg) = ProviderRegistry::load_default(&self.launch.provider_configs) {
+        if let Ok(reg) = self.load_registry() {
             all = reg
                 .available_models(false)
                 .into_iter()
@@ -75,7 +85,7 @@ impl TuiApp {
     }
 
     pub(crate) async fn switch_model(&mut self, model_spec: &str, provider_override: Option<&str>) {
-        match ProviderRegistry::load_default(&self.launch.provider_configs) {
+        match self.load_registry() {
             Ok(reg) => {
                 let (prov_id, model_id) = reg
                     .resolve_model_spec(model_spec, provider_override)

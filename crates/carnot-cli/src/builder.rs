@@ -3,8 +3,7 @@
 use crate::args::{Cli, Commands, Mode};
 use base64::Engine as _;
 use carnot::{
-    CacheTtl, CarnotBuilder, ContentBlock, McpManager, McpServerConfig, ProviderRegistry,
-    read_session_header,
+    CacheTtl, CarnotBuilder, ContentBlock, McpManager, McpServerConfig, read_session_header,
 };
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -40,7 +39,7 @@ pub(crate) async fn build_agent_full(
             format!("invalid --cache-ttl `{raw_ttl}` (expected short|hybrid|long, or 5m|1h|24h)"),
         )
     })?;
-    let reg_opt = ProviderRegistry::load_default(&cli.provider_configs).ok();
+    let reg_opt = cli.load_provider_registry().ok();
     let default_provider = cli.resolved_provider(reg_opt.as_ref());
     let (effective_provider, effective_model) = if let Some(ref m) = cli.model {
         if let Some(ref reg) = reg_opt {
@@ -89,6 +88,8 @@ pub(crate) async fn build_agent_full(
         .trust_workspace_extensions(cli.trust_workspace_extensions);
     if let Some(reg) = reg_opt {
         b = b.provider_registry(reg);
+    } else if cli.claude_code_credentials {
+        b = b.claude_code_credentials(true);
     }
     if let Some(ref sd) = cli.session_dir {
         b = b.session_dir(sd.clone());

@@ -6,8 +6,8 @@ use super::pkce::{
 };
 use super::store::AuthStore;
 use super::{
-    OAuthConfig, OAuthFlow, OAuthLoginOptions, OAuthPrompt, OAuthStoredToken, encode_form,
-    oauth_err,
+    OAuthConfig, OAuthFlow, OAuthLoginOptions, OAuthPrompt, OAuthStoredToken, OAuthTokenEncoding,
+    encode_form, oauth_err,
 };
 use crate::build_http_client_for_url;
 use carnot_core::{CarnotError, Result};
@@ -68,6 +68,7 @@ pub fn save_manual_token(
         scope: None,
         client_id: None,
         token_url: None,
+        token_encoding: None,
         updated_at_epoch_secs: now_epoch_secs(),
     };
     store.save(profile, tok.clone())?;
@@ -236,6 +237,7 @@ where
         scope: None,
         client_id: None,
         token_url: None,
+        token_encoding: None,
         updated_at_epoch_secs: now_epoch_secs(),
     })
 }
@@ -284,29 +286,59 @@ where
     let (code_verifier, code_challenge) = generate_pkce_pair();
     let state = generate_oauth_state();
     let callback_path = cfg.callback_path();
+    let redirect_host = cfg.redirect_host();
 
-    let (listener_opt, redirect_uri) =
-        if opts.manual_callback {
-            let port = opts.port_override.or(cfg.redirect_port).unwrap_or(8787);
-            (None, format!("http://127.0.0.1:{port}{callback_path}"))
+    let (listener_opt, redirect_uri) = if opts.manual_callback {
+        if let Some(ref manual_uri) = cfg.manual_redirect_uri
+            && !manual_uri.trim().is_empty()
+        {
+            (None, manual_uri.trim().to_string())
         } else {
-            let bind_port = opts.port_override.or(cfg.redirect_port).unwrap_or(0);
-            let listener = TcpListener::bind(("127.0.0.1", bind_port))
-            .await
-            .map_err(|e| {
-                oauth_err("oauth", format!(
-                    "failed to bind local OAuth callback listener on 127.0.0.1:{bind_port}: {e}"
-                ))
-            })?;
-            let port = listener
-                .local_addr()
-                .map_err(|e| oauth_err("oauth", format!("local_addr failed: {e}")))?
-                .port();
+            let port = opts.port_override.or(cfg.redirect_port).unwrap_or(8787);
             (
-                Some(listener),
-                format!("http://127.0.0.1:{port}{callback_path}"),
+                None,
+                format!("http://{redirect_host}:{port}{callback_path}"),
             )
+        }
+    } else {
+        let listener = if let Some(explicit_port) = opts.port_override {
+            TcpListener::bind(("127.0.0.1", explicit_port))
+                .await
+                .map_err(|e| {
+                    oauth_err(
+                        "oauth",
+                        format!(
+                            "failed to bind local OAuth callback listener on 127.0.0.1:{explicit_port}: {e}"
+                        ),
+                    )
+                })?
+        } else if let Some(preferred) = cfg.redirect_port {
+            match TcpListener::bind(("127.0.0.1", preferred)).await {
+                Ok(l) => l,
+                Err(_) => TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| {
+                    oauth_err(
+                        "oauth",
+                        format!("failed to bind local OAuth callback listener on 127.0.0.1:0: {e}"),
+                    )
+                })?,
+            }
+        } else {
+            TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| {
+                oauth_err(
+                    "oauth",
+                    format!("failed to bind local OAuth callback listener on 127.0.0.1:0: {e}"),
+                )
+            })?
         };
+        let port = listener
+            .local_addr()
+            .map_err(|e| oauth_err("oauth", format!("local_addr failed: {e}")))?
+            .port();
+        (
+            Some(listener),
+            format!("http://{redirect_host}:{port}{callback_path}"),
+        )
+    };
 
     let mut auth_url = Url::parse(authorize_base).map_err(|e| {
         oauth_err(
@@ -350,35 +382,60 @@ where
         extract_code_from_manual_input(&pasted, Some(&state))?
     };
 
-    let mut form: Vec<(String, String)> = vec![
+    let mut params: Vec<(String, String)> = vec![
         ("grant_type".into(), "authorization_code".into()),
         ("code".into(), code),
         ("redirect_uri".into(), redirect_uri),
         ("client_id".into(), client_id.clone()),
         ("code_verifier".into(), code_verifier),
     ];
+    if cfg.send_state_on_exchange {
+        params.push(("state".into(), state));
+    }
     if let Some(secret) = client_secret {
-        form.push(("client_secret".into(), secret));
+        params.push(("client_secret".into(), secret));
     }
     for (k, v) in &cfg.extra_token_params {
-        form.push((k.clone(), v.clone()));
+        params.push((k.clone(), v.clone()));
     }
 
     let client = build_http_client_for_url(token_url);
-    let resp = client
-        .post(token_url)
-        .header("accept", "application/json")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(encode_form(&form))
-        .send()
-        .await
-        .map_err(|e| CarnotError::Provider {
-            provider: profile.into(),
-            message: format!("OAuth token exchange failed: {}", e.without_url()),
-            retryable: true,
-            retry_after_ms: None,
-        })?;
-    parse_token_response(profile, resp, Some(&client_id), Some(token_url), None).await
+    let req = match cfg.token_encoding {
+        OAuthTokenEncoding::Json => {
+            let mut obj = serde_json::Map::with_capacity(params.len());
+            for (k, v) in params {
+                obj.insert(k, Value::String(v));
+            }
+            client
+                .post(token_url)
+                .header("accept", "application/json")
+                .json(&Value::Object(obj))
+        }
+        OAuthTokenEncoding::Form => client
+            .post(token_url)
+            .header("accept", "application/json")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(encode_form(&params)),
+    };
+    let resp = req.send().await.map_err(|e| CarnotError::Provider {
+        provider: profile.into(),
+        message: format!("OAuth token exchange failed: {}", e.without_url()),
+        retryable: true,
+        retry_after_ms: None,
+    })?;
+    let stored_encoding = match cfg.token_encoding {
+        OAuthTokenEncoding::Json => Some(OAuthTokenEncoding::Json),
+        OAuthTokenEncoding::Form => None,
+    };
+    parse_token_response(
+        profile,
+        resp,
+        Some(&client_id),
+        Some(token_url),
+        stored_encoding,
+        None,
+    )
+    .await
 }
 
 async fn run_device_code_flow<F>(
@@ -604,7 +661,7 @@ where
                     }
                 }
             }
-            return parse_token_value(profile, &v, Some(&client_id), Some(token_url), None);
+            return parse_token_value(profile, &v, Some(&client_id), Some(token_url), None, None);
         }
 
         if let Ok(v) = serde_json::from_str::<Value>(&text)
@@ -683,42 +740,62 @@ pub(super) async fn exchange_refresh_token(
         .or_else(|| oauth_cfg.and_then(|c| c.resolve_client_id(None)));
     let client_secret = oauth_cfg.and_then(OAuthConfig::resolve_client_secret);
 
-    let mut form: Vec<(String, String)> = vec![
+    let mut params: Vec<(String, String)> = vec![
         ("grant_type".into(), "refresh_token".into()),
         ("refresh_token".into(), refresh_token.to_string()),
     ];
     if let Some(ref cid) = client_id {
-        form.push(("client_id".into(), cid.clone()));
+        params.push(("client_id".into(), cid.clone()));
     }
     if let Some(secret) = client_secret {
-        form.push(("client_secret".into(), secret));
+        params.push(("client_secret".into(), secret));
     }
     if let Some(cfg) = oauth_cfg {
         for (k, v) in &cfg.extra_token_params {
-            form.push((k.clone(), v.clone()));
+            params.push((k.clone(), v.clone()));
         }
     }
 
+    let encoding = oauth_cfg
+        .map(|c| c.token_encoding)
+        .or(current.token_encoding)
+        .unwrap_or_default();
+    let stored_encoding = match encoding {
+        OAuthTokenEncoding::Json => Some(OAuthTokenEncoding::Json),
+        OAuthTokenEncoding::Form => None,
+    };
+
     let client = build_http_client_for_url(token_url);
-    let resp = client
-        .post(token_url)
-        .header("accept", "application/json")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(encode_form(&form))
-        .send()
-        .await
-        .map_err(|e| CarnotError::Provider {
-            provider: profile.into(),
-            message: format!("OAuth token refresh failed: {}", e.without_url()),
-            retryable: true,
-            retry_after_ms: None,
-        })?;
+    let req = match encoding {
+        OAuthTokenEncoding::Json => {
+            let mut obj = serde_json::Map::with_capacity(params.len());
+            for (k, v) in params {
+                obj.insert(k, Value::String(v));
+            }
+            client
+                .post(token_url)
+                .header("accept", "application/json")
+                .json(&Value::Object(obj))
+        }
+        OAuthTokenEncoding::Form => client
+            .post(token_url)
+            .header("accept", "application/json")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(encode_form(&params)),
+    };
+    let resp = req.send().await.map_err(|e| CarnotError::Provider {
+        provider: profile.into(),
+        message: format!("OAuth token refresh failed: {}", e.without_url()),
+        retryable: true,
+        retry_after_ms: None,
+    })?;
 
     parse_token_response(
         profile,
         resp,
         client_id.as_deref(),
         Some(token_url),
+        stored_encoding,
         Some(refresh_token),
     )
     .await
@@ -729,6 +806,7 @@ async fn parse_token_response(
     resp: reqwest::Response,
     client_id: Option<&str>,
     token_url: Option<&str>,
+    token_encoding: Option<OAuthTokenEncoding>,
     fallback_refresh_token: Option<&str>,
 ) -> Result<OAuthStoredToken> {
     let status = resp.status();
@@ -747,7 +825,14 @@ async fn parse_token_response(
         retryable: false,
         retry_after_ms: None,
     })?;
-    parse_token_value(profile, &v, client_id, token_url, fallback_refresh_token)
+    parse_token_value(
+        profile,
+        &v,
+        client_id,
+        token_url,
+        token_encoding,
+        fallback_refresh_token,
+    )
 }
 
 pub(super) fn parse_token_value(
@@ -755,6 +840,7 @@ pub(super) fn parse_token_value(
     v: &Value,
     client_id: Option<&str>,
     token_url: Option<&str>,
+    token_encoding: Option<OAuthTokenEncoding>,
     fallback_refresh_token: Option<&str>,
 ) -> Result<OAuthStoredToken> {
     let access_token = v
@@ -805,6 +891,7 @@ pub(super) fn parse_token_value(
         scope,
         client_id: client_id.map(ToString::to_string),
         token_url: token_url.map(ToString::to_string),
+        token_encoding,
         updated_at_epoch_secs: now,
     })
 }

@@ -107,6 +107,7 @@ pub(super) async fn handle_sse_frame(
     frame: &str,
     state: &mut SseParseState,
     default_ttl: CacheTtl,
+    cc_tool_names: Option<&[String]>,
     tx: &mpsc::Sender<StreamEvent>,
 ) -> Option<(String, bool)> {
     let mut data_parts: Vec<&str> = Vec::new();
@@ -208,19 +209,24 @@ pub(super) async fn handle_sse_frame(
                             .and_then(Value::as_str)
                             .map(str::to_string),
                     },
-                    Some("tool_use") => BlockBuilder::ToolUse {
-                        id: cb
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        name: cb
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        json_buf: String::new(),
-                    },
+                    Some("tool_use") => {
+                        let raw_name = cb.get("name").and_then(Value::as_str).unwrap_or("");
+                        let name = match cc_tool_names {
+                            Some(tools) => {
+                                super::subscription::from_claude_code_name(raw_name, tools)
+                            }
+                            None => raw_name.to_string(),
+                        };
+                        BlockBuilder::ToolUse {
+                            id: cb
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            name,
+                            json_buf: String::new(),
+                        }
+                    }
                     _ => BlockBuilder::Opaque {
                         raw: cb.clone(),
                         json_buf: String::new(),

@@ -40,6 +40,7 @@ pub(crate) struct UserConfig {
     pub(crate) compact_at: Option<u64>,
     pub(crate) timeout_secs: Option<u64>,
     pub(crate) exclude_tools: Option<Vec<String>>,
+    pub(crate) claude_code_credentials: Option<bool>,
     pub(crate) extensions: ExtensionsConfig,
 }
 
@@ -100,6 +101,7 @@ mod tests {
             compact_at = 120000
             timeout_secs = 90
             exclude_tools = ["Bash"]
+            claude_code_credentials = true
             future_unknown_key = "ignored"
 
             [extensions]
@@ -127,6 +129,7 @@ mod tests {
             cfg.exclude_tools.as_deref(),
             Some(&["Bash".to_string()][..])
         );
+        assert_eq!(cfg.claude_code_credentials, Some(true));
         assert_eq!(cfg.extensions.web, Some(false));
         assert_eq!(cfg.extensions.lsp, Some(true));
         assert_eq!(cfg.extensions.subagent, Some(false));

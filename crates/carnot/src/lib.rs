@@ -25,8 +25,9 @@ pub use carnot_ai::{
     faux::ScriptedTurn,
     google::GoogleProvider,
     oauth::{
-        AuthStore, OAuthConfig, OAuthFlow, OAuthLoginOptions, OAuthPrompt, OAuthStoredToken,
-        OAuthTokenManager, login_with_oauth, refresh_stored_token, save_manual_token,
+        AuthStore, ClaudeCodeInspection, ClaudeCodeSource, OAuthConfig, OAuthFlow,
+        OAuthLoginOptions, OAuthPrompt, OAuthStoredToken, OAuthTokenEncoding, OAuthTokenManager,
+        login_with_oauth, refresh_stored_token, save_manual_token,
     },
     openai::OpenAiProvider,
     openai_responses::OpenAiResponsesProvider,
@@ -124,6 +125,7 @@ pub struct CarnotBuilder {
     explicit_model: bool,
     provider: Option<Arc<dyn Provider>>,
     provider_registry: Option<ProviderRegistry>,
+    claude_code_source: Option<Arc<ClaudeCodeSource>>,
     extra_adapters: Vec<Arc<dyn ApiAdapter>>,
     extra_modules: Vec<Arc<dyn Module>>,
     extra_tools: Vec<Arc<dyn Tool>>,
@@ -160,6 +162,7 @@ impl CarnotBuilder {
             explicit_model: false,
             provider: None,
             provider_registry: None,
+            claude_code_source: None,
             extra_adapters: Vec::new(),
             extra_modules: Vec::new(),
             extra_tools: Vec::new(),
@@ -523,6 +526,22 @@ impl CarnotBuilder {
         self
     }
 
+    /// Opt-in reuse of an existing Claude Code sign-in (`~/.claude/.credentials.json` and,
+    /// on macOS, the login keychain) when no explicit Anthropic env var or Carnot OAuth login is set.
+    pub fn claude_code_credentials(mut self, enabled: bool) -> Self {
+        self.claude_code_source = enabled
+            .then(ClaudeCodeSource::default_locations)
+            .flatten()
+            .map(Arc::new);
+        self
+    }
+
+    /// Attaches an explicit [`ClaudeCodeSource`] for opt-in Claude Code credential reuse.
+    pub fn claude_code_source(mut self, source: Arc<ClaudeCodeSource>) -> Self {
+        self.claude_code_source = Some(source);
+        self
+    }
+
     pub fn with_tool(mut self, tool: Arc<dyn Tool>) -> Self {
         self.extra_tools.push(tool);
         self
@@ -597,7 +616,10 @@ impl CarnotBuilder {
     fn build_with_mcp(mut self, cas: &Arc<CasStore>, mcp: &McpManager) -> Result<Arc<Agent>> {
         let mut registry = match self.provider_registry.take() {
             Some(reg) => reg,
-            None => ProviderRegistry::load_default(&self.config.provider_config_paths)?,
+            None => ProviderRegistry::load_default_with_claude_code(
+                &self.config.provider_config_paths,
+                self.claude_code_source.clone(),
+            )?,
         };
         for adapter in self.extra_adapters {
             registry.register_adapter(adapter);

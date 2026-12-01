@@ -11,6 +11,7 @@ use crate::anthropic::AnthropicMessagesAdapter;
 use crate::catalog::{ProviderCatalog, ProviderSummary, ResolvedProviderSpec};
 use crate::faux::FauxApiAdapter;
 use crate::google::{GoogleCloudCodeAdapter, GoogleGenerativeAdapter};
+use crate::oauth::ClaudeCodeSource;
 use crate::openai::OpenAiCompletionsAdapter;
 use crate::openai_responses::OpenAiResponsesAdapter;
 use crate::retry::ResilientProvider;
@@ -67,6 +68,19 @@ impl ProviderRegistry {
     pub fn load_default(extra_configs: &[PathBuf]) -> Result<Self> {
         let catalog = ProviderCatalog::load_layered_arc(extra_configs)?;
         Ok(Self::from_catalog_arc(catalog))
+    }
+
+    /// Builds a default registry with an optional opt-in [`ClaudeCodeSource`] attached to the
+    /// layered catalog. When `claude_code` is `None`, avoids cloning the embedded catalog.
+    pub fn load_default_with_claude_code(
+        extra_configs: &[PathBuf],
+        claude_code: Option<Arc<ClaudeCodeSource>>,
+    ) -> Result<Self> {
+        let Some(cc) = claude_code else {
+            return Self::load_default(extra_configs);
+        };
+        let catalog = ProviderCatalog::load_layered(extra_configs)?.with_claude_code(cc);
+        Ok(Self::from_catalog(catalog))
     }
 
     pub fn from_catalog(catalog: ProviderCatalog) -> Self {
