@@ -272,6 +272,26 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) allow_network: bool,
 
+    /// Opt-in workspace-relative glob(s) to deny across both OS sandbox and file tools (repeatable; supports `!` negations e.g. `!.env.example`)
+    #[arg(long = "deny-workspace-path")]
+    pub(crate) deny_workspace_paths: Vec<String>,
+
+    /// Opt-in preset blocking `.env` and `.env.*` (excluding `.env.example`/`.template`/`.sample`/`.dist`) across OS sandbox and file tools
+    #[arg(long = "deny-env-files")]
+    pub(crate) deny_env_files: bool,
+
+    /// Optional external egress proxy URL wired into sandboxed child shells (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`)
+    #[arg(long = "egress-proxy")]
+    pub(crate) egress_proxy: Option<String>,
+
+    /// Optional PEM CA certificate path mounted read-only for an external egress proxy (`SSL_CERT_FILE`, etc.)
+    #[arg(long = "egress-proxy-ca-cert")]
+    pub(crate) egress_proxy_ca_cert: Option<PathBuf>,
+
+    /// Optional `NO_PROXY` entries for `--egress-proxy` (repeatable or comma-separated)
+    #[arg(long = "egress-no-proxy", value_delimiter = ',')]
+    pub(crate) egress_no_proxy: Vec<String>,
+
     /// Do not persist session JSONL to disk
     #[arg(long)]
     pub(crate) no_session: bool,
@@ -533,6 +553,26 @@ impl Cli {
         }
         if !self.allow_network && cfg.allow_network == Some(true) {
             self.allow_network = true;
+        }
+        if !self.deny_env_files && cfg.deny_env_files == Some(true) {
+            self.deny_env_files = true;
+        }
+        if self.deny_workspace_paths.is_empty()
+            && let Some(ref patterns) = cfg.deny_workspace_paths
+        {
+            self.deny_workspace_paths.clone_from(patterns);
+        }
+        if self.egress_proxy.is_none() {
+            self.egress_proxy.clone_from(&cfg.egress_proxy);
+        }
+        if self.egress_proxy_ca_cert.is_none() {
+            self.egress_proxy_ca_cert
+                .clone_from(&cfg.egress_proxy_ca_cert);
+        }
+        if self.egress_no_proxy.is_empty()
+            && let Some(ref hosts) = cfg.egress_no_proxy
+        {
+            self.egress_no_proxy.clone_from(hosts);
         }
         if !self.no_session && cfg.persist_session == Some(false) {
             self.no_session = true;

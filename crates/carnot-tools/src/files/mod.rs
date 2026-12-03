@@ -15,8 +15,8 @@ mod read;
 mod write;
 
 pub use edit::EditTool;
-pub(crate) use path::atomic_write_raw_bytes;
 pub use path::resolve_confined_path;
+pub(crate) use path::{atomic_write_raw_bytes, reject_denied_workspace_path};
 pub use read::ReadTool;
 pub use write::WriteTool;
 
@@ -772,6 +772,209 @@ mod tests {
             !w_empty.is_error,
             "write empty failed: {}",
             w_empty.text_only()
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn workspace_deny_policy_blocks_read_edit_write_grep_and_symlinks_while_allowing_templates()
+     {
+        let tmp =
+            std::env::temp_dir().join(format!("carnot-wsdeny-tools-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(tmp.join("sub")).expect("mkdir sub");
+        fs::create_dir_all(tmp.join("secrets")).expect("mkdir secrets");
+        fs::write(tmp.join(".env"), "API_SECRET=super_secret_token\n").expect("write env");
+        fs::write(
+            tmp.join("sub/.env.local"),
+            "LOCAL_SECRET=super_secret_token\n",
+        )
+        .expect("write sub env");
+        fs::write(tmp.join(".env.example"), "API_SECRET=example_placeholder\n")
+            .expect("write env example");
+        fs::write(tmp.join("secrets/prod.key"), "super_secret_token\n").expect("write secret");
+        fs::write(tmp.join("notes.txt"), "public_token=visible\n").expect("write notes");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(tmp.join(".env"), tmp.join("innocent_link.txt")).expect("symlink to env");
+            symlink(tmp.join("sub/.env.prod"), tmp.join("dangling_env_link"))
+                .expect("dangling symlink to denied");
+        }
+
+        // 1. Opt-in default (empty deny_workspace_paths) keeps `.env` readable unless enabled.
+        let default_cfg = carnot_core::CarnotConfig::new(tmp.clone());
+        let cas0 = Arc::new(CasStore::open(&tmp).expect("cas"));
+        let reg0 = crate::ToolRegistry::with_canonical_lid_tools(&default_cfg, cas0);
+        let default_read = reg0
+            .get("Read")
+            .expect("Read")
+            .execute(json!({"file_path": ".env"}), CancellationToken::new())
+            .await
+            .expect("default read");
+        assert!(
+            !default_read.is_error,
+            "workspace denies are opt-in by default: {}",
+            default_read.text_only()
+        );
+
+        // 2. With opt-in deny_workspace_paths enabled: Read, Edit, Write, and Grep all enforce it.
+        let mut cfg = carnot_core::CarnotConfig::new(tmp.clone());
+        cfg.deny_workspace_paths = carnot_sandbox::DEFAULT_DENY_ENV_PATTERNS
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        cfg.deny_workspace_paths.push("secrets/".into());
+
+        let cas = Arc::new(CasStore::open(&tmp).expect("cas"));
+        let reg = crate::ToolRegistry::with_canonical_lid_tools(&cfg, cas);
+        let read = reg.get("Read").expect("Read");
+        let edit = reg.get("Edit").expect("Edit");
+        let write = reg.get("Write").expect("Write");
+        let grep = reg.get("Grep").expect("Grep");
+
+        for denied in [".env", "sub/.env.local", "secrets/prod.key"] {
+            let r = read
+                .execute(json!({"file_path": denied}), CancellationToken::new())
+                .await
+                .expect("read");
+            assert!(
+                r.is_error && r.text_only().contains("denied by workspace deny policy"),
+                "Read must deny `{denied}`: {}",
+                r.text_only()
+            );
+            let e = edit
+                .execute(
+                    json!({"file_path": denied, "old_string": "SECRET", "new_string": "X"}),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("edit");
+            assert!(
+                e.is_error && e.text_only().contains("denied by workspace deny policy"),
+                "Edit must deny `{denied}`: {}",
+                e.text_only()
+            );
+            let w = write
+                .execute(
+                    json!({"file_path": denied, "content": "overwritten"}),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("write");
+            assert!(
+                w.is_error && w.text_only().contains("denied by workspace deny policy"),
+                "Write must deny `{denied}`: {}",
+                w.text_only()
+            );
+        }
+
+        // Creating a brand-new denied file is blocked too.
+        let w_new = write
+            .execute(
+                json!({"file_path": "sub/.env.production", "content": "NEW=1"}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("write new denied");
+        assert!(
+            w_new.is_error,
+            "Write must deny creating new .env.production"
+        );
+        assert!(!tmp.join("sub/.env.production").exists());
+
+        #[cfg(unix)]
+        {
+            // Symlink pointing to .env must be blocked for Read and Edit.
+            let r_sym = read
+                .execute(
+                    json!({"file_path": "innocent_link.txt"}),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("read sym");
+            assert!(
+                r_sym.is_error
+                    && r_sym
+                        .text_only()
+                        .contains("denied by workspace deny policy"),
+                "Read must deny symlink targeting .env: {}",
+                r_sym.text_only()
+            );
+            // Dangling symlink pointing to denied target must be blocked for Write.
+            let w_dsym = write
+                .execute(
+                    json!({"file_path": "dangling_env_link", "content": "PWN=1"}),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("write dangling sym");
+            assert!(
+                w_dsym.is_error,
+                "Write must deny dangling symlink targeting denied .env.prod: {}",
+                w_dsym.text_only()
+            );
+        }
+
+        // Negated template `.env.example` stays readable and editable.
+        let r_ex = read
+            .execute(
+                json!({"file_path": ".env.example"}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("read example");
+        assert!(
+            !r_ex.is_error && r_ex.text_only().contains("example_placeholder"),
+            "negated .env.example must remain readable: {}",
+            r_ex.text_only()
+        );
+
+        // Directory outline must NOT expose denied `secrets/` directory.
+        let dir_outline = read
+            .execute(json!({"file_path": "."}), CancellationToken::new())
+            .await
+            .expect("dir outline");
+        assert!(
+            !dir_outline.text_only().contains("secrets/"),
+            "directory outline must hide denied dir: {}",
+            dir_outline.text_only()
+        );
+
+        // Workspace-wide Grep must never leak matches from denied files or symlinks.
+        let g_all = grep
+            .execute(
+                json!({"pattern": "super_secret_token|public_token"}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("grep all");
+        assert!(!g_all.is_error, "grep error: {}", g_all.text_only());
+        let g_txt = g_all.text_only();
+        assert!(
+            g_txt.contains("notes.txt"),
+            "public match expected: {g_txt}"
+        );
+        assert!(
+            !g_txt.contains("super_secret_token"),
+            "Grep must not leak denied files or symlinks: {g_txt}"
+        );
+
+        // Direct Grep targeting a denied file or dir must fail explicitly.
+        let g_env = grep
+            .execute(
+                json!({"pattern": "API_SECRET", "path": ".env"}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("grep env");
+        assert!(
+            g_env.is_error
+                && g_env
+                    .text_only()
+                    .contains("denied by workspace deny policy"),
+            "direct Grep on .env must error: {}",
+            g_env.text_only()
         );
 
         let _ = fs::remove_dir_all(&tmp);

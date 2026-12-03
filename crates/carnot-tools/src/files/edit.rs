@@ -1,8 +1,8 @@
 //! Canonical `Edit` tool: atomic line-range & resilient 4-tier text patching with CAS Undo and syntax guard.
 
 use super::path::{
-    atomic_write_confined, effect_key_path, reject_protected_git_write, resolve_confined_path,
-    validate_regular_file_for_read,
+    atomic_write_confined, effect_key_path, reject_denied_workspace_path,
+    reject_protected_git_write, resolve_confined_path, validate_regular_file_for_read,
 };
 use crate::syntax::syntax_regression_warning;
 use crate::tracker::{
@@ -11,6 +11,7 @@ use crate::tracker::{
 use crate::{BoxFuture, Tool, UndoEntry, UndoKind};
 use carnot_cas::CasStore;
 use carnot_core::{CarnotError, Result, ToolEffects, ToolOutput, ToolSpec};
+use carnot_sandbox::WorkspaceDenyPolicy;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::fs;
@@ -27,6 +28,7 @@ pub struct EditTool {
     tracker: Arc<Mutex<ReadTracker>>,
     path_locks: Arc<PathLockPool>,
     syntax_check: bool,
+    deny_policy: Arc<WorkspaceDenyPolicy>,
 }
 
 impl EditTool {
@@ -47,7 +49,14 @@ impl EditTool {
             tracker,
             path_locks,
             syntax_check,
+            deny_policy: Arc::new(WorkspaceDenyPolicy::default()),
         }
+    }
+
+    #[must_use]
+    pub fn with_deny_policy(mut self, deny_policy: Arc<WorkspaceDenyPolicy>) -> Self {
+        self.deny_policy = deny_policy;
+        self
     }
 }
 
@@ -405,6 +414,7 @@ impl Tool for EditTool {
         let undo_stack = Arc::clone(&self.undo_stack);
         let tracker = Arc::clone(&self.tracker);
         let path_locks = Arc::clone(&self.path_locks);
+        let deny = Arc::clone(&self.deny_policy);
 
         Box::pin(async move {
             let Some(raw_path) = input
@@ -476,6 +486,9 @@ impl Tool for EditTool {
                     Err(msg) => return Ok(ToolOutput::err_text(msg)),
                 };
                 if let Err(msg) = reject_protected_git_write(&ws, &path) {
+                    return Ok(ToolOutput::err_text(msg));
+                }
+                if let Err(msg) = reject_denied_workspace_path(&ws, &deny, &raw_path, &path) {
                     return Ok(ToolOutput::err_text(msg));
                 }
                 if let Err(msg) = validate_regular_file_for_read(&path) {
@@ -607,7 +620,7 @@ impl Tool for EditTool {
                         )));
                     }
                 };
-                if let Err(msg) = atomic_write_confined(&ws, &extra, &path, &current) {
+                if let Err(msg) = atomic_write_confined(&ws, &extra, &deny, &path, &current) {
                     return Ok(ToolOutput::err_text(msg));
                 }
                 // Rebase model's line view in-place so current file line numbers stay the single

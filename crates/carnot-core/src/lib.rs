@@ -1327,6 +1327,20 @@ impl NativeWebConfig {
     }
 }
 
+/// Optional external egress proxy plumbing for sandboxed child shells.
+///
+/// Carnot does not implement a TLS/MITM proxy; this hook only wires standard proxy and CA
+/// environment variables, mounts the CA certificate read-only inside the OS sandbox, and (on macOS
+/// Seatbelt) allows outbound TCP strictly to a loopback proxy port when general network is off.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressProxyConfig {
+    pub proxy_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_proxy: Vec<String>,
+}
+
 /// Top-level runtime configuration for a Carnot session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CarnotConfig {
@@ -1371,6 +1385,13 @@ pub struct CarnotConfig {
     /// Sensitive env var names (populated from provider catalog) to scrub from unsandboxed child shells.
     #[serde(default)]
     pub scrubbed_env_vars: Vec<String>,
+    /// Opt-in workspace-relative glob patterns (supporting `!` negations such as `!.env.example`)
+    /// denied across BOTH the OS sandbox (`Bash`) and in-process file tools (`Read`/`Edit`/`Write`/`Grep`).
+    #[serde(default)]
+    pub deny_workspace_paths: Vec<String>,
+    /// Optional external egress proxy sidecar configuration (env vars + RO CA bundle mount).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_proxy: Option<EgressProxyConfig>,
     /// Explicit `.mcp.json` config file paths (user-level or explicitly approved).
     #[serde(default)]
     pub mcp_config_paths: Vec<PathBuf>,
@@ -1475,6 +1496,8 @@ impl CarnotConfig {
             modules: ModuleSwitches::default(),
             extra_env: BTreeMap::new(),
             scrubbed_env_vars: Vec::new(),
+            deny_workspace_paths: Vec::new(),
+            egress_proxy: None,
             mcp_config_paths: Vec::new(),
             skills_dirs: Vec::new(),
             provider_config_paths: Vec::new(),

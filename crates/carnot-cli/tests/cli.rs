@@ -1094,3 +1094,81 @@ fn cli_continue_resumes_latest_workspace_session_and_piped_stdin_plus_image_work
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_deny_env_files_blocks_read_and_invalid_glob_fails_closed() {
+    let dir = std::env::temp_dir().join(format!("carnot-cli-wsdeny-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join(".env"), "CLI_SECRET=topsecret\n").expect("write env");
+    std::fs::write(dir.join(".env.example"), "CLI_SECRET=example\n").expect("write example");
+
+    let script = serde_json::json!([
+        {
+            "tool_calls": [
+                {"id": "t1", "name": "Read", "input": {"file_path": ".env"}},
+                {"id": "t2", "name": "Read", "input": {"file_path": ".env.example"}}
+            ]
+        },
+        {"text": "Done checking env files."}
+    ]);
+
+    let run = carnot_bin()
+        .env("CARNOT_FAUX_SCRIPT", script.to_string())
+        .args([
+            "-C",
+            dir.to_str().expect("utf8"),
+            "--provider",
+            "faux",
+            "--no-sandbox",
+            "--no-session",
+            "--deny-env-files",
+            "--mode",
+            "json",
+            "-p",
+            "Check env files",
+        ])
+        .output()
+        .expect("run carnot --deny-env-files");
+    assert!(
+        run.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        !stdout.contains("topsecret"),
+        "denied .env content must not appear in tool events: {stdout}"
+    );
+    assert!(
+        stdout.contains("denied by workspace deny policy"),
+        "expected workspace deny error in JSON events: {stdout}"
+    );
+    assert!(
+        stdout.contains("example"),
+        ".env.example template must remain readable: {stdout}"
+    );
+
+    // Invalid glob pattern must fail closed before running.
+    let bad = carnot_bin()
+        .args([
+            "-C",
+            dir.to_str().expect("utf8"),
+            "--provider",
+            "faux",
+            "--no-sandbox",
+            "--no-session",
+            "--deny-workspace-path",
+            "[unclosed",
+            "-p",
+            "hi",
+        ])
+        .output()
+        .expect("run invalid glob");
+    assert!(
+        !bad.status.success(),
+        "invalid --deny-workspace-path glob must fail closed"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

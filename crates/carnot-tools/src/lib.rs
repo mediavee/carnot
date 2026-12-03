@@ -10,7 +10,7 @@ pub mod tracker;
 
 use carnot_cas::CasStore;
 use carnot_core::{CarnotConfig, Result, ToolEffects, ToolOutput, ToolSpec};
-use carnot_sandbox::SandboxPolicy;
+use carnot_sandbox::{SandboxPolicy, WorkspaceDenyPolicy};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -100,13 +100,18 @@ impl ToolRegistry {
         let seen_cas_hashes = Arc::new(Mutex::new(HashSet::new()));
         let job_registry = Arc::new(bash::JobRegistry::new());
         let undo_stack = Arc::new(Mutex::new(Vec::new()));
+        let deny_policy = Arc::new(WorkspaceDenyPolicy::from_patterns_fail_closed(
+            &config.deny_workspace_paths,
+        ));
         let sandbox = SandboxPolicy::for_workspace(
             config.workspace_root.clone(),
             config.modules.sandbox,
             config.modules.sandbox_network,
         )
         .with_extra_writable_roots(config.extra_writable_roots.clone())
-        .with_scrubbed_env_vars(config.scrubbed_env_vars.clone());
+        .with_scrubbed_env_vars(config.scrubbed_env_vars.clone())
+        .with_deny_workspace_paths(config.deny_workspace_paths.clone())
+        .with_egress_proxy(config.egress_proxy.clone());
 
         let mut reg = Self {
             tools: HashMap::new(),
@@ -157,36 +162,45 @@ impl ToolRegistry {
             }
         }
 
-        reg.register(Arc::new(files::ReadTool::new(
-            config.workspace_root.clone(),
-            extra_read_roots.clone(),
-            Arc::clone(&read_tracker),
-        )));
+        reg.register(Arc::new(
+            files::ReadTool::new(
+                config.workspace_root.clone(),
+                extra_read_roots.clone(),
+                Arc::clone(&read_tracker),
+            )
+            .with_deny_policy(Arc::clone(&deny_policy)),
+        ));
 
-        reg.register(Arc::new(files::EditTool::new(
-            config.workspace_root.clone(),
-            config.extra_writable_roots.clone(),
-            Arc::clone(&cas),
-            Arc::clone(&undo_stack),
-            Arc::clone(&read_tracker),
-            Arc::clone(&path_locks),
-            config.modules.tx_edit_syntax,
-        )));
+        reg.register(Arc::new(
+            files::EditTool::new(
+                config.workspace_root.clone(),
+                config.extra_writable_roots.clone(),
+                Arc::clone(&cas),
+                Arc::clone(&undo_stack),
+                Arc::clone(&read_tracker),
+                Arc::clone(&path_locks),
+                config.modules.tx_edit_syntax,
+            )
+            .with_deny_policy(Arc::clone(&deny_policy)),
+        ));
 
-        reg.register(Arc::new(files::WriteTool::new(
-            config.workspace_root.clone(),
-            config.extra_writable_roots.clone(),
-            cas,
-            undo_stack,
-            read_tracker,
-            path_locks,
-            config.modules.tx_edit_syntax,
-        )));
+        reg.register(Arc::new(
+            files::WriteTool::new(
+                config.workspace_root.clone(),
+                config.extra_writable_roots.clone(),
+                cas,
+                undo_stack,
+                read_tracker,
+                path_locks,
+                config.modules.tx_edit_syntax,
+            )
+            .with_deny_policy(Arc::clone(&deny_policy)),
+        ));
 
-        reg.register(Arc::new(grep::GrepTool::new(
-            config.workspace_root.clone(),
-            extra_read_roots,
-        )));
+        reg.register(Arc::new(
+            grep::GrepTool::new(config.workspace_root.clone(), extra_read_roots)
+                .with_deny_policy(deny_policy),
+        ));
 
         reg
     }

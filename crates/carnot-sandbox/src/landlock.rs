@@ -32,6 +32,8 @@ pub(crate) struct LandlockSpec {
     pub workspace_root: PathBuf,
     pub extra_writable_roots: Vec<PathBuf>,
     pub frozen_git_write_dirs: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<PathBuf>,
     pub allow_network: bool,
     pub cwd: PathBuf,
     pub shell_cmd: String,
@@ -39,10 +41,16 @@ pub(crate) struct LandlockSpec {
 
 impl LandlockSpec {
     pub(crate) fn from_policy(policy: &SandboxPolicy, cwd: &Path, shell_cmd: &str) -> Self {
+        let ca_cert_path = policy
+            .egress_proxy
+            .as_ref()
+            .and_then(|p| p.ca_cert_path.as_ref())
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
         Self {
             workspace_root: policy.workspace_root.clone(),
             extra_writable_roots: policy.extra_writable_roots.clone(),
             frozen_git_write_dirs: policy.frozen_git_write_dirs.clone(),
+            ca_cert_path,
             allow_network: policy.allow_network,
             cwd: cwd.to_path_buf(),
             shell_cmd: shell_cmd.to_string(),
@@ -266,6 +274,9 @@ fn enforce_landlock(spec: &LandlockSpec) -> std::result::Result<(), String> {
         {
             ro_paths.push(PathBuf::from(v));
         }
+    }
+    if let Some(ref ca) = spec.ca_cert_path {
+        ro_paths.push(ca.clone());
     }
 
     let ro_paths: Vec<PathBuf> = ro_paths.into_iter().filter(|p| p.exists()).collect();

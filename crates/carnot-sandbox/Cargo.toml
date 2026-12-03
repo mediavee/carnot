@@ -11,6 +11,8 @@ description = "Fail-closed OS sandboxing (macOS Seatbelt, Linux bwrap, and Linux
 workspace = true
 
 [dependencies]
+carnot-core.workspace = true
+globset.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

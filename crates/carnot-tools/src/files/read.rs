@@ -1,11 +1,14 @@
 //! Canonical `Read` tool: numbered slices, multimodal images, tree-sitter symbol/outline, and diff-on-reread.
 
-use super::path::{detect_image_mime, effect_key_path, resolve_confined_path};
+use super::path::{
+    detect_image_mime, effect_key_path, reject_denied_workspace_path, resolve_confined_path,
+};
 use crate::syntax::{find_symbol_ranges, structural_outline};
 use crate::tracker::{ReadDelta, ReadTracker, is_read_tracking_suppressed};
 use crate::{BoxFuture, Tool};
 use base64::Engine as _;
 use carnot_core::{CarnotError, Result, ToolEffects, ToolOutput, ToolResultBlock, ToolSpec};
+use carnot_sandbox::WorkspaceDenyPolicy;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::fs;
@@ -24,6 +27,7 @@ pub struct ReadTool {
     workspace_root: PathBuf,
     extra_roots: Vec<PathBuf>,
     tracker: Arc<Mutex<ReadTracker>>,
+    deny_policy: Arc<WorkspaceDenyPolicy>,
 }
 
 impl ReadTool {
@@ -36,7 +40,14 @@ impl ReadTool {
             workspace_root,
             extra_roots,
             tracker,
+            deny_policy: Arc::new(WorkspaceDenyPolicy::default()),
         }
+    }
+
+    #[must_use]
+    pub fn with_deny_policy(mut self, deny_policy: Arc<WorkspaceDenyPolicy>) -> Self {
+        self.deny_policy = deny_policy;
+        self
     }
 }
 
@@ -63,6 +74,7 @@ impl Tool for ReadTool {
         let ws = self.workspace_root.clone();
         let extra = self.extra_roots.clone();
         let tracker = Arc::clone(&self.tracker);
+        let deny = Arc::clone(&self.deny_policy);
 
         Box::pin(async move {
             let Some(raw_path) = input
@@ -99,13 +111,16 @@ impl Tool for ReadTool {
                     Ok(p) => p,
                     Err(msg) => return Ok(ToolOutput::err_text(msg)),
                 };
+                if let Err(msg) = reject_denied_workspace_path(&ws, &deny, &raw_path, &path) {
+                    return Ok(ToolOutput::err_text(msg));
+                }
                 let meta = match fs::metadata(&path) {
                     Ok(m) => m,
                     Err(e) => return Ok(ToolOutput::err_text(format!("Cannot read {}: {e}", path.display()))),
                 };
                 // On-demand structural directory outline (zero Turn-1 RepoMap bloat).
                 if meta.is_dir() {
-                    let outline = build_directory_outline(&ws, &extra, &path, &raw_path);
+                    let outline = build_directory_outline(&ws, &extra, &deny, &path, &raw_path);
                     return Ok(ToolOutput::ok_text(outline).with_details(json!({
                         "file_path": raw_path,
                         "mode": "dir_outline",
@@ -126,8 +141,22 @@ impl Tool for ReadTool {
                     )));
                 }
 
+                // Re-canonicalize immediately before opening to close symlink-swap TOCTOU.
+                let canon_read = match fs::canonicalize(&path) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return Ok(ToolOutput::err_text(format!(
+                            "Cannot read {}: {e}",
+                            path.display()
+                        )));
+                    }
+                };
+                if let Err(msg) = reject_denied_workspace_path(&ws, &deny, &raw_path, &canon_read) {
+                    return Ok(ToolOutput::err_text(msg));
+                }
+
                 // Multimodal image check via magic bytes BEFORE UTF-8 decoding (PNG/JPEG/GIF/WebP)
-                let raw_bytes = match fs::read(&path) {
+                let raw_bytes = match fs::read(&canon_read) {
                     Ok(b) => b,
                     Err(e) => {
                         return Ok(ToolOutput::err_text(format!(
@@ -378,8 +407,14 @@ impl Tool for ReadTool {
 }
 
 /// On-demand structural directory outline using bundled `tree-sitter` (zero Turn-1 cost!).
-/// Confines every entry via `symlink_metadata` + `resolve_confined_path`.
-fn build_directory_outline(ws: &Path, extra: &[PathBuf], dir: &Path, raw_path: &str) -> String {
+/// Confines every entry via `symlink_metadata` + `resolve_confined_path` and skips denied paths.
+fn build_directory_outline(
+    ws: &Path,
+    extra: &[PathBuf],
+    deny: &WorkspaceDenyPolicy,
+    dir: &Path,
+    raw_path: &str,
+) -> String {
     let mut entries: Vec<PathBuf> = Vec::new();
     if let Ok(rd) = fs::read_dir(dir) {
         for e in rd.flatten() {
@@ -395,8 +430,17 @@ fn build_directory_outline(ws: &Path, extra: &[PathBuf], dir: &Path, raw_path: &
                 continue;
             }
             // Reject symlinks escaping workspace confinement!
-            if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink())
-                && resolve_confined_path(ws, extra, &p.to_string_lossy()).is_err()
+            let resolved_entry =
+                if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+                    let Ok(r) = resolve_confined_path(ws, extra, &p.to_string_lossy()) else {
+                        continue;
+                    };
+                    r
+                } else {
+                    p.clone()
+                };
+            if reject_denied_workspace_path(ws, deny, &p.to_string_lossy(), &resolved_entry)
+                .is_err()
             {
                 continue;
             }
