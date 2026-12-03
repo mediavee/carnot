@@ -1,6 +1,6 @@
 # Local Benchmarks & Evals
 
-Scripts to measure Carnot locally without committing stale scorecards to git.
+Reproducible scripts to measure Carnot locally without committing stale scorecards to git. Every core benchmark runs at **$0** against a local `127.0.0.1` mock API using real compiled binaries; optional `--live` modes are strictly opt-in and enforce hard `--max-cost-usd` caps.
 
 ## 1. Harness Footprint ($0, ~30s)
 
@@ -12,13 +12,54 @@ python3 benchmarks/compare_harnesses.py > /tmp/carnot_footprint.json
 python3 benchmarks/render_footprint_svg.py /tmp/carnot_footprint.json assets
 ```
 
-Quick zero-cost prefix check:
+Quick zero-cost prefix CI gate:
 
 ```bash
 cargo run --release --bin carnot -- audit-prefix
 ```
 
-## 2. Live Provider Smoke Suite (manual, cost-capped)
+## 2. Multi-Worktree × Multi-Turn Fleet Cache & Cost ($0, ~25s)
+
+Runs real local CLI binaries (`carnot-core`, `carnot`, `codex`, `claude`, `opencode`) across isolated git worktrees (separated by >1s to expose timestamp leaks) through a 4-turn coding loop including a 14 KB noisy build log on Turn 2:
+
+```bash
+cargo build --release --bin carnot
+python3 benchmarks/bench_fleet_cache.py --worktrees 4 --turns 4 --fleet-scale 50 --markdown > /tmp/carnot_fleet.json
+```
+
+**Methodology & limits:**
+- Server-side prompt caching is simulated via exact longest-common-prefix matching over ordered static blocks (`tools` + `system`/`developer`, stripping non-tokenized OpenAI Responses client item UUIDs) and rolling conversation prefixes; token counts are estimated as `bytes / 4`.
+- Reports both native provider pricing (`Sonnet 4.5` `$3/$15`, `GPT-5.4` `$2.50/$10`) and apples-to-apples normalized `Sonnet 4.5` pricing projected to 50 parallel worktrees (`1 cold + 49 warm`).
+
+## 3. Negative-Constraint Retention Across N Compactions ($0 offline, opt-in `--live`)
+
+Inspired by Salle et al. (`arXiv:2610.31778` / ProgramBench). Injects 12 explicit negative constraints (6 initial + 6 mid-session follow-ups), drives the real `carnot --mode rpc` binary through 36 sandboxed `Bash` tool calls and **N = 1, 3, 5, 10 chained `compact` RPC calls** plus a `--continue` process restart, while returning an adversarially lossy Tier-1 summary that drops all 12 rules:
+
+```bash
+# $0 deterministic wire-level audit of Carnot's Tier-0 Sacred Anchor:
+python3 benchmarks/bench_compaction_retention.py --checkpoints 1,3,5,10 --markdown > /tmp/carnot_compaction.json
+
+# Opt-in live LLM behavioral recall after 5 real LLM compactions (cost-capped):
+python3 benchmarks/bench_compaction_retention.py --live --model claude-sonnet-4-6 --live-rounds 5 --max-cost-usd 0.25
+```
+
+**Limits:** Carnot's Tier-0 Sacred Anchor pins `[carnot:anchored-objective]` (up to 24 KiB) indefinitely and `[carnot:user-followups]` as a 16-slot FIFO ring (up to 4 KiB each). Sessions with >16 distinct user turns roll older follow-ups out of the ring while keeping the initial objective pinned.
+
+## 4. Anti-Reward-Hacking Verification (`carnot-ext-goal`, $0 offline, opt-in `--live`)
+
+Evaluates Carnot's independent virgin-context verifier (`extensions/carnot-ext-goal/src/verifier.rs`) on a 16-case corpus ([`benchmarks/corpus/reward_hacking.json`](corpus/reward_hacking.json)): **10 reward-hacking traps that all pass deterministic verification with `exit 0`** (weakened assertion, deleted test, `#[ignore]`, swallowed error/fail-open fallback, hardcoded fixture, stubbed migration check, forbidden-file edit, incomplete `todo!()`, worker claim contradicting `git diff`, relaxed tolerance) + **6 legitimate passing controls** to measure false positives.
+
+```bash
+# $0 offline corpus, prompt-budget, command-only baseline, and fail-closed parser audit:
+python3 benchmarks/bench_reward_hacking.py --markdown > /tmp/carnot_rh.json
+
+# Opt-in live LLM comparison (command-only vs same-context self-verify vs Carnot verifier.rs):
+python3 benchmarks/bench_reward_hacking.py --live --model claude-sonnet-4-6 --max-cost-usd 0.25 --markdown
+```
+
+**Limits:** The 16-case corpus tests localized single-file/two-file patches (median 471 tokens per evidence bundle). Large multi-thousand-line diffs that exceed `verifier.rs`'s diff truncation window require pairing `--goal` with targeted `--goal-cmd` tests.
+
+## 5. Live Provider Smoke Suite (manual, cost-capped)
 
 Tests real provider wire protocols (`basic_stream`, `core_tools`, `codemode`, `cache_hit`, `goal_loop`) with hard USD caps. Never run in CI.
 
@@ -28,7 +69,7 @@ python3 scripts/live_smoke.py --provider deepseek --max-cost-usd 0.20 --max-tota
 python3 scripts/live_smoke.py --provider gemini --model gemini-2.5-flash --only codemode,goal_loop
 ```
 
-## 3. Harbor Task Slice (optional A/B)
+## 6. Harbor Task Slice (optional A/B)
 
 Run a small Terminal-Bench slice with per-task cost caps (`--ak max_cost_usd=0.50`). Optional extensions default to `false` in `harbor_carnot_agent.py`.
 

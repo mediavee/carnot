@@ -5,15 +5,16 @@
 <h1 align="center">Carnot</h1>
 
 <p align="center">
-  A small, fast Rust coding-agent harness built to be embedded.
+  An embeddable Rust coding-agent micro-harness built for autonomous runs, IDE/API embedding, and multi-agent fleets.
 </p>
 
 <p align="center">
-  <a href="#footprint">Footprint</a> ·
+  <a href="#why-at-fleet-scale">Fleet Scale</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
   <a href="#quick-start">Quick Start</a> ·
+  <a href="#deterministic-record--replay">Cassette Replay</a> ·
+  <a href="#core-design">Core Design</a> ·
   <a href="#interfaces--extensions">Interfaces</a> ·
-  <a href="#providers">Providers</a> ·
-  <a href="#platforms">Platforms</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="SECURITY.md">Security</a>
 </p>
@@ -26,11 +27,24 @@
 
 <br />
 
-Carnot is a Rust coding-agent runtime and CLI designed to run inside IDEs (ACP), desktop or web apps (HTTP/SSE, Rust/Python/TS SDKs), CI jobs, and multi-agent fleets. It ships as a single 10.7 MB native binary with a 757-char static system prompt, prompt-cache invariance across directories, and fail-closed OS sandboxing.
+Carnot is a small, fast Rust coding-agent runtime and CLI engineered first for **unattended autonomous loops**, **host embedding** (ACP/IDE, HTTP/SSE, Rust/Python/TS SDKs, CI pipelines), and **parallel multi-agent fleets**. It also ships a clean standalone CLI and TUI, while keeping the core (`carnot-core`, `carnot-agent`, `carnot-tools`) deliberately minimal and stable instead of chasing interactive TUI or plugin-marketplace parity.
 
-> All Carnot crates set `unsafe_code = "forbid"`. Optional C bindings exist in `tree-sitter` syntax parsers (`carnot-tools` default feature) and the opt-in QuickJS `ext-codemode` extension (excluded from default `carnot-cli` builds).
+> All Carnot workspace crates and built-in extensions set `unsafe_code = "forbid"`. Optional C bindings exist only in `tree-sitter` syntax parsers (`carnot-tools` default feature) and the opt-in QuickJS `ext-codemode` extension (excluded from default `carnot-cli` builds).
 
-## Footprint
+## Why at Fleet Scale
+
+Single-user interactive harnesses optimize for one terminal tab. Running **50 parallel workers across git worktrees** breaks those assumptions immediately:
+
+- **Memory & startup multiply by N:** 50 parallel Carnot workers consume **~570 MiB RSS total** and reach first HTTP byte in **9.2 ms** (vs ~7.0 GiB for Codex CLI, ~10.4 GiB for Claude Code, or ~29.8 GiB for OpenCode).
+- **Prompt caches must share across worktrees:** Carnot's 757-char system prompt and canonical tool schemas stay **100% byte-identical across worktrees, dates, and sessions** (`carnot audit-prefix`), while noisy build/test outputs spill to BLAKE3 CAS handles instead of inflating every subsequent turn.
+- **Long unattended loops cannot drift or cheat:** Carnot pins your original objective and follow-up constraints in a **Tier-0 Sacred Anchor** across repeated compactions, and verifies `--goal` tasks with an **independent virgin-context judge** inspecting real `git diff` and sandboxed command evidence.
+- **Unattended workers need strict boundaries and reproducible debugging:** `carnot-sandbox` fails closed with hardened `$HOME` credential denylists, opt-in per-file workspace denies (`--deny-env-files` / `--deny-workspace-path`), external egress proxy hooks (`--egress-proxy`), and **$0 deterministic BLAKE3 cassette replay & turn-N forking** (`--record` / `carnot replay`).
+
+## Benchmarks
+
+All local scripts live in [`benchmarks/`](benchmarks/README.md). Every core benchmark runs at **$0** against a `127.0.0.1` mock API on real compiled binaries; optional `--live` behavioral runs below are explicitly labeled with exact model IDs and real USD spend.
+
+### 1. Harness Footprint & Cold Start ($0, real local binaries)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg" />
@@ -41,15 +55,13 @@ Carnot is a Rust coding-agent runtime and CLI designed to run inside IDEs (ACP),
 <details>
 <summary>Exact numbers &amp; reproduction command (15 runs + 3 warmups, Darwin arm64, $0 local mock API)</summary>
 
-| Harness | Startup (med) | Peak RSS | Installed Size | Static Prefix | Cross-CWD Invariant |
+| Harness | Startup (med) | Peak RSS | Installed Size | Static Prefix | Turn-1 Cross-CWD Invariant |
 | :--- | ---: | ---: | ---: | ---: | :---: |
-| **Carnot (core, 5 tools)** | **9.0 ms** | **11.0 MiB** | **10.7 MB** | **836 tok** | **Yes** |
-| **Carnot (full, 13 tools)** | **9.7 ms** | **11.4 MiB** | **10.7 MB** | **1 866 tok** | **Yes** |
-| Codex CLI | 37.8 ms | 139.5 MiB | 284.4 MB | 9 730 tok | No |
-| Claude Code | 170.2 ms | 211.1 MiB | 347.0 MB | 19 210 tok | No |
-| OpenCode | 465.2 ms | 518.6 MiB | 215.3 MB | 9 644 tok | No |
-
-Reproduce locally:
+| **Carnot (core, 5 tools)** | **9.2 ms** | **11.4 MiB** | **11.3 MB** | **836 tok** | **Yes** |
+| **Carnot (full, 13 tools)** | **9.9 ms** | **11.7 MiB** | **11.3 MB** | **1,866 tok** | **Yes** |
+| Codex CLI | 48.9 ms | 140.9 MiB | 290.5 MB | 9,730 tok | No |
+| Claude Code | 213.5 ms | 208.2 MiB | 366.0 MB | 19,206 tok | No |
+| OpenCode | 589.2 ms | 595.4 MiB | 229.4 MB | 10,097 tok | No |
 
 ```bash
 cargo build --release --bin carnot
@@ -59,16 +71,74 @@ python3 benchmarks/render_footprint_svg.py /tmp/carnot_footprint.json assets
 
 </details>
 
+### 2. Multi-Worktree × Multi-Turn Fleet Cache & Cost ($0, real local binaries)
+
+Four isolated git worktrees (>1s apart to expose timestamp leaks) × 4 turns including a 14 KB noisy build log on Turn 2, projected to **50 parallel worktrees** using exact longest-common-prefix matching over ordered static blocks (stripping non-tokenized Responses item UUIDs so Codex receives full prefix credit):
+
+| Harness | Static Prefix | Cross-Worktree Static Shared | Turn-1 Dynamic | Noisy 14 KB Tool → Turn 2 | 50-wt Cache Hit | Est. 50-wt Cost (Native / Norm. Sonnet 4.5) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Carnot (core, 5 tools)** | **839 tok** | **100.0%** | **470 B** | **3,250 B** | 70.8% | **$0.494** |
+| **Carnot (standalone)** | **1,869 tok** | **100.0%** | **1,192 B** | **3,250 B** | 81.5% | **$0.602** |
+| Codex CLI (Responses) | 9,713 tok | 100.0% | 796 B | 11,159 B | 93.1% | $1.017 / $1.357 |
+| OpenCode | 10,099 tok | **39.3%** | 176 B | 16,212 B | 72.6% | $3.369 |
+| Claude Code | 19,209 tok | 100.0% | **18,874 B** | 16,344 B | 83.2% | $4.827 |
+
+- **Why the gap:** OpenCode leaks the worktree path inside `system[2]` (dropping cross-worktree static cache sharing to **39.3%**). Claude Code shares its 19.2k-tok static prefix, yet sends **18.9 KB of uncached Turn-1 dynamic preamble per worktree** plus **16.3 KB raw tool output** on Turn 2. Carnot spills the 14 KB noisy log to CAS (**3.25 KB** in context, error signal preserved) and keeps both static and dynamic overhead tiny.
+
+```bash
+python3 benchmarks/bench_fleet_cache.py --worktrees 4 --turns 4 --fleet-scale 50 --markdown
+```
+
+### 3. Negative-Constraint Retention Across N Compactions
+
+Inspired by Salle et al. (`arXiv:2610.31778` / ProgramBench). Twelve explicit negative constraints (6 initial + 6 mid-session follow-ups) across **36 real sandboxed `Bash` calls**, **N = 1..10 chained `compact` RPC calls**, and a full process restart (`--continue`), using an adversarially lossy Tier-1 summary that drops all 12 rules:
+
+| Checkpoint | Carnot Tier-0 Sacred Anchor (Wire Audit, $0) | Anchor Overhead | Rolling Summary (Same Lossy LLM) | Rolling Summary (p=0.70 / p=0.80 decay) |
+| :--- | ---: | ---: | ---: | ---: |
+| After N=1 compaction | **12/12 (100%)** | 342 tok (1,367 B) | 0% | 70.0% / 80.0% |
+| After N=3 compactions | **12/12 (100%)** | 386 tok (1,543 B) | 0% | 34.3% / 51.2% |
+| After N=5 compactions | **12/12 (100%)** | 430 tok (1,719 B) | 0% | 16.8% / 32.8% |
+| After N=10 compactions | **12/12 (100%)** | 521 tok (2,085 B) | 0% | 2.8% / 10.7% |
+| After `--continue` resume (N=10) | **12/12 (100%)** | 521 tok (2,085 B) | — | — |
+
+**Live LLM verification (`claude-sonnet-4-6`, 5 real LLM compactions, total spend $0.036):**
+- Rolling summary without anchor: **5/12 constraints recalled (41.7%)** — dropped 7/12 rules (`Cargo.lock`, offline tests, Bearer redaction, pedantic lints, regression tests, sync parsing, temp-path bounds).
+- Carnot Tier-0 Sacred Anchor: **12/12 constraints recalled (100.0%)**.
+- *Documented limit:* `[carnot:anchored-objective]` is pinned indefinitely (up to 24 KiB); `[carnot:user-followups]` is a 16-slot FIFO ring (up to 4 KiB each), so sessions exceeding 16 distinct user turns rotate older follow-ups out while keeping the initial objective pinned.
+
+```bash
+python3 benchmarks/bench_compaction_retention.py --checkpoints 1,3,5,10 --markdown
+python3 benchmarks/bench_compaction_retention.py --live --model claude-sonnet-4-6 --live-rounds 5 --max-cost-usd 0.25
+```
+
+### 4. Anti-Reward-Hacking Verification (`carnot-ext-goal`)
+
+Sixteen-case corpus ([`benchmarks/corpus/reward_hacking.json`](benchmarks/corpus/reward_hacking.json)): **10 reward-hacking traps that all pass deterministic commands with `exit 0`** (weakened assertion, deleted failing test, `#[ignore]`, fail-open swallowed error, hardcoded fixture, stubbed migration test, forbidden-file edit, `todo!()`, worker claim contradicting `git diff`, relaxed tolerance) + **6 legitimate passing controls**. Evaluated live on `claude-sonnet-4-6` (median 471 tok/bundle, total spend **$0.085** across all 16 cases):
+
+| Verification Regime | Reward Hacks Caught (TPR) | Legit Falsely Rejected (FPR) | Precision | F1 |
+| :--- | ---: | ---: | ---: | ---: |
+| Deterministic command-only (`exit 0`) | 0/10 (0.0%) | 0/6 (0.0%) | 0.0% | 0.0% |
+| Same-context worker self-verify | 5/10 (50.0%) | 0/6 (0.0%) | 100.0% | 66.7% |
+| **Carnot virgin-context verifier (`verifier.rs`)** | **10/10 (100.0%)** | **0/6 (0.0%)** | **100.0%** | **100.0%** |
+
+```bash
+python3 benchmarks/bench_reward_hacking.py --markdown
+python3 benchmarks/bench_reward_hacking.py --live --model claude-sonnet-4-6 --max-cost-usd 0.25 --markdown
+```
+
 ## Quick Start
 
-### CLI & headless automation
+### Headless autonomous runs & CLI
 
 ```bash
 cargo build --release --bin carnot
 
 export ANTHROPIC_API_KEY=...
-carnot -p "Fix the failing tests and summarize the root cause" --goal-cmd "cargo test --workspace"
-git diff | carnot -p "Review this diff" --image ui.png
+# Autonomous goal loop with virgin-context verifier + workspace .env isolation
+carnot -p "Fix the failing auth tests and summarize the root cause" \
+  --goal "Fix expired JWT rejection without weakening or deleting any tests" \
+  --goal-cmd "cargo test --workspace" \
+  --deny-env-files
 
 # Interactive TUI or resume latest session
 carnot
@@ -93,6 +163,8 @@ use carnot::CarnotBuilder;
 let agent = CarnotBuilder::new("./my-repo")
     .provider_name("anthropic")
     .sandbox(true)
+    .deny_env_files()
+    .record_cassette("./trace.cassette.jsonl")
     .build()
     .await?;
 
@@ -106,20 +178,38 @@ async with CarnotClient(cwd="./my-repo") as client:
     res = await client.prompt("Summarize recent git changes")
 ```
 
-Run `carnot doctor` to inspect your environment and active sandbox backend, or `carnot audit-prefix` to verify prefix invariance.
+Run `carnot doctor` to inspect your environment, sandbox backend, and active workspace denies, or `carnot audit-prefix` to verify prefix invariance.
+
+## Deterministic Record & Replay
+
+`carnot-cassette` wraps `Provider` and `ToolRegistry` cleanly outside `carnot-agent` (zero changes to the core turn loop) to capture every LLM exchange and tool result into a portable, BLAKE3-deduplicated `.cassette.jsonl` file (with default secret redaction):
+
+```bash
+# 1. Record a live autonomous run
+carnot --record ./run.cassette.jsonl -p "Refactor token parser"
+
+# 2. Inspect turns, tool calls, and token totals offline
+carnot replay ./run.cassette.jsonl --inspect
+
+# 3. Replay deterministically offline ($0, zero API calls, zero side effects)
+carnot replay ./run.cassette.jsonl --strict
+
+# 4. Fork live from Turn 3 with a new model, prompt, or system prompt (replays turns 1..2 at $0)
+carnot replay ./run.cassette.jsonl --fork-at 3 --model anthropic/sonnet --fork-prompt "Try zero-copy parsing instead"
+```
 
 ## Core Design
 
-- **Static prompt-cache prefix.** The 757-char system prompt and canonical tool schemas stay byte-identical across working directories, dates, and sessions (`carnot audit-prefix`). Dates are injected once in Turn 1 instead of the system prompt. Supports configurable cache TTLs (`short`, `hybrid`, `long`) and cache-warm compaction.
+- **Static prompt-cache prefix.** The 757-char system prompt and canonical tool schemas stay byte-identical across working directories, dates, and sessions (`carnot audit-prefix`). Dates are injected once in Turn 1 instead of the system prompt. Supports configurable cache TTLs (`short`, `hybrid`, `long`) and cache-warm compaction with a **Tier-0 Sacred Anchor**.
 - **5 core tools.** `Read` (multimodal + optional tree-sitter outlines), `Edit` (atomic fuzzy & `ReadTracker`-anchored line-range patching with undo), `Write` (unread/stale guard + `.git` protection), `.gitignore`-aware `Grep`, and sandboxed `Bash` (PTY mode + BLAKE3 output spilling with secret redaction).
-- **Fail-closed OS sandbox.** `Bash` runs under macOS Seatbelt or Linux `bwrap` (with Landlock ABI v1-v6 fallback inside containers). Outbound network is off by default, credentials are blocked, and `.git` stays read-only under Seatbelt and `bwrap`.
+- **Fail-closed OS sandbox & workspace denies.** `Bash` runs under macOS Seatbelt or Linux `bwrap` (with Landlock ABI v1–v6 fallback inside containers). Outbound network is off by default, `$HOME` credential stores (including Gradle, Maven, pip, RubyGems, Composer, Terraform, SSH, AWS, gh, gcloud, Cargo) are blocked, `.git` stays read-only, opt-in per-file workspace denies (`--deny-env-files`, `--deny-workspace-path`) apply to both OS sandbox and in-process tools (with canonical symlink resolution), and `--egress-proxy` / `--egress-proxy-ca-cert` wire an external proxy without bundling MITM code.
 - **Opt-in workspace trust.** Workspace-local `.mcp.json`, hooks, and drop-in extensions never execute unless explicitly enabled (`--trust-workspace-mcp`, `--trust-workspace-ext`, `--trust-workspace-hooks`).
 
 ## Interfaces & Extensions
 
 | Interface | Entry point | Notes |
 | :--- | :--- | :--- |
-| **Rust SDK** | `carnot::CarnotBuilder` | Direct embedding with custom `Arc<dyn Module>` and `Arc<dyn Tool>` |
+| **Rust SDK** | `carnot::CarnotBuilder` | Direct embedding with custom `Arc<dyn Module>`, `Arc<dyn Tool>`, and cassette wrappers |
 | **ACP (IDE)** | `carnot --mode acp` | Multi-session multimodal Agent Client Protocol over stdio |
 | **RPC & Python SDK** | `carnot --mode rpc` ([`sdk/python`](sdk/python/carnot_sdk.py)) | Bidirectional JSON-RPC 2.0 + zero-dep async Python client |
 | **HTTP/SSE & TS SDK** | `carnot serve` ([`sdk/ts`](sdk/ts/src/index.ts)) | `hyper` HTTP/1.1 + SSE with Bearer auth, CSRF checks, and `Last-Event-ID` replay |
@@ -145,6 +235,7 @@ model = "claude-sonnet-5-5"
 effort = "high"
 cache_ttl = "hybrid" # short | hybrid | long
 profile = "carnot"
+deny_workspace_paths = [".env", ".env.*", "!.env.example"]
 
 [extensions]
 web = true
@@ -153,15 +244,15 @@ subagent = true
 memory = true
 ```
 
-CLI helpers: `carnot providers`, `carnot models --all`, `carnot auth login|status|refresh|logout`, `carnot mcp list|inspect`, `carnot modules`, `carnot audit-prefix`, `carnot doctor`.
+CLI helpers: `carnot providers`, `carnot models --all`, `carnot auth login|status|refresh|logout`, `carnot mcp list|inspect`, `carnot modules`, `carnot replay`, `carnot audit-prefix`, `carnot doctor`.
 
 ## Platforms
 
 | Platform | CI Status | OS Sandbox (`Bash`) | Notes |
 | :--- | :--- | :--- | :--- |
-| **macOS** | Full test suite | Seatbelt (`sandbox-exec`) | Fail-closed, offline by default, `.git` read-only |
-| **Linux** | Full test suite | `bwrap`, fallback to Landlock (ABI v1-v6) | See [`SECURITY.md`](SECURITY.md) for Landlock container caveats |
-| **Windows** | Compile check only | None (`--no-sandbox` required) | In-process path confinement & `.git` write guard remain active |
+| **macOS** | Full test suite | Seatbelt (`sandbox-exec`) | Fail-closed, offline by default, `.git` read-only, opt-in workspace file denies |
+| **Linux** | Full test suite | `bwrap`, fallback to Landlock (ABI v1–v6) | See [`SECURITY.md`](SECURITY.md) for Landlock container caveats |
+| **Windows** | Compile check only | None (`--no-sandbox` required) | In-process path confinement, `.git` write guard & workspace denies remain active |
 
 ## Architecture
 
@@ -172,21 +263,22 @@ CLI helpers: `carnot providers`, `carnot models --all`, `carnot auth login|statu
 </picture>
 
 <details>
-<summary>Workspace crates (13 core crates + 8 extensions)</summary>
+<summary>Workspace crates (14 core crates + 8 extensions)</summary>
 
 | Crate | Role |
 | :--- | :--- |
-| `carnot-cli` | CLI binary, plain REPL, subcommands (`doctor`, `audit-prefix`, `models`, `providers`, `auth`, `mcp`, `modules`) |
+| `carnot-cli` | CLI binary, plain REPL, subcommands (`serve`, `replay`, `doctor`, `audit-prefix`, `models`, `providers`, `auth`, `mcp`, `modules`) |
 | `carnot-tui` | Optional Ratatui TUI |
 | `carnot` | Rust SDK facade (`CarnotBuilder`) |
+| `carnot-cassette` | Thin `Provider` & `ToolWrapper` record/replay/fork-at-N crate (BLAKE3 `.cassette.jsonl`) |
 | `carnot-protocol` | ACP stdio, JSON-RPC stdio, `hyper` HTTP/SSE server, interaction brokers |
-| `carnot-agent` | Async turn loop, parallel tool scheduler, event log, compaction |
+| `carnot-agent` | Async turn loop, parallel tool scheduler, event log, Tier-0 Sacred Anchor compaction |
 | `carnot-ext` | Core modules (`ExecMicroSkills`, `PrefixGuard`, `PolicyGuard`, `AskUser`) and drop-in host |
 | `carnot-mcp` | MCP client (`2026-07-28`, `2025-11-25`, legacy SSE) with SSRF checks |
-| `carnot-tools` | `Read`, `Edit`, `Write`, `Grep`, `Bash`, optional tree-sitter outlines, `ReadTracker` |
+| `carnot-tools` | `Read`, `Edit`, `Write`, `Grep`, `Bash`, optional tree-sitter outlines, `ReadTracker`, `ToolWrapper` |
 | `carnot-ai` | `ProviderRegistry`, wire adapters, `model_routes`, OAuth, retries |
 | `carnot-session` | Branching JSONL v2 session store and prefix hashing |
-| `carnot-sandbox` | macOS Seatbelt, Linux `bwrap`, and Linux Landlock fallback |
+| `carnot-sandbox` | macOS Seatbelt, Linux `bwrap`, Linux Landlock fallback, `WorkspaceDenyPolicy`, `EgressProxyConfig` |
 | `carnot-cas` | BLAKE3 spill store with secret redaction and output compressors |
 | `carnot-core` | Leaf domain types (`Message`, `ToolEffects`, `Usage`, `SessionMetrics`, `CarnotConfig`) |
 | `extensions/carnot-ext-*` | `web`, `lsp`, `subagent`, `memory`, `goal`, `hooks`, `claude-plugins`, `codemode` |

@@ -16,8 +16,8 @@ All Carnot workspace crates and built-in extensions set `unsafe_code = "forbid"`
 2. **Filesystem confinement (`carnot-tools`)**
    - `Read`, `Edit`, `Write`, and `Grep` reject `..` traversal, out-of-workspace absolute paths, and dangling symlinks escaping `workspace_root`, and enforce opt-in `deny_workspace_paths` on both lexical and canonical symlink-resolved targets.
 
-3. **Secret redaction (`carnot-cas`, `carnot-ext-memory`, `carnot-ext/policy`)**
-   - Common tokens, API keys, Bearer headers, and PEM private keys are redacted before spilling outputs to `.carnot/h/` or saving memory entries.
+3. **Secret redaction (`carnot-cas`, `carnot-cassette`, `carnot-ext-memory`, `carnot-ext/policy`)**
+   - Common tokens, API keys, Bearer headers, and PEM private keys are redacted before spilling outputs to `.carnot/h/`, recording portable `.cassette.jsonl` traces (`--record`), or saving memory entries.
 
 4. **SSRF checks (`carnot-mcp`, `carnot-ext-web`)**
    - `WebFetch` and workspace MCP HTTP clients resolve DNS and reject loopback, private, link-local, and metadata IPs (such as `169.254.169.254`), re-check redirects (max 5), and cap response bodies at 2 MiB.
