@@ -7,6 +7,7 @@ members = [
     "crates/carnot-session",
     "crates/carnot-ai",
     "crates/carnot-tools",
+    "crates/carnot-cassette",
     "crates/carnot-mcp",
     "crates/carnot-ext",
     "crates/carnot-agent",
@@ -116,6 +117,7 @@ carnot-sandbox = { version = "0.1.4", path = "crates/carnot-sandbox" }
 carnot-session = { version = "0.1.4", path = "crates/carnot-session" }
 carnot-ai = { version = "0.1.4", path = "crates/carnot-ai" }
 carnot-tools = { version = "0.1.4", path = "crates/carnot-tools" }
+carnot-cassette = { version = "0.1.4", path = "crates/carnot-cassette" }
 carnot-mcp = { version = "0.1.4", path = "crates/carnot-mcp" }
 carnot-ext = { version = "0.1.4", path = "crates/carnot-ext" }
 carnot-agent = { version = "0.1.4", path = "crates/carnot-agent" }

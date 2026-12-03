@@ -1172,3 +1172,136 @@ fn cli_deny_env_files_blocks_read_and_invalid_glob_fails_closed() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_record_inspect_strict_offline_replay_and_fork() {
+    let base = std::env::temp_dir().join(format!("carnot-cli-cassette-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ws_rec = base.join("rec");
+    let ws_empty = base.join("empty");
+    let ws_fork = base.join("fork");
+    std::fs::create_dir_all(&ws_rec).expect("mkdir rec");
+    std::fs::create_dir_all(&ws_empty).expect("mkdir empty");
+    std::fs::create_dir_all(&ws_fork).expect("mkdir fork");
+    std::fs::write(ws_rec.join("data.txt"), "hello_cassette=1\n").expect("write data");
+    let cassette = base.join("trace.cassette.jsonl");
+
+    // 1. Record a 2-turn session via `carnot --record ...`
+    let rec_script = serde_json::json!([
+        {
+            "tool_calls": [
+                {"id": "c1", "name": "Read", "input": {"file_path": "data.txt"}}
+            ]
+        },
+        {"text": "Recorded CLI summary."}
+    ]);
+    let rec = carnot_bin()
+        .env("CARNOT_FAUX_SCRIPT", rec_script.to_string())
+        .args([
+            "-C",
+            ws_rec.to_str().expect("utf8"),
+            "--profile",
+            "minimal",
+            "--provider",
+            "faux",
+            "--no-sandbox",
+            "--no-session",
+            "--no-mcp",
+            "--record",
+            cassette.to_str().expect("utf8"),
+            "-p",
+            "Inspect data.txt",
+        ])
+        .output()
+        .expect("run --record");
+    assert!(
+        rec.status.success(),
+        "record failed: {}",
+        String::from_utf8_lossy(&rec.stderr)
+    );
+    assert!(cassette.is_file(), "cassette file must be created");
+
+    // 2. Inspect cassette without running anything (`carnot replay --inspect`)
+    let inspect = carnot_bin()
+        .args(["replay", cassette.to_str().expect("utf8"), "--inspect"])
+        .output()
+        .expect("run replay --inspect");
+    assert!(inspect.status.success());
+    let summary: serde_json::Value =
+        serde_json::from_slice(&inspect.stdout).expect("valid inspect JSON");
+    assert_eq!(summary["llm_turns"], 2);
+    assert_eq!(summary["tool_calls"], 1);
+    assert_eq!(summary["redacted"], true);
+
+    // 3. Offline strict replay inside empty directory (no API keys, no data.txt on disk!)
+    let rep = carnot_bin()
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("OPENAI_API_KEY")
+        .args([
+            "-C",
+            ws_empty.to_str().expect("utf8"),
+            "replay",
+            cassette.to_str().expect("utf8"),
+            "--strict",
+        ])
+        .output()
+        .expect("run replay --strict");
+    assert!(
+        rep.status.success(),
+        "strict offline replay failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rep.stdout),
+        String::from_utf8_lossy(&rep.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&rep.stdout).contains("Recorded CLI summary."),
+        "stdout: {}",
+        String::from_utf8_lossy(&rep.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&rep.stderr).contains("replayed_turns=2 live_turns=0"),
+        "stderr: {}",
+        String::from_utf8_lossy(&rep.stderr)
+    );
+
+    // 4. Fork at turn 2 with a new provider script and fork prompt
+    let fork_script = serde_json::json!([{"text": "Forked CLI answer."}]);
+    let forked = carnot_bin()
+        .env("CARNOT_FAUX_SCRIPT", fork_script.to_string())
+        .args([
+            "-C",
+            ws_fork.to_str().expect("utf8"),
+            "--profile",
+            "minimal",
+            "--no-sandbox",
+            "--no-mcp",
+            "replay",
+            cassette.to_str().expect("utf8"),
+            "--fork-at",
+            "2",
+            "--provider",
+            "faux",
+            "--fork-prompt",
+            "Give an alternate summary",
+        ])
+        .output()
+        .expect("run replay --fork-at 2");
+    assert!(
+        forked.status.success(),
+        "fork replay failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&forked.stdout),
+        String::from_utf8_lossy(&forked.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&forked.stdout).contains("Forked CLI answer."),
+        "stdout: {}",
+        String::from_utf8_lossy(&forked.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&forked.stderr).contains("replayed_turns=1 live_turns=1"),
+        "stderr: {}",
+        String::from_utf8_lossy(&forked.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

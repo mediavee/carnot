@@ -4047,3 +4047,147 @@ async fn e2e_bash_streams_live_tool_update_events_and_pty_roundtrip() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn e2e_cassette_record_offline_replay_and_fork_at_turn_2() {
+    let base = std::env::temp_dir().join(format!("carnot-e2e-cassette-{}", uuid::Uuid::new_v4()));
+    let ws_rec = base.join("ws_record");
+    let ws_replay = base.join("ws_replay_empty");
+    let ws_fork = base.join("ws_fork");
+    fs::create_dir_all(&ws_rec).expect("mkdir rec");
+    fs::create_dir_all(&ws_replay).expect("mkdir replay");
+    fs::create_dir_all(&ws_fork).expect("mkdir fork");
+    fs::write(ws_rec.join("app.txt"), "version = 1\n").expect("write rec");
+    fs::write(ws_fork.join("app.txt"), "version = 1\n").expect("write fork");
+    let cassette_path = base.join("session.cassette.jsonl");
+
+    // 1. Record a 3-turn agent run (Read -> Write -> final answer) into a portable cassette.
+    let rec_faux = Arc::new(FauxProvider::new(vec![
+        ScriptedTurn::tool_calls(vec![("c1", "Read", json!({"file_path": "app.txt"}))]),
+        ScriptedTurn::tool_calls(vec![(
+            "c2",
+            "Write",
+            json!({"file_path": "out.txt", "content": "recorded_output=1\n"}),
+        )]),
+        ScriptedTurn::text("Recorded run completed."),
+    ]));
+    let rec_agent = CarnotBuilder::new(ws_rec.clone())
+        .profile(carnot::Profile::Minimal)
+        .sandbox(false)
+        .persist_session(false)
+        .provider(Arc::clone(&rec_faux) as Arc<dyn carnot::Provider>)
+        .record_cassette(cassette_path.clone())
+        .build()
+        .expect("build record agent");
+    let rec_out = rec_agent
+        .prompt("Read app.txt and create out.txt")
+        .await
+        .expect("rec prompt");
+    assert_eq!(rec_out.final_text, "Recorded run completed.");
+    assert_eq!(
+        fs::read_to_string(ws_rec.join("out.txt")).expect("read out"),
+        "recorded_output=1\n"
+    );
+
+    // 2. Offline $0 strict replay inside an EMPTY directory (no app.txt, must NOT create out.txt!).
+    let loaded = Arc::new(carnot::Cassette::load(&cassette_path).expect("load cassette"));
+    assert_eq!(loaded.llm_turns.len(), 3);
+    assert_eq!(loaded.tool_calls.len(), 2);
+
+    let replay_handle = carnot::ReplayHandle::from_cassette(
+        Arc::clone(&loaded),
+        carnot::ReplayConfig {
+            strict: true,
+            ..carnot::ReplayConfig::default()
+        },
+    );
+    let replay_agent = CarnotBuilder::new(ws_replay.clone())
+        .profile(carnot::Profile::Minimal)
+        .sandbox(false)
+        .persist_session(false)
+        .replay_handle(replay_handle.clone())
+        .build()
+        .expect("build replay agent");
+    let rep_out = replay_agent
+        .prompt("Read app.txt and create out.txt")
+        .await
+        .expect("replay prompt");
+    assert_eq!(rep_out.final_text, "Recorded run completed.");
+    assert_eq!(rep_out.metrics.total_usage.cost_usd, 0.0);
+    assert!(
+        !ws_replay.join("out.txt").exists(),
+        "offline replay must NEVER touch the filesystem"
+    );
+    let rep_report = replay_handle.report();
+    assert_eq!(rep_report.replayed_llm_turns, 3);
+    assert_eq!(rep_report.replayed_tool_calls, 2);
+    assert_eq!(rep_report.live_llm_turns, 0);
+    assert_eq!(rep_report.live_tool_calls, 0);
+    assert!(
+        rep_report.drifts.is_empty(),
+        "drifts: {:?}",
+        rep_report.drifts
+    );
+
+    // 3. Fork at turn 2: Turn 1 (Read) replays frozen, Turn 2+ executes a DIFFERENT live provider & live Write!
+    let fork_faux = Arc::new(FauxProvider::new(vec![
+        ScriptedTurn::tool_calls(vec![(
+            "f2",
+            "Write",
+            json!({"file_path": "forked.txt", "content": "forked_output=2\n"}),
+        )]),
+        ScriptedTurn::text("Forked branch completed."),
+    ]));
+    let fork_handle = carnot::ReplayHandle::from_cassette(
+        Arc::clone(&loaded),
+        carnot::ReplayConfig {
+            fork_at_turn: Some(2),
+            fork_prompt: Some("Write forked.txt instead of out.txt".into()),
+            strict: false,
+            freeze_tools_after_fork: false,
+        },
+    );
+    let fork_agent = CarnotBuilder::new(ws_fork.clone())
+        .profile(carnot::Profile::Minimal)
+        .sandbox(false)
+        .persist_session(false)
+        .model("claude-opus-5-5")
+        .provider(Arc::clone(&fork_faux) as Arc<dyn carnot::Provider>)
+        .replay_handle(fork_handle.clone())
+        .build()
+        .expect("build fork agent");
+    let fork_out = fork_agent
+        .prompt("Read app.txt and create out.txt")
+        .await
+        .expect("fork prompt");
+    assert_eq!(fork_out.final_text, "Forked branch completed.");
+    assert!(
+        !ws_fork.join("out.txt").exists(),
+        "original Turn 2 write must not run"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_fork.join("forked.txt")).expect("read forked"),
+        "forked_output=2\n"
+    );
+    let fork_reqs = fork_faux.recorded_requests();
+    assert_eq!(
+        fork_reqs.len(),
+        2,
+        "live provider should only see turns 2 and 3"
+    );
+    assert_eq!(fork_reqs[0].model, "claude-opus-5-5");
+    assert!(
+        fork_reqs[0]
+            .ephemeral_tail_notes
+            .iter()
+            .any(|n| n.contains("Write forked.txt instead of out.txt"))
+    );
+    let fork_report = fork_handle.report();
+    assert!(fork_report.forked);
+    assert_eq!(fork_report.replayed_llm_turns, 1);
+    assert_eq!(fork_report.live_llm_turns, 2);
+    assert_eq!(fork_report.replayed_tool_calls, 1);
+    assert_eq!(fork_report.live_tool_calls, 1);
+
+    let _ = fs::remove_dir_all(&base);
+}

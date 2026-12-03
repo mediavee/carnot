@@ -15,7 +15,10 @@ mod repl;
 use crate::args::active_extension_badges;
 use crate::args::{Cli, Commands, Mode, compiled_extensions};
 use crate::auth_cmd::run_auth_cmd;
-use crate::builder::{build_agent, build_agent_full, load_image_blocks, resolve_one_shot_prompt};
+use crate::builder::{
+    build_agent, build_agent_for_replay, build_agent_full, load_image_blocks,
+    resolve_one_shot_prompt,
+};
 use crate::doctor::{run_doctor, run_mcp_cmd};
 use crate::hosts::{CliAcpHost, CliRpcHost, list_rpc_models};
 use carnot::{
@@ -151,6 +154,23 @@ fn main() {
                     std::process::exit(1);
                 }
             },
+            Commands::Replay {
+                cassette,
+                inspect: true,
+                ..
+            } => match carnot::Cassette::load(cassette) {
+                Ok(c) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&c.summary()).unwrap_or_default()
+                    );
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("replay inspect error: {e}");
+                    std::process::exit(1);
+                }
+            },
             _ => {}
         }
     }
@@ -217,6 +237,142 @@ async fn async_main(cli: Cli, cwd: PathBuf) -> i32 {
                     return 1;
                 }
                 return 0;
+            }
+            Commands::Replay {
+                cassette,
+                fork_at,
+                fork_prompt,
+                strict,
+                freeze_tools,
+                inspect: _,
+                provider,
+                model,
+                system_prompt,
+                mode,
+                record,
+            } => {
+                let loaded = match carnot::Cassette::load(cassette) {
+                    Ok(c) => Arc::new(c),
+                    Err(e) => {
+                        eprintln!("replay error: {e}");
+                        return 1;
+                    }
+                };
+                let mut replay_cli = cli.clone();
+                if let Some(p) = provider {
+                    replay_cli.provider = Some(p.clone());
+                }
+                if let Some(m) = model {
+                    replay_cli.model = Some(m.clone());
+                }
+                if let Some(sp) = system_prompt {
+                    replay_cli.system_prompt = Some(sp.clone());
+                }
+                let eff_mode = (*mode).unwrap_or(cli.mode);
+                let rec_out = record.clone().or_else(|| cli.record.clone());
+                let handle = carnot::ReplayHandle::from_cassette(
+                    Arc::clone(&loaded),
+                    carnot::ReplayConfig {
+                        fork_at_turn: *fork_at,
+                        fork_prompt: fork_prompt.clone(),
+                        strict: *strict,
+                        freeze_tools_after_fork: *freeze_tools,
+                    },
+                );
+                let prompts = if let Some(ref explicit) = cli.prompt {
+                    vec![explicit.clone()]
+                } else {
+                    match loaded.extract_user_prompts() {
+                        Ok(ps) if !ps.is_empty() => ps,
+                        Ok(_) => vec!["Replay cassette.".to_string()],
+                        Err(e) => {
+                            eprintln!("replay error: {e}");
+                            return 1;
+                        }
+                    }
+                };
+                let (agent, mcp) =
+                    match build_agent_for_replay(&replay_cli, cwd, handle.clone(), rec_out).await {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            eprintln!("replay build error: {e}");
+                            return 1;
+                        }
+                    };
+                let is_json = matches!(eff_mode, Mode::Json);
+                let mut exit_code = 0i32;
+                let mut next_seq = 0u64;
+                for (p_idx, prompt_text) in prompts.iter().enumerate() {
+                    let mut ev_stream = agent.subscribe_from(next_seq);
+                    let ev_task = tokio::spawn(async move {
+                        use std::io::Write as _;
+                        let mut last_seq: u64;
+                        loop {
+                            let env = ev_stream.next().await;
+                            last_seq = env.seq + 1;
+                            if is_json {
+                                if let Ok(line) = serde_json::to_string(&env)
+                                    && writeln!(std::io::stdout(), "{line}").is_err()
+                                {
+                                    break;
+                                }
+                            } else if let AgentEvent::TextDelta { delta } = &env.event {
+                                let mut out = std::io::stdout();
+                                if write!(out, "{delta}").is_err() {
+                                    break;
+                                }
+                                let _ = out.flush();
+                            }
+                            if matches!(
+                                env.event,
+                                AgentEvent::RunSettled { .. } | AgentEvent::Error { .. }
+                            ) {
+                                break;
+                            }
+                        }
+                        last_seq
+                    });
+                    match agent.prompt(prompt_text.clone()).await {
+                        Ok(outcome) => {
+                            if let Ok(seq) =
+                                tokio::time::timeout(Duration::from_millis(250), ev_task).await
+                                && let Ok(s) = seq
+                            {
+                                next_seq = s;
+                            }
+                            if !is_json {
+                                println!();
+                            }
+                            if let Some(ref reason) = outcome.halted_reason {
+                                eprintln!("halted: {reason}");
+                                exit_code = 3;
+                                break;
+                            }
+                            // Once forked into live turns, stop driving remaining historical user prompts.
+                            if handle.report().forked && p_idx + 1 < prompts.len() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tokio::time::timeout(Duration::from_millis(250), ev_task).await;
+                            eprintln!("replay error: {e}");
+                            exit_code = 1;
+                            break;
+                        }
+                    }
+                }
+                let rep = handle.report();
+                eprintln!(
+                    "[cassette-replay] replayed_turns={} live_turns={} replayed_tools={} live_tools={} saved_usd=${:.4} drifts={}",
+                    rep.replayed_llm_turns,
+                    rep.live_llm_turns,
+                    rep.replayed_tool_calls,
+                    rep.live_tool_calls,
+                    rep.saved_recorded_cost_usd,
+                    rep.drifts.len()
+                );
+                mcp.shutdown_all().await;
+                return exit_code;
             }
             Commands::AuditPrefix
             | Commands::Modules

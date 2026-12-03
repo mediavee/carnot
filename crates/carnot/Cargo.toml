@@ -38,6 +38,7 @@ all-ext = [
 carnot-agent.workspace = true
 carnot-ai.workspace = true
 carnot-cas.workspace = true
+carnot-cassette.workspace = true
 carnot-core.workspace = true
 carnot-ext.workspace = true
 carnot-ext-claude-plugins = { workspace = true, optional = true }
