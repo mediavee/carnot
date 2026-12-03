@@ -6,9 +6,10 @@
 //! and build artifacts, stops walking immediately once `limit` matches are found, and enforces
 //! strict symlink confinement.
 
-use crate::files::resolve_confined_path;
+use crate::files::{reject_denied_workspace_path, resolve_confined_path};
 use crate::{BoxFuture, Tool};
 use carnot_core::{Result, ToolEffects, ToolOutput, ToolSpec};
+use carnot_sandbox::WorkspaceDenyPolicy;
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
 use regex::{Regex, RegexBuilder};
@@ -17,6 +18,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_MATCH_LIMIT: usize = 60;
@@ -43,6 +45,7 @@ const ALWAYS_SKIP_DIRS: &[&str] = &[
 pub struct GrepTool {
     workspace_root: PathBuf,
     extra_roots: Vec<PathBuf>,
+    deny_policy: Arc<WorkspaceDenyPolicy>,
 }
 
 impl GrepTool {
@@ -50,7 +53,14 @@ impl GrepTool {
         Self {
             workspace_root,
             extra_roots,
+            deny_policy: Arc::new(WorkspaceDenyPolicy::default()),
         }
+    }
+
+    #[must_use]
+    pub fn with_deny_policy(mut self, deny_policy: Arc<WorkspaceDenyPolicy>) -> Self {
+        self.deny_policy = deny_policy;
+        self
     }
 }
 
@@ -73,6 +83,7 @@ impl Tool for GrepTool {
     ) -> BoxFuture<'_, Result<ToolOutput>> {
         let ws = self.workspace_root.clone();
         let extra = self.extra_roots.clone();
+        let deny = Arc::clone(&self.deny_policy);
 
         Box::pin(async move {
             let Some(pattern) = input
@@ -143,6 +154,9 @@ impl Tool for GrepTool {
                     Ok(p) => p,
                     Err(msg) => return Ok(ToolOutput::err_text(msg)),
                 };
+                if let Err(msg) = reject_denied_workspace_path(&ws, &deny, &raw_path, &target) {
+                    return Ok(ToolOutput::err_text(msg));
+                }
                 let ws_canon = fs::canonicalize(&ws).unwrap_or_else(|_| ws.clone());
                 let search_root_canon =
                     fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
@@ -150,6 +164,7 @@ impl Tool for GrepTool {
                 let mut state = SearchState {
                     ws_canon: &ws_canon,
                     search_root_canon: &search_root_canon,
+                    deny: &deny,
                     re: &re,
                     ext_filter: ext_filter.as_deref(),
                     glob_filter: glob_filter.as_ref().map(|(m, h)| (m, *h)),
@@ -163,6 +178,8 @@ impl Tool for GrepTool {
                 if target.is_file() {
                     state.search_file(&target, &target);
                 } else if target.is_dir() {
+                    let deny_filter = Arc::clone(&deny);
+                    let ws_filter = ws_canon.clone();
                     let mut builder = WalkBuilder::new(&target);
                     builder
                         .hidden(false)
@@ -174,7 +191,7 @@ impl Tool for GrepTool {
                         .require_git(false)
                         .follow_links(false)
                         .sort_by_file_name(std::cmp::Ord::cmp)
-                        .filter_entry(|entry| {
+                        .filter_entry(move |entry| {
                             if entry.depth() == 0 {
                                 return true;
                             }
@@ -185,7 +202,10 @@ impl Tool for GrepTool {
                             {
                                 return false;
                             }
-                            true
+                            deny_filter.is_empty()
+                                || !deny_filter
+                                    .check_path(&ws_filter, entry.path(), is_dir)
+                                    .unwrap_or(true)
                         });
 
                     // Confine ignore rules strictly inside `ws_canon` (never load `~/.gitignore`
@@ -234,8 +254,21 @@ impl Tool for GrepTool {
                             else {
                                 continue;
                             };
+                            if !deny.is_empty()
+                                && (deny.check_path(&ws_canon, path, false).unwrap_or(true)
+                                    || deny
+                                        .check_path(&ws_canon, &resolved, resolved.is_dir())
+                                        .unwrap_or(true))
+                            {
+                                continue;
+                            }
                             state.consider_file(&resolved, path);
                         } else if ft.is_file() {
+                            if !deny.is_empty()
+                                && deny.check_path(&ws_canon, path, false).unwrap_or(true)
+                            {
+                                continue;
+                            }
                             state.consider_file(path, path);
                         }
                     }
@@ -295,6 +328,7 @@ impl Tool for GrepTool {
 struct SearchState<'a> {
     ws_canon: &'a Path,
     search_root_canon: &'a Path,
+    deny: &'a WorkspaceDenyPolicy,
     re: &'a Regex,
     ext_filter: Option<&'a str>,
     glob_filter: Option<(&'a GlobMatcher, bool)>,
@@ -349,8 +383,23 @@ impl SearchState<'_> {
     }
 
     fn search_file(&mut self, open_path: &Path, display_path: &Path) {
+        let effective_open = if self.deny.is_empty() {
+            open_path.to_path_buf()
+        } else {
+            let Ok(canon) = fs::canonicalize(open_path) else {
+                return;
+            };
+            if self
+                .deny
+                .check_path(self.ws_canon, &canon, false)
+                .unwrap_or(true)
+            {
+                return;
+            }
+            canon
+        };
         // Single open + handle-bound metadata & bounded read eliminates size/symlink TOCTOU.
-        let Ok(file) = fs::File::open(open_path) else {
+        let Ok(file) = fs::File::open(&effective_open) else {
             return;
         };
         let Ok(meta) = file.metadata() else { return };

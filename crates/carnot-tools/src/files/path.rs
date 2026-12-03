@@ -1,6 +1,7 @@
 //! Workspace path confinement, magic-byte image detection, and atomic permission-preserving writes.
 
 use carnot_core::Result;
+use carnot_sandbox::WorkspaceDenyPolicy;
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
@@ -197,10 +198,51 @@ pub(super) fn reject_protected_git_write(
     Ok(())
 }
 
+/// Enforces opt-in `deny_workspace_paths` on both the lexical workspace-relative path and the
+/// symlink-resolved canonical target so symlinks and case-variant aliases cannot bypass denies.
+pub(crate) fn reject_denied_workspace_path(
+    workspace_root: &Path,
+    deny: &WorkspaceDenyPolicy,
+    raw_path: &str,
+    resolved_target: &Path,
+) -> std::result::Result<(), String> {
+    if let Some(err) = deny.compile_error() {
+        return Err(format!(
+            "workspace deny policy failed to compile ({err}); failing closed"
+        ));
+    }
+    if deny.is_empty() {
+        return Ok(());
+    }
+    let is_dir = resolved_target.is_dir();
+    if let Some(pat) = deny.matching_deny_pattern(workspace_root, resolved_target, is_dir)? {
+        return Err(format!(
+            "access to `{raw_path}` is denied by workspace deny policy (`{pat}`)"
+        ));
+    }
+    let ws_canon =
+        fs::canonicalize(workspace_root).unwrap_or_else(|_| normalize_lexical(workspace_root));
+    let lexical = {
+        let p = Path::new(raw_path);
+        if p.is_absolute() {
+            normalize_lexical(p)
+        } else {
+            normalize_lexical(&ws_canon.join(p))
+        }
+    };
+    if let Some(pat) = deny.matching_deny_pattern(&ws_canon, &lexical, is_dir)? {
+        return Err(format!(
+            "access to `{raw_path}` is denied by workspace deny policy (`{pat}`)"
+        ));
+    }
+    Ok(())
+}
+
 /// Symlink-safe, permission-preserving atomic write with temp cleanup on failure.
 pub(super) fn atomic_write_confined(
     workspace_root: &Path,
     extra_roots: &[PathBuf],
+    deny: &WorkspaceDenyPolicy,
     path: &Path,
     content: &str,
 ) -> std::result::Result<(), String> {
@@ -213,6 +255,7 @@ pub(super) fn atomic_write_confined(
         path.to_path_buf()
     };
     reject_protected_git_write(workspace_root, &target)?;
+    reject_denied_workspace_path(workspace_root, deny, &path.to_string_lossy(), &target)?;
 
     let existing_perms = fs::metadata(&target).ok().map(|m| m.permissions());
 

@@ -43,10 +43,11 @@ pub use carnot_cas::{
     shape_text_output,
 };
 pub use carnot_core::{
-    AgentEvent, CacheTtl, CarnotConfig, CarnotError, ContentBlock, ContextBreakdown, EventEnvelope,
-    Message, ModelPricing, ModuleSwitches, NativeWebConfig, Profile, ProviderWebCapabilities,
-    RateLimitWindow, ReasoningEffort, Result, SessionMetrics, StopReason, ToolEffects, ToolOutput,
-    ToolSpec, Usage, UserQuestion, UserQuestionAnswer, UserQuestionOption, canonicalize_json,
+    AgentEvent, CacheTtl, CarnotConfig, CarnotError, ContentBlock, ContextBreakdown,
+    EgressProxyConfig, EventEnvelope, Message, ModelPricing, ModuleSwitches, NativeWebConfig,
+    Profile, ProviderWebCapabilities, RateLimitWindow, ReasoningEffort, Result, SessionMetrics,
+    StopReason, ToolEffects, ToolOutput, ToolSpec, Usage, UserQuestion, UserQuestionAnswer,
+    UserQuestionOption, canonicalize_json,
 };
 pub use carnot_ext::{
     BoundaryAction, CompactionHookAction, CompactionHookContext, GoalController, Module,
@@ -107,7 +108,8 @@ pub use carnot_protocol::{
     },
 };
 pub use carnot_sandbox::{
-    SandboxBackendInfo, detect_sandbox_backend, try_handle_landlock_exec_arg,
+    DEFAULT_DENY_ENV_PATTERNS, SandboxBackendInfo, WorkspaceDenyPolicy, detect_sandbox_backend,
+    try_handle_landlock_exec_arg,
 };
 pub use carnot_session::{SessionHeaderSummary, read_session_header};
 pub use carnot_tools::{Tool, ToolRegistry};
@@ -247,6 +249,38 @@ impl CarnotBuilder {
 
     pub fn sandbox_network(mut self, allow: bool) -> Self {
         self.config.modules.sandbox_network = allow;
+        self
+    }
+
+    /// Replaces the opt-in workspace-relative deny glob patterns (supports `!` negations such as
+    /// `!.env.example`) enforced across both the OS sandbox and in-process file tools.
+    pub fn deny_workspace_paths(mut self, patterns: Vec<String>) -> Self {
+        self.config.deny_workspace_paths = patterns;
+        self
+    }
+
+    /// Appends one workspace-relative deny glob pattern (or `!` negation rule).
+    pub fn deny_workspace_path(mut self, pattern: impl Into<String>) -> Self {
+        self.config.deny_workspace_paths.push(pattern.into());
+        self
+    }
+
+    /// Opts into blocking `.env` and `.env.*` secret files (excluding `.env.example`,
+    /// `.env.template`, `.env.sample`, and `.env.dist`) across both OS sandbox and file tools.
+    pub fn deny_env_files(mut self, enabled: bool) -> Self {
+        if enabled {
+            for pat in DEFAULT_DENY_ENV_PATTERNS {
+                if !self.config.deny_workspace_paths.iter().any(|p| p == pat) {
+                    self.config.deny_workspace_paths.push((*pat).to_string());
+                }
+            }
+        }
+        self
+    }
+
+    /// Wires an external egress proxy sidecar (proxy/CA env vars + read-only CA cert mount).
+    pub fn egress_proxy(mut self, proxy: EgressProxyConfig) -> Self {
+        self.config.egress_proxy = Some(proxy);
         self
     }
 
@@ -614,6 +648,9 @@ impl CarnotBuilder {
     }
 
     fn build_with_mcp(mut self, cas: &Arc<CasStore>, mcp: &McpManager) -> Result<Arc<Agent>> {
+        // Fail closed upfront on invalid workspace deny globs before constructing tools or sandbox.
+        WorkspaceDenyPolicy::try_from_patterns(&self.config.deny_workspace_paths)
+            .map_err(CarnotError::Sandbox)?;
         let mut registry = match self.provider_registry.take() {
             Some(reg) => reg,
             None => ProviderRegistry::load_default_with_claude_code(

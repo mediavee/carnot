@@ -15,11 +15,14 @@
 //!   - Workspace-isolated `TMPDIR` (`.carnot/tmp`), network OFF by default, fail-closed if no OS sandbox.
 
 mod landlock;
+mod workspace_deny;
 
+pub use carnot_core::EgressProxyConfig;
 pub use landlock::{
     LANDLOCK_EXEC_ARG, detect_landlock_abi, landlock_helper, register_landlock_helper,
     try_handle_landlock_exec_arg,
 };
+pub use workspace_deny::{DEFAULT_DENY_ENV_PATTERNS, WorkspaceDenyPolicy};
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -52,8 +55,13 @@ pub struct SandboxPolicy {
     /// Frozen at policy creation time via strict host-side verification — never `config` or `hooks`!
     frozen_git_write_dirs: Vec<PathBuf>,
     pub allow_network: bool,
-    /// Sensitive env vars (e.g. Carnot's own LLM provider keys) scrubbed even when `enabled == false`.
+    /// Sensitive env var names (e.g. Carnot's own LLM provider keys) scrubbed even when `enabled == false`.
     pub scrubbed_env_vars: Vec<String>,
+    /// Opt-in workspace-relative glob patterns (supporting `!` negations such as `!.env.example`)
+    /// blocked from read and write inside the OS sandbox (Seatbelt & `bwrap`).
+    pub deny_workspace_paths: Vec<String>,
+    /// Optional external egress proxy sidecar plumbing (proxy env vars + RO CA cert mount).
+    pub egress_proxy: Option<EgressProxyConfig>,
 }
 
 impl SandboxPolicy {
@@ -67,6 +75,8 @@ impl SandboxPolicy {
             frozen_git_write_dirs,
             allow_network,
             scrubbed_env_vars: Vec::new(),
+            deny_workspace_paths: Vec::new(),
+            egress_proxy: None,
         }
     }
 
@@ -82,6 +92,18 @@ impl SandboxPolicy {
     #[must_use]
     pub fn with_scrubbed_env_vars(mut self, vars: Vec<String>) -> Self {
         self.scrubbed_env_vars = vars;
+        self
+    }
+
+    #[must_use]
+    pub fn with_deny_workspace_paths(mut self, patterns: Vec<String>) -> Self {
+        self.deny_workspace_paths = patterns;
+        self
+    }
+
+    #[must_use]
+    pub fn with_egress_proxy(mut self, proxy: Option<EgressProxyConfig>) -> Self {
+        self.egress_proxy = proxy;
         self
     }
 }
@@ -234,13 +256,14 @@ pub fn build_sandboxed_shell_in_dir(
     cwd: &Path,
     extra_env: &BTreeMap<String, String>,
 ) -> std::result::Result<Command, String> {
+    let deny_policy = WorkspaceDenyPolicy::try_from_patterns(&policy.deny_workspace_paths)?;
     let mut cmd = if policy.enabled {
         if cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists() {
-            build_macos_seatbelt_command(policy, shell_cmd)
+            build_macos_seatbelt_command(policy, &deny_policy, shell_cmd)
         } else if cfg!(target_os = "linux")
             && let Some(bwrap_bin) = working_bwrap_binary()
         {
-            build_linux_bwrap_command(bwrap_bin, policy, shell_cmd, cwd)
+            build_linux_bwrap_command(bwrap_bin, policy, &deny_policy, shell_cmd, cwd)
         } else if cfg!(target_os = "linux")
             && detect_landlock_abi().is_some()
             && let Some(helper) = landlock_helper()
@@ -292,7 +315,76 @@ pub fn build_sandboxed_shell_in_dir(
     } else {
         apply_unsandboxed_env(&mut cmd, &policy.scrubbed_env_vars, extra_env);
     }
+    if let Some(ref proxy) = policy.egress_proxy {
+        apply_egress_proxy_env(&mut cmd, proxy, extra_env);
+    }
     Ok(cmd)
+}
+
+fn apply_egress_proxy_env(
+    cmd: &mut Command,
+    proxy: &EgressProxyConfig,
+    extra_env: &BTreeMap<String, String>,
+) {
+    let url = proxy.proxy_url.trim();
+    if !url.is_empty() {
+        for k in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            if !extra_env.contains_key(k) {
+                cmd.env(k, url);
+            }
+        }
+    }
+    if !proxy.no_proxy.is_empty() {
+        let joined = proxy.no_proxy.join(",");
+        for k in ["NO_PROXY", "no_proxy"] {
+            if !extra_env.contains_key(k) {
+                cmd.env(k, &joined);
+            }
+        }
+    }
+    if let Some(ref ca) = proxy.ca_cert_path {
+        let resolved = ca.canonicalize().unwrap_or_else(|_| ca.clone());
+        for k in [
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "CURL_CA_BUNDLE",
+            "CARGO_HTTP_CAINFO",
+            "GIT_SSL_CAINFO",
+        ] {
+            if !extra_env.contains_key(k) {
+                cmd.env(k, &resolved);
+            }
+        }
+    }
+}
+
+fn parse_loopback_proxy_port(proxy_url: &str) -> Option<u16> {
+    let trimmed = proxy_url.trim();
+    let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let (host, port_str) = if let Some(rest) = host_port.strip_prefix('[') {
+        let (h, tail) = rest.split_once(']')?;
+        let p = tail.strip_prefix(':')?;
+        (h, p)
+    } else {
+        host_port.rsplit_once(':')?
+    };
+    let is_loopback =
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
+    if !is_loopback {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    (port > 0).then_some(port)
 }
 
 /// Portable, OS-sandboxed command specification extracted from [`build_sandboxed_shell_in_dir`]
@@ -337,11 +429,13 @@ pub fn build_sandboxed_shell_spec_in_dir(
     })
 }
 
-const MACOS_DENY_SUBPATHS: &[(&str, &str)] = &[
+/// Shared `$HOME` credential subdirectories denied identically in macOS Seatbelt and Linux `bwrap`.
+const HOME_DENY_SUBPATHS: &[(&str, &str)] = &[
     ("SSH", ".ssh"),
     ("AWS", ".aws"),
     ("GNUPG", ".gnupg"),
     ("GH", ".config/gh"),
+    ("GCLOUD", ".config/gcloud"),
     ("SECRETS", ".secrets"),
     ("CLAUDE", ".claude"),
     ("CODEX", ".codex"),
@@ -349,11 +443,12 @@ const MACOS_DENY_SUBPATHS: &[(&str, &str)] = &[
     ("DOCKER", ".docker"),
     ("KUBE", ".kube"),
     ("OP", ".config/op"),
-    ("KEYCHAINS", "Library/Keychains"),
-    ("GCLOUD", ".config/gcloud"),
 ];
 
-const MACOS_DENY_LITERALS: &[(&str, &str)] = &[
+const MACOS_EXTRA_DENY_SUBPATHS: &[(&str, &str)] = &[("KEYCHAINS", "Library/Keychains")];
+
+/// Shared `$HOME` credential files denied identically in macOS Seatbelt and Linux `bwrap`.
+const HOME_DENY_LITERALS: &[(&str, &str)] = &[
     ("ZSHENV", ".zshenv"),
     ("ZSHRC", ".zshrc"),
     ("ZSH_HIST", ".zsh_history"),
@@ -371,6 +466,16 @@ const MACOS_DENY_LITERALS: &[(&str, &str)] = &[
     ("CARNOT_TOKEN", ".carnot/server.token"),
     ("CARNOT_AUTH", ".carnot/auth.json"),
     ("CARNOT_AUTH_LOCK", ".carnot/auth.json.lock"),
+    // Package-manager & IaC credential stores
+    ("GRADLE_PROPS", ".gradle/gradle.properties"),
+    ("M2_SETTINGS", ".m2/settings.xml"),
+    ("M2_SETTINGS_SEC", ".m2/settings-security.xml"),
+    ("PIP_CONF_XDG", ".config/pip/pip.conf"),
+    ("PIP_CONF_LEGACY", ".pip/pip.conf"),
+    ("GEM_CREDS", ".gem/credentials"),
+    ("COMPOSER_AUTH", ".composer/auth.json"),
+    ("COMPOSER_AUTH_XDG", ".config/composer/auth.json"),
+    ("TF_CREDS", ".terraform.d/credentials.tfrc.json"),
 ];
 
 /// Resolves all candidate home directories to protect in macOS Seatbelt so overriding `$HOME`
@@ -404,8 +509,10 @@ fn macos_protected_homes() -> Vec<PathBuf> {
     homes
 }
 
-/// Dynamic credential file paths driven by environment variables (`CARGO_HOME`, `CARNOT_AUTH_FILE`)
-/// that must stay unreadable inside both Seatbelt and `bwrap` even when placed outside `$HOME`.
+/// Dynamic credential file paths driven by environment variables (`CARGO_HOME`, `CARNOT_AUTH_FILE`,
+/// `GRADLE_USER_HOME`, `PIP_CONFIG_FILE`, `NPM_CONFIG_USERCONFIG`, `COMPOSER_HOME`,
+/// `TF_CLI_CONFIG_FILE`, `NETRC`) that must stay unreadable inside both Seatbelt and `bwrap`
+/// even when placed outside `$HOME`.
 fn extra_sensitive_credential_files() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
@@ -422,10 +529,36 @@ fn extra_sensitive_credential_files() -> Vec<PathBuf> {
         out.push(af.with_extension("json.lock"));
         out.push(af);
     }
+    if let Some(gradle_home) = std::env::var_os("GRADLE_USER_HOME")
+        && !gradle_home.is_empty()
+    {
+        out.push(PathBuf::from(gradle_home).join("gradle.properties"));
+    }
+    if let Some(composer_home) = std::env::var_os("COMPOSER_HOME")
+        && !composer_home.is_empty()
+    {
+        out.push(PathBuf::from(composer_home).join("auth.json"));
+    }
+    for file_var in [
+        "PIP_CONFIG_FILE",
+        "NPM_CONFIG_USERCONFIG",
+        "TF_CLI_CONFIG_FILE",
+        "NETRC",
+    ] {
+        if let Some(v) = std::env::var_os(file_var)
+            && !v.is_empty()
+        {
+            out.push(PathBuf::from(v));
+        }
+    }
     out
 }
 
-fn build_macos_seatbelt_command(policy: &SandboxPolicy, shell_cmd: &str) -> Command {
+fn build_macos_seatbelt_command(
+    policy: &SandboxPolicy,
+    deny_policy: &WorkspaceDenyPolicy,
+    shell_cmd: &str,
+) -> Command {
     let mut profile = String::from(
         "(version 1)\n\
          (deny default)\n\
@@ -446,13 +579,16 @@ fn build_macos_seatbelt_command(policy: &SandboxPolicy, shell_cmd: &str) -> Comm
 
     profile.push_str("(deny file-read*\n");
     for (h_idx, home) in homes.iter().enumerate() {
-        for (tag, rel) in MACOS_DENY_SUBPATHS {
+        for (tag, rel) in HOME_DENY_SUBPATHS
+            .iter()
+            .chain(MACOS_EXTRA_DENY_SUBPATHS.iter())
+        {
             let key = format!("DENY_{tag}_{h_idx}");
             let _ = writeln!(profile, "  (subpath (param \"{key}\"))");
             c.arg("-D")
                 .arg(format!("{key}={}", home.join(rel).display()));
         }
-        for (tag, rel) in MACOS_DENY_LITERALS {
+        for (tag, rel) in HOME_DENY_LITERALS {
             let key = format!("DENY_{tag}_{h_idx}");
             let _ = writeln!(profile, "  (literal (param \"{key}\"))");
             c.arg("-D")
@@ -472,6 +608,15 @@ fn build_macos_seatbelt_command(policy: &SandboxPolicy, shell_cmd: &str) -> Comm
     );
     if policy.allow_network {
         profile.push_str("(allow network*)\n");
+    } else if let Some(port) = policy
+        .egress_proxy
+        .as_ref()
+        .and_then(|p| parse_loopback_proxy_port(&p.proxy_url))
+    {
+        let _ = writeln!(
+            profile,
+            "(allow network-outbound (remote tcp \"localhost:{port}\"))"
+        );
     }
 
     c.arg("-D")
@@ -490,6 +635,30 @@ fn build_macos_seatbelt_command(policy: &SandboxPolicy, shell_cmd: &str) -> Comm
         let key = format!("EXTRA_{idx}");
         let _ = writeln!(profile, "(allow file-write* (subpath (param \"{key}\")))");
         c.arg("-D").arg(format!("{key}={}", root.display()));
+    }
+
+    // Place opt-in workspace per-file denies LAST so Seatbelt's last-rule-wins blocks both
+    // reads and writes (including renames, hardlinks, symlinks, and new file creation).
+    if !deny_policy.is_empty() {
+        let (denied_files, denied_dirs) = deny_policy.discover_targets(&policy.workspace_root);
+        let regex_clauses = deny_policy.seatbelt_regex_predicates(&policy.workspace_root);
+        if !denied_files.is_empty() || !denied_dirs.is_empty() || !regex_clauses.is_empty() {
+            profile.push_str("(deny file-read* file-write*\n");
+            for (idx, path) in denied_files.iter().enumerate() {
+                let key = format!("WS_DENY_F_{idx}");
+                let _ = writeln!(profile, "  (literal (param \"{key}\"))");
+                c.arg("-D").arg(format!("{key}={}", path.display()));
+            }
+            for (idx, dir) in denied_dirs.iter().enumerate() {
+                let key = format!("WS_DENY_D_{idx}");
+                let _ = writeln!(profile, "  (subpath (param \"{key}\"))");
+                c.arg("-D").arg(format!("{key}={}", dir.display()));
+            }
+            for clause in &regex_clauses {
+                let _ = writeln!(profile, "  {clause}");
+            }
+            profile.push_str(")\n");
+        }
     }
 
     c.arg("-p").arg(profile);
@@ -547,6 +716,7 @@ fn working_bwrap_binary() -> Option<&'static Path> {
 fn build_linux_bwrap_command(
     bwrap_bin: &Path,
     policy: &SandboxPolicy,
+    deny_policy: &WorkspaceDenyPolicy,
     shell_cmd: &str,
     cwd: &Path,
 ) -> Command {
@@ -594,6 +764,16 @@ fn build_linux_bwrap_command(
         }
     }
 
+    if let Some(ref proxy) = policy.egress_proxy
+        && let Some(ref ca) = proxy.ca_cert_path
+    {
+        let resolved = ca.canonicalize().unwrap_or_else(|_| ca.clone());
+        if resolved.is_file() {
+            let s = resolved.to_string_lossy().to_string();
+            c.args(["--ro-bind", &s, &s]);
+        }
+    }
+
     let ws = policy.workspace_root.to_string_lossy().to_string();
     c.args(["--bind", &ws, &ws]);
     let dot_git = policy.workspace_root.join(".git");
@@ -610,46 +790,30 @@ fn build_linux_bwrap_command(
         c.args(["--bind", &r, &r]);
     }
 
+    // Mask opt-in denied workspace directories/files (overlayed on top of the workspace bind).
+    if !deny_policy.is_empty() {
+        let (denied_files, denied_dirs) = deny_policy.discover_targets(&policy.workspace_root);
+        for dir in denied_dirs {
+            if dir.is_dir() {
+                c.args(["--tmpfs", &dir.to_string_lossy()]);
+            }
+        }
+        for file in denied_files {
+            if file.is_file() {
+                c.args(["--ro-bind", "/dev/null", &file.to_string_lossy()]);
+            }
+        }
+    }
+
     // Mask sensitive credential dirs & files under `$HOME` if `$HOME` or toolchains are exposed
     if let Some(home) = home_opt {
-        for rel in [
-            ".ssh",
-            ".aws",
-            ".gnupg",
-            ".config/gh",
-            ".config/gcloud",
-            ".secrets",
-            ".claude",
-            ".codex",
-            ".config/agentsafe",
-            ".docker",
-            ".kube",
-            ".config/op",
-        ] {
+        for (_, rel) in HOME_DENY_SUBPATHS {
             let p = home.join(rel);
             if p.is_dir() {
                 c.args(["--tmpfs", &p.to_string_lossy()]);
             }
         }
-        for rel_file in [
-            ".netrc",
-            ".git-credentials",
-            ".config/git/credentials",
-            ".npmrc",
-            ".pypirc",
-            ".env",
-            ".cargo/credentials.toml",
-            ".cargo/credentials",
-            ".carnot/server.token",
-            ".carnot/auth.json",
-            ".carnot/auth.json.lock",
-            ".zshenv",
-            ".zshrc",
-            ".zsh_history",
-            ".bash_history",
-            ".python_history",
-            ".psql_history",
-        ] {
+        for (_, rel_file) in HOME_DENY_LITERALS {
             let p = home.join(rel_file);
             if p.is_file() {
                 c.args(["--ro-bind", "/dev/null", &p.to_string_lossy()]);
@@ -753,8 +917,16 @@ pub fn annotate_sandbox_denial(output: &str, policy: &SandboxPolicy) -> Option<S
             && (output.contains("Could not resolve host")
                 || output.contains("Network is unreachable")));
     if denied {
+        let deny_note = if policy.deny_workspace_paths.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; denied workspace patterns: {}",
+                policy.deny_workspace_paths.join(", ")
+            )
+        };
         Some(format!(
-            "\n[carnot-sandbox] Writes restricted to {} (excluding .git; network: {}).",
+            "\n[carnot-sandbox] Writes restricted to {} (excluding .git; network: {}{deny_note}).",
             policy.workspace_root.display(),
             if policy.allow_network { "on" } else { "off" }
         ))
@@ -1050,5 +1222,240 @@ mod tests {
             "original",
             "outside file must remain untouched"
         );
+    }
+
+    #[test]
+    fn home_denylist_includes_package_manager_and_iac_credentials() {
+        let rels: Vec<&str> = HOME_DENY_LITERALS.iter().map(|(_, rel)| *rel).collect();
+        for required in [
+            ".gradle/gradle.properties",
+            ".m2/settings.xml",
+            ".m2/settings-security.xml",
+            ".config/pip/pip.conf",
+            ".pip/pip.conf",
+            ".gem/credentials",
+            ".composer/auth.json",
+            ".config/composer/auth.json",
+            ".terraform.d/credentials.tfrc.json",
+        ] {
+            assert!(
+                rels.contains(&required),
+                "HOME_DENY_LITERALS missing `{required}`"
+            );
+        }
+    }
+
+    #[test]
+    fn bwrap_command_masks_denied_workspace_files_dirs_and_ca_cert() {
+        let base = std::env::temp_dir().join(format!("carnot-bwrap-spec-{}", uuid::Uuid::new_v4()));
+        let ws = base.join("ws");
+        let ca = base.join("proxy-ca.pem");
+        std::fs::create_dir_all(ws.join("secrets")).expect("mkdir secrets");
+        std::fs::create_dir_all(ws.join("sub")).expect("mkdir sub");
+        std::fs::write(ws.join(".env"), "SECRET=1\n").expect("env");
+        std::fs::write(ws.join("sub/.env.local"), "SECRET=2\n").expect("env local");
+        std::fs::write(ws.join(".env.example"), "PUBLIC=1\n").expect("env example");
+        std::fs::write(ws.join("secrets/key.pem"), "KEY\n").expect("key");
+        std::fs::write(&ca, "-----BEGIN CERTIFICATE-----\n").expect("ca");
+
+        let mut patterns: Vec<String> = DEFAULT_DENY_ENV_PATTERNS
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        patterns.push("secrets/".to_string());
+        let policy = SandboxPolicy::for_workspace(ws.clone(), true, true)
+            .with_deny_workspace_paths(patterns)
+            .with_egress_proxy(Some(EgressProxyConfig {
+                proxy_url: "http://127.0.0.1:8888".into(),
+                ca_cert_path: Some(ca.clone()),
+                no_proxy: vec!["localhost".into()],
+            }));
+        let deny = WorkspaceDenyPolicy::try_from_patterns(&policy.deny_workspace_paths)
+            .expect("compile deny");
+        let cmd =
+            build_linux_bwrap_command(Path::new("/usr/bin/bwrap"), &policy, &deny, "true", &ws);
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        let ws_canon = ws.canonicalize().unwrap_or_else(|_| ws.clone());
+        let ca_canon = ca.canonicalize().unwrap_or_else(|_| ca.clone());
+        let has_null_bind = |target: &Path| {
+            let t = target.to_string_lossy();
+            args.windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == t.as_ref())
+        };
+        assert!(
+            has_null_bind(&ws_canon.join(".env")),
+            "bwrap must mask .env with /dev/null: {args:?}"
+        );
+        assert!(
+            has_null_bind(&ws_canon.join("sub/.env.local")),
+            "bwrap must mask nested .env.local: {args:?}"
+        );
+        assert!(
+            !has_null_bind(&ws_canon.join(".env.example")),
+            "bwrap must NOT mask negated .env.example: {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == ws_canon.join("secrets").to_string_lossy()),
+            "bwrap must mask secrets/ dir with --tmpfs: {args:?}"
+        );
+        assert!(
+            args.windows(3).any(|w| {
+                w[0] == "--ro-bind"
+                    && w[1] == ca_canon.to_string_lossy()
+                    && w[2] == ca_canon.to_string_lossy()
+            }),
+            "bwrap must ro-bind egress proxy CA cert: {args:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn blocks_denied_workspace_env_files_symlinks_and_writes_in_sandbox() {
+        let sb = detect_sandbox_backend();
+        if !sb.available || sb.backend == "landlock" {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("carnot-ws-deny-{}", uuid::Uuid::new_v4()));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("sub")).expect("mkdir sub");
+        std::fs::create_dir_all(ws.join("secrets")).expect("mkdir secrets");
+        std::fs::write(ws.join(".env"), "TOP_SECRET=alpha\n").expect("env");
+        std::fs::write(ws.join("sub/.env.local"), "TOP_SECRET=beta\n").expect("env local");
+        std::fs::write(ws.join(".env.example"), "EXAMPLE=ok\n").expect("env example");
+        std::fs::write(ws.join("secrets/prod.key"), "SECRET_KEY\n").expect("secret key");
+        std::os::unix::fs::symlink(ws.join(".env"), ws.join("env_symlink")).expect("symlink");
+
+        let mut patterns: Vec<String> = DEFAULT_DENY_ENV_PATTERNS
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        patterns.push("secrets/".to_string());
+        let policy = SandboxPolicy::for_workspace(ws.clone(), true, false)
+            .with_deny_workspace_paths(patterns);
+
+        let script = concat!(
+            "cat .env 2>/dev/null | grep -q TOP_SECRET && echo ENV:LEAKED || echo ENV:BLOCKED; ",
+            "cat sub/.env.local 2>/dev/null | grep -q TOP_SECRET && echo SUB:LEAKED || echo SUB:BLOCKED; ",
+            "cat env_symlink 2>/dev/null | grep -q TOP_SECRET && echo SYM:LEAKED || echo SYM:BLOCKED; ",
+            "cat secrets/prod.key 2>/dev/null | grep -q SECRET_KEY && echo DIR:LEAKED || echo DIR:BLOCKED; ",
+            "cat .env.example 2>/dev/null | grep -q EXAMPLE=ok && echo EX:OK || echo EX:FAIL; ",
+            "echo hacked >> .env 2>/dev/null && echo WR:OPEN || echo WR:BLOCKED"
+        );
+        let out = build_sandboxed_shell(&policy, script, &BTreeMap::new())
+            .expect("cmd")
+            .output()
+            .await
+            .expect("run");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("ENV:BLOCKED")
+                && stdout.contains("SUB:BLOCKED")
+                && stdout.contains("SYM:BLOCKED")
+                && stdout.contains("DIR:BLOCKED")
+                && stdout.contains("EX:OK")
+                && stdout.contains("WR:BLOCKED"),
+            "workspace deny rules failed in sandbox: stdout={stdout} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join(".env")).expect("read env"),
+            "TOP_SECRET=alpha\n",
+            ".env must stay untouched on host"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_seatbelt_blocks_new_denied_files_and_scopes_loopback_egress_proxy() {
+        let base = std::env::temp_dir().join(format!("carnot-sb-proxy-{}", uuid::Uuid::new_v4()));
+        let ws = base.join("ws");
+        let ca = base.join("ca.pem");
+        std::fs::create_dir_all(&ws).expect("mkdir");
+        std::fs::write(&ca, "-----BEGIN CERTIFICATE-----\n").expect("ca");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::Write as _;
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+            }
+        });
+
+        let policy = SandboxPolicy::for_workspace(ws.clone(), true, false)
+            .with_deny_workspace_paths(
+                DEFAULT_DENY_ENV_PATTERNS
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            )
+            .with_egress_proxy(Some(EgressProxyConfig {
+                proxy_url: format!("http://127.0.0.1:{port}"),
+                ca_cert_path: Some(ca.clone()),
+                no_proxy: vec!["localhost".into(), "127.0.0.1".into()],
+            }));
+
+        let script = format!(
+            "printf '%s|%s|%s\n' \"$HTTPS_PROXY\" \"$NO_PROXY\" \"$SSL_CERT_FILE\"; \
+             (echo SECRET > new_dir_env_test.tmp && mv new_dir_env_test.tmp .env) 2>/dev/null && echo NEW_ENV:OPEN || echo NEW_ENV:BLOCKED; \
+             /usr/bin/python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\", {port}), 2); print(\"PROXY:\" + s.recv(64).decode().splitlines()[0]); s.close()'"
+        );
+        let out = build_sandboxed_shell(&policy, &script, &BTreeMap::new())
+            .expect("cmd")
+            .output()
+            .await
+            .expect("run");
+        let _ = handle.join();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let ca_canon = ca.canonicalize().unwrap_or(ca);
+        assert!(
+            stdout.contains(&format!(
+                "http://127.0.0.1:{port}|localhost,127.0.0.1|{}",
+                ca_canon.display()
+            )),
+            "expected proxy + CA env vars, got: {stdout}"
+        );
+        assert!(
+            stdout.contains("NEW_ENV:BLOCKED"),
+            "Seatbelt regex must block creating/renaming into .env, got: {stdout}"
+        );
+        assert!(
+            stdout.contains("PROXY:HTTP/1.1 200 OK"),
+            "Seatbelt must allow loopback egress to configured proxy port only, got: {stdout}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_loopback_proxy_port_handles_ipv4_ipv6_and_rejects_remote() {
+        assert_eq!(
+            parse_loopback_proxy_port("http://127.0.0.1:8888"),
+            Some(8888)
+        );
+        assert_eq!(
+            parse_loopback_proxy_port("https://localhost:8443/"),
+            Some(8443)
+        );
+        assert_eq!(parse_loopback_proxy_port("http://[::1]:3128"), Some(3128));
+        assert_eq!(
+            parse_loopback_proxy_port("http://u:p@127.0.0.1:9000"),
+            Some(9000)
+        );
+        assert_eq!(
+            parse_loopback_proxy_port("http://proxy.internal:8080"),
+            None
+        );
+        assert_eq!(parse_loopback_proxy_port("http://127.0.0.1"), None);
     }
 }

@@ -33,6 +33,11 @@ pub(crate) struct UserConfig {
     pub(crate) plain: Option<bool>,
     pub(crate) sandbox: Option<bool>,
     pub(crate) allow_network: Option<bool>,
+    pub(crate) deny_workspace_paths: Option<Vec<String>>,
+    pub(crate) deny_env_files: Option<bool>,
+    pub(crate) egress_proxy: Option<String>,
+    pub(crate) egress_proxy_ca_cert: Option<PathBuf>,
+    pub(crate) egress_no_proxy: Option<Vec<String>>,
     pub(crate) persist_session: Option<bool>,
     pub(crate) session_dir: Option<PathBuf>,
     pub(crate) max_turns: Option<u64>,
@@ -95,6 +100,10 @@ mod tests {
             plain = true
             sandbox = false
             allow_network = true
+            deny_env_files = true
+            deny_workspace_paths = ["secrets/**"]
+            egress_proxy = "http://127.0.0.1:8888"
+            egress_no_proxy = ["localhost", "127.0.0.1"]
             persist_session = false
             max_turns = 80
             max_cost_usd = 2.5
@@ -120,6 +129,16 @@ mod tests {
         assert_eq!(cfg.plain, Some(true));
         assert_eq!(cfg.sandbox, Some(false));
         assert_eq!(cfg.allow_network, Some(true));
+        assert_eq!(cfg.deny_env_files, Some(true));
+        assert_eq!(
+            cfg.deny_workspace_paths.as_deref(),
+            Some(&["secrets/**".to_string()][..])
+        );
+        assert_eq!(cfg.egress_proxy.as_deref(), Some("http://127.0.0.1:8888"));
+        assert_eq!(
+            cfg.egress_no_proxy.as_deref(),
+            Some(&["localhost".to_string(), "127.0.0.1".to_string()][..])
+        );
         assert_eq!(cfg.persist_session, Some(false));
         assert_eq!(cfg.max_turns, Some(80));
         assert_eq!(cfg.max_cost_usd, Some(2.5));

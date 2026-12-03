@@ -293,7 +293,9 @@ impl GoalModule {
             carnot_config.modules.sandbox_network,
         )
         .with_extra_writable_roots(carnot_config.extra_writable_roots.clone())
-        .with_scrubbed_env_vars(carnot_config.scrubbed_env_vars.clone());
+        .with_scrubbed_env_vars(carnot_config.scrubbed_env_vars.clone())
+        .with_deny_workspace_paths(carnot_config.deny_workspace_paths.clone())
+        .with_egress_proxy(carnot_config.egress_proxy.clone());
 
         Self {
             workspace_root: carnot_config.workspace_root.clone(),

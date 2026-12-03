@@ -57,30 +57,30 @@ pub(crate) fn run_doctor(cli: &Cli, cwd: &std::path::Path) -> i32 {
 
     let sb = detect_sandbox_backend();
     let landlock_warn = (sb.backend == "landlock").then_some(
-        "Landlock is additive allow-only and cannot make `<workspace>/.git` read-only for Bash commands (in-process Edit/Write still block `.git`); install `bwrap` on Linux for strict `.git` RO isolation.",
+        "Landlock is additive allow-only and cannot carve `<workspace>/.git` or `deny_workspace_paths` out of a writable workspace for Bash commands (in-process Read/Edit/Write/Grep still enforce both); install `bwrap` on Linux for strict OS-level masking.",
     );
-    let sandbox_backend = match (sb.detail, landlock_warn) {
-        (Some(detail), Some(warning)) => json!({
-            "backend": sb.backend,
-            "available": sb.available,
-            "detail": detail,
-            "warning": warning,
-        }),
-        (Some(detail), None) => json!({
-            "backend": sb.backend,
-            "available": sb.available,
-            "detail": detail,
-        }),
-        (None, Some(warning)) => json!({
-            "backend": sb.backend,
-            "available": sb.available,
-            "warning": warning,
-        }),
-        (None, None) => json!({
-            "backend": sb.backend,
-            "available": sb.available,
-        }),
-    };
+    let mut workspace_deny_count = cli.deny_workspace_paths.len();
+    if cli.deny_env_files {
+        workspace_deny_count += carnot::DEFAULT_DENY_ENV_PATTERNS.len();
+    }
+    let mut sandbox_obj = serde_json::Map::new();
+    sandbox_obj.insert("backend".into(), json!(sb.backend));
+    sandbox_obj.insert("available".into(), json!(sb.available));
+    sandbox_obj.insert(
+        "deny_workspace_paths_count".into(),
+        json!(workspace_deny_count),
+    );
+    sandbox_obj.insert(
+        "egress_proxy_configured".into(),
+        json!(cli.egress_proxy.is_some()),
+    );
+    if let Some(detail) = sb.detail {
+        sandbox_obj.insert("detail".into(), json!(detail));
+    }
+    if let Some(warning) = landlock_warn {
+        sandbox_obj.insert("warning".into(), json!(warning));
+    }
+    let sandbox_backend = serde_json::Value::Object(sandbox_obj);
 
     let mcp_cfgs = load_mcp_configs(cwd, &cli.mcp_configs, cli.trust_workspace_mcp);
     let mcp_info = match mcp_cfgs {

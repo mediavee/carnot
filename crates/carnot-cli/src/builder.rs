@@ -259,6 +259,19 @@ pub(crate) async fn build_agent_full(
     if cli.allow_network {
         b = b.sandbox_network(true);
     }
+    if cli.deny_env_files {
+        b = b.deny_env_files(true);
+    }
+    for pat in &cli.deny_workspace_paths {
+        b = b.deny_workspace_path(pat.clone());
+    }
+    if let Some(ref proxy_url) = cli.egress_proxy {
+        b = b.egress_proxy(carnot::EgressProxyConfig {
+            proxy_url: proxy_url.clone(),
+            ca_cert_path: cli.egress_proxy_ca_cert.clone(),
+            no_proxy: cli.egress_no_proxy.clone(),
+        });
+    }
     b.build_async().await
 }
 

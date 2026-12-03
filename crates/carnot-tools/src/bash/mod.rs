@@ -9,12 +9,12 @@
 //!   - Signal exit codes reported as `128 + sig`, saturating timeout arithmetic
 //!   - Finished jobs pruned on collection and bounded to 64 retained entries
 
-use crate::files::resolve_confined_path;
+use crate::files::{reject_denied_workspace_path, resolve_confined_path};
 use crate::{BoxFuture, Tool, ToolProgressSink};
 use carnot_cas::{CasStore, shape_command_output_with_redaction};
 use carnot_core::{CarnotError, Result, ToolEffects, ToolOutput, ToolSpec};
 use carnot_sandbox::{
-    SandboxPolicy, annotate_sandbox_denial, build_sandboxed_shell_in_dir,
+    SandboxPolicy, WorkspaceDenyPolicy, annotate_sandbox_denial, build_sandboxed_shell_in_dir,
     build_sandboxed_shell_spec_in_dir,
 };
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -461,6 +461,16 @@ impl BashTool {
                 return Ok(ToolOutput::err_text(format!(
                     "Bash cwd is not an existing directory: {raw_cwd}"
                 )));
+            }
+            if !self.sandbox.deny_workspace_paths.is_empty() {
+                let deny = WorkspaceDenyPolicy::from_patterns_fail_closed(
+                    &self.sandbox.deny_workspace_paths,
+                );
+                if let Err(msg) =
+                    reject_denied_workspace_path(&self.workspace_root, &deny, raw_cwd, &resolved)
+                {
+                    return Ok(ToolOutput::err_text(format!("Invalid Bash cwd: {msg}")));
+                }
             }
             resolved
         } else {
