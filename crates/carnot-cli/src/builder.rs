@@ -272,6 +272,117 @@ pub(crate) async fn build_agent_full(
             no_proxy: cli.egress_no_proxy.clone(),
         });
     }
+    if let Some(ref rec_path) = cli.record {
+        b = b.record_cassette(rec_path.clone());
+    }
+    b.build_async().await
+}
+
+/// Builds an `Agent` wired to a pre-loaded [`carnot::ReplayHandle`] for `carnot replay`.
+pub(crate) async fn build_agent_for_replay(
+    cli: &Cli,
+    cwd: PathBuf,
+    handle: carnot::ReplayHandle,
+    record_out: Option<PathBuf>,
+) -> carnot::Result<(Arc<carnot::Agent>, Arc<McpManager>)> {
+    let is_fork = handle.config().fork_at_turn.is_some();
+    if is_fork {
+        // Fork mode inherits the full CLI provider/tool/extension configuration so live turns
+        // starting at `--fork-at N` run with the requested provider, model, and workspace tools.
+        let mut fork_cli = cli.clone();
+        fork_cli.no_session = true;
+        if record_out.is_some() {
+            fork_cli.record = record_out;
+        }
+        return build_agent_with_replay_handle(&fork_cli, cwd, handle).await;
+    }
+
+    // Pure offline $0 replay: disable MCP, session persistence, and default extension batteries so
+    // the exact recorded tool set from the cassette header is reproduced with zero external side effects.
+    let mut b = CarnotBuilder::new(cwd)
+        .profile(carnot::Profile::Minimal)
+        .sandbox(false)
+        .disable_mcp(true)
+        .persist_session(false)
+        .load_context_files(false)
+        .load_skills(false)
+        .replay_handle(handle);
+    if let Some(rec) = record_out {
+        b = b.record_cassette(rec);
+    }
+    let agent = b.build()?;
+    Ok((agent, Arc::new(McpManager::empty())))
+}
+
+async fn build_agent_with_replay_handle(
+    cli: &Cli,
+    cwd: PathBuf,
+    handle: carnot::ReplayHandle,
+) -> carnot::Result<(Arc<carnot::Agent>, Arc<McpManager>)> {
+    let raw_ttl = cli.effective_cache_ttl();
+    let ttl = CacheTtl::parse(raw_ttl).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid --cache-ttl `{raw_ttl}` (expected short|hybrid|long, or 5m|1h|24h)"),
+        )
+    })?;
+    let reg_opt = cli.load_provider_registry().ok();
+    let default_provider = cli.resolved_provider(reg_opt.as_ref());
+    let (effective_provider, effective_model) = if let Some(ref m) = cli.model {
+        if let Some(ref reg) = reg_opt {
+            if let Some((prov, mid)) = reg.resolve_model_spec(m, cli.provider.as_deref()) {
+                (prov, Some(mid))
+            } else {
+                (default_provider, Some(m.clone()))
+            }
+        } else {
+            (default_provider, Some(m.clone()))
+        }
+    } else {
+        (default_provider, None)
+    };
+    let sys_override = if let Some(ref spf) = cli.system_prompt_file {
+        Some(std::fs::read_to_string(spf)?)
+    } else {
+        cli.system_prompt.clone()
+    };
+    let mut b = CarnotBuilder::new(cwd)
+        .profile(cli.effective_profile().into())
+        .model_opt(effective_model)
+        .effort(cli.effective_effort().into())
+        .provider_name(effective_provider)
+        .cache_ttl(ttl)
+        .persist_session(!cli.no_session)
+        .system_prompt_override(sys_override)
+        .exclude_tools(cli.exclude_tools.clone())
+        .load_context_files(!cli.no_context_files)
+        .load_skills(!cli.no_skills)
+        .disable_mcp(cli.no_mcp)
+        .trust_workspace_mcp(cli.trust_workspace_mcp)
+        .trust_workspace_extensions(cli.trust_workspace_extensions)
+        .replay_handle(handle);
+    if let Some(reg) = reg_opt {
+        b = b.provider_registry(reg);
+    } else if cli.claude_code_credentials {
+        b = b.claude_code_credentials(true);
+    }
+    if cli.no_sandbox {
+        b = b
+            .sandbox(false)
+            .extra_writable_roots(vec![PathBuf::from("/")]);
+    }
+    if cli.allow_network {
+        b = b.sandbox_network(true);
+    }
+    if cli.deny_env_files {
+        b = b.deny_env_files(true);
+    }
+    for pat in &cli.deny_workspace_paths {
+        b = b.deny_workspace_path(pat.clone());
+    }
+    if let Some(ref rec_path) = cli.record {
+        b = b.record_cassette(rec_path.clone());
+    }
     b.build_async().await
 }
 

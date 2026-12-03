@@ -61,6 +61,12 @@ pub trait Tool: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// Optional decorator applied to every tool registered in a [`ToolRegistry`]
+/// (e.g. deterministic cassette recording/replay wrappers without modifying `carnot-agent`).
+pub trait ToolWrapper: Send + Sync + std::fmt::Debug {
+    fn wrap(&self, tool: Arc<dyn Tool>) -> Arc<dyn Tool>;
+}
+
 /// Explicit pre-edit snapshot kind (never conflates newly created files with snapshot failures).
 #[derive(Debug, Clone)]
 pub enum UndoKind {
@@ -91,6 +97,7 @@ pub struct ToolRegistry {
     pub job_registry: Arc<bash::JobRegistry>,
     pub undo_stack: Arc<Mutex<Vec<UndoEntry>>>,
     cas: Option<Arc<CasStore>>,
+    wrappers: Vec<Arc<dyn ToolWrapper>>,
 }
 
 impl ToolRegistry {
@@ -122,6 +129,7 @@ impl ToolRegistry {
             job_registry: Arc::clone(&job_registry),
             undo_stack: Arc::clone(&undo_stack),
             cas: Some(Arc::clone(&cas)),
+            wrappers: Vec::new(),
         };
 
         reg.register(Arc::new(
@@ -244,8 +252,24 @@ impl ToolRegistry {
         Ok(Some(entry.path))
     }
 
-    pub fn register(&mut self, tool: Arc<dyn Tool>) {
+    /// Installs a [`ToolWrapper`] on this registry, decorating all currently registered tools
+    /// and any tools registered later (including module and deferred tools). Multiple wrappers
+    /// compose in installation order (later wrappers sit on the outside).
+    pub fn set_wrapper(&mut self, wrapper: Arc<dyn ToolWrapper>) {
+        let keys: Vec<String> = self.order.clone();
+        for k in keys {
+            if let Some(existing) = self.tools.remove(&k) {
+                self.tools.insert(k, wrapper.wrap(existing));
+            }
+        }
+        self.wrappers.push(wrapper);
+    }
+
+    pub fn register(&mut self, mut tool: Arc<dyn Tool>) {
         let name = tool.spec().name;
+        for w in &self.wrappers {
+            tool = w.wrap(tool);
+        }
         if !self.tools.contains_key(&name) {
             self.order.push(name.clone());
         }

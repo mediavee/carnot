@@ -42,6 +42,12 @@ pub use carnot_cas::{
     CasHandle, CasStore, redact_secrets, shape_command_output, shape_command_output_with_redaction,
     shape_text_output,
 };
+pub use carnot_cassette::{
+    BlobEncoding, CASSETTE_VERSION, Cassette, CassetteEntry, CassetteHeader, CassetteRecorder,
+    CassetteSummary, CassetteTurnOverview, RecordConfig, RecordedLlmTurn, RecordedProviderError,
+    RecordedToolCall, RecordingProvider, RecordingToolWrapper, ReplayConfig, ReplayDrift,
+    ReplayHandle, ReplayProvider, ReplayReport, ReplayToolWrapper,
+};
 pub use carnot_core::{
     AgentEvent, CacheTtl, CarnotConfig, CarnotError, ContentBlock, ContextBreakdown,
     EgressProxyConfig, EventEnvelope, Message, ModelPricing, ModuleSwitches, NativeWebConfig,
@@ -112,7 +118,7 @@ pub use carnot_sandbox::{
     try_handle_landlock_exec_arg,
 };
 pub use carnot_session::{SessionHeaderSummary, read_session_header};
-pub use carnot_tools::{Tool, ToolRegistry};
+pub use carnot_tools::{Tool, ToolRegistry, ToolWrapper};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -136,6 +142,9 @@ pub struct CarnotBuilder {
     persist_session: bool,
     resume_session: Option<PathBuf>,
     fork_session: bool,
+    record_cassette: Option<(PathBuf, RecordConfig)>,
+    replay_cassette: Option<(PathBuf, ReplayConfig)>,
+    replay_handle: Option<ReplayHandle>,
     policy_guard: bool,
     #[cfg(feature = "ext-web")]
     web_config: Option<WebConfig>,
@@ -173,6 +182,9 @@ impl CarnotBuilder {
             persist_session: true,
             resume_session: None,
             fork_session: false,
+            record_cassette: None,
+            replay_cassette: None,
+            replay_handle: None,
             policy_guard: false,
             #[cfg(feature = "ext-web")]
             web_config: None,
@@ -472,6 +484,36 @@ impl CarnotBuilder {
         self
     }
 
+    /// Records every LLM exchange and tool call into a portable BLAKE3-deduplicated `.cassette.jsonl` file.
+    pub fn record_cassette(mut self, path: PathBuf) -> Self {
+        self.record_cassette = Some((path, RecordConfig::default()));
+        self
+    }
+
+    /// Records into a portable `.cassette.jsonl` file with explicit [`RecordConfig`].
+    pub fn record_cassette_with(mut self, path: PathBuf, config: RecordConfig) -> Self {
+        self.record_cassette = Some((path, config));
+        self
+    }
+
+    /// Replays a recorded `.cassette.jsonl` file completely offline at `$0.00`.
+    pub fn replay_cassette(mut self, path: PathBuf) -> Self {
+        self.replay_cassette = Some((path, ReplayConfig::default()));
+        self
+    }
+
+    /// Replays a recorded `.cassette.jsonl` file with explicit [`ReplayConfig`] (e.g. `--fork-at N`, `--strict`).
+    pub fn replay_cassette_with(mut self, path: PathBuf, config: ReplayConfig) -> Self {
+        self.replay_cassette = Some((path, config));
+        self
+    }
+
+    /// Attaches a pre-loaded [`ReplayHandle`] so callers can inspect `handle.report()` after the run.
+    pub fn replay_handle(mut self, handle: ReplayHandle) -> Self {
+        self.replay_handle = Some(handle);
+        self
+    }
+
     pub fn extra_writable_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.config.extra_writable_roots = roots;
         self
@@ -701,10 +743,61 @@ impl CarnotBuilder {
             tools.register(t);
         }
 
-        let provider: Arc<dyn Provider> = match self.provider {
-            Some(p) => p,
-            None => registry.build_provider(&self.config.provider, Some(&self.config.model))?,
+        let resolved_replay = match self.replay_handle.take() {
+            Some(handle) => Some(handle),
+            None => match self.replay_cassette.take() {
+                Some((path, cfg)) => {
+                    let cassette = Arc::new(Cassette::load(&path)?);
+                    Some(ReplayHandle::from_cassette(cassette, cfg))
+                }
+                None => None,
+            },
         };
+
+        let mut provider: Arc<dyn Provider> = if let Some(ref rh) = resolved_replay {
+            if self.config.static_system_prompt_override.is_none() {
+                self.config.static_system_prompt_override =
+                    Some(rh.cassette().static_system_prompt()?);
+            }
+            if !self.explicit_model && rh.config().fork_at_turn.is_none() {
+                self.config.model.clone_from(&rh.cassette().header.model);
+            }
+            for stub in rh.missing_stub_tools(&tools)? {
+                tools.register(stub);
+            }
+            let live_provider = if rh.config().fork_at_turn.is_some() {
+                let p = match self.provider {
+                    Some(p) => p,
+                    None => {
+                        registry.build_provider(&self.config.provider, Some(&self.config.model))?
+                    }
+                };
+                Some(p)
+            } else {
+                None
+            };
+            let live_model_override = self.explicit_model.then(|| self.config.model.clone());
+            tools.set_wrapper(rh.tool_wrapper());
+            rh.provider(live_provider, live_model_override)
+        } else {
+            match self.provider {
+                Some(p) => p,
+                None => registry.build_provider(&self.config.provider, Some(&self.config.model))?,
+            }
+        };
+
+        if let Some((rec_path, mut rec_cfg)) = self.record_cassette.take() {
+            if rec_cfg.workspace_label.is_none() {
+                rec_cfg.workspace_label = self
+                    .config
+                    .workspace_root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned());
+            }
+            let recorder = CassetteRecorder::create(rec_path, Some(Arc::clone(cas)), rec_cfg)?;
+            provider = recorder.wrap_provider(provider);
+            tools.set_wrapper(recorder.tool_wrapper());
+        }
 
         let mut modules: Vec<Arc<dyn Module>> = Vec::new();
         let sw = &self.config.modules;
@@ -899,6 +992,9 @@ const _: () = {
     assert_send_sync::<Agent>();
     assert_send_sync::<CarnotBuilder>();
     assert_send_sync::<CasStore>();
+    assert_send_sync::<Cassette>();
+    assert_send_sync::<CassetteRecorder>();
+    assert_send_sync::<ReplayHandle>();
     assert_send_sync::<McpManager>();
     assert_send_sync::<ProviderRegistry>();
 };

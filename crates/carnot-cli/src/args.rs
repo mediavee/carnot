@@ -300,6 +300,10 @@ pub(crate) struct Cli {
     #[arg(long = "session-dir")]
     pub(crate) session_dir: Option<PathBuf>,
 
+    /// Record every LLM exchange and tool call into a portable `.cassette.jsonl` file
+    #[arg(long = "record")]
+    pub(crate) record: Option<PathBuf>,
+
     /// Enable bidirectional host-extension handshake (`host/register`) on `--mode rpc`
     #[arg(long = "host-extension")]
     pub(crate) host_extension: bool,
@@ -354,6 +358,41 @@ pub(crate) enum Commands {
     Serve {
         #[arg(long, default_value = "127.0.0.1:7744")]
         addr: String,
+    },
+    /// Deterministically replay a recorded `.cassette.jsonl` offline ($0) or fork live at turn N
+    Replay {
+        /// Path to a recorded `.cassette.jsonl` file
+        cassette: PathBuf,
+        /// Replay turns 1..N-1 frozen ($0), then switch to a live provider and tools at turn N
+        #[arg(long = "fork-at")]
+        fork_at: Option<u64>,
+        /// Optional instruction injected on live turns when using `--fork-at`
+        #[arg(long = "fork-prompt")]
+        fork_prompt: Option<String>,
+        /// Fail immediately if `prefix_hash` or tool `(name, input)` diverges from the recording
+        #[arg(long)]
+        strict: bool,
+        /// Keep tool calls frozen from the cassette even on live turns after `--fork-at`
+        #[arg(long = "freeze-tools")]
+        freeze_tools: bool,
+        /// Print structured JSON summary of the cassette and exit without replaying
+        #[arg(long)]
+        inspect: bool,
+        /// Override provider when forking live (also accepted before `replay`)
+        #[arg(long)]
+        provider: Option<String>,
+        /// Override model when forking live (also accepted before `replay`)
+        #[arg(short = 'm', long)]
+        model: Option<String>,
+        /// Override static system prompt when forking live
+        #[arg(long = "system-prompt")]
+        system_prompt: Option<String>,
+        /// Output mode (`text` or `json`)
+        #[arg(long, value_enum)]
+        mode: Option<Mode>,
+        /// Record the replayed/forked run into a new `.cassette.jsonl` file
+        #[arg(long = "record")]
+        record: Option<PathBuf>,
     },
     /// Verify byte-identical static prefix invariance across dates, worktrees, and sessions (CI gate)
     AuditPrefix,
