@@ -320,6 +320,7 @@ impl Agent {
                 return Err(CarnotError::Cancelled);
             }
 
+            self.note_request_start().await;
             let (eff_cfg, active_provider) = self.effective_config_and_provider().await;
 
             // Proactive cache-warm compaction (provider-grounded token count + cooldown)

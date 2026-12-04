@@ -521,7 +521,8 @@ impl ToolOutput {
 ///
 /// Each provider maps these tiers to its native caching primitives:
 /// - **Anthropic / `OpenRouter` Claude:** `Short` = `5m` everywhere (1.25× write), `Hybrid` = `1h`
-///   on static prefix + Turn-1 and `5m` on rolling conversation turns, `Long` = `1h` everywhere
+///   on static prefix + Turn-1 and `5m` on rolling conversation turns until a gap between requests
+///   outlives the `5m` tail, then `Long` for the rest of the session, `Long` = `1h` everywhere
 ///   (2.0× write, ideal for interactive sessions with >5 min human pauses).
 /// - **`OpenAI` / `OpenAI` Responses:** `Short` = default in-memory retention, `Hybrid` / `Long` =
 ///   extended `24h` retention (`prompt_cache_retention: "24h"`) with stable `prompt_cache_key`.
