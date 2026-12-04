@@ -17,17 +17,15 @@
 pub use carnot_agent::{Agent, EventLog, EventStream, RunOutcome};
 pub use carnot_ai::{
     Provider,
-    anthropic::AnthropicProvider,
-    catalog::ProviderCatalog,
-    catalog::ProviderSummary,
-    catalog::ResolvedProviderSpec,
+    anthropic::{AnthropicProvider, AnthropicWireHook},
+    catalog::{DynamicAuthSource, ProviderCatalog, ProviderSummary, ResolvedProviderSpec},
     faux::FauxProvider,
     faux::ScriptedTurn,
     google::GoogleProvider,
     oauth::{
-        AuthStore, ClaudeCodeInspection, ClaudeCodeSource, OAuthConfig, OAuthFlow,
-        OAuthLoginOptions, OAuthPrompt, OAuthStoredToken, OAuthTokenEncoding, OAuthTokenManager,
-        login_with_oauth, refresh_stored_token, save_manual_token,
+        AuthStore, OAuthConfig, OAuthFlow, OAuthLoginOptions, OAuthPrompt, OAuthStoredToken,
+        OAuthTokenEncoding, OAuthTokenManager, login_with_oauth, refresh_stored_token,
+        save_manual_token,
     },
     openai::OpenAiProvider,
     openai_responses::OpenAiResponsesProvider,
@@ -72,6 +70,12 @@ pub use carnot_ext::{
 pub use carnot_ext_claude_plugins::{
     ClaudePluginsConfig, ClaudePluginsModule, LoadedClaudePlugin, PluginAsset,
     discover_installed_claude_plugin_dirs,
+};
+#[cfg(feature = "ext-claude-sub")]
+pub use carnot_ext_claude_sub::{
+    API_ID as CLAUDE_SUB_API_ID, CLAUDE_CODE_AUTH_NAME, ClaudeCodeInspection, ClaudeCodeSource,
+    ClaudeSubAdapter, ClaudeSubWireHook, PROVIDER_ID as CLAUDE_SUB_PROVIDER_ID,
+    register as register_claude_sub, register_catalog as register_claude_sub_catalog,
 };
 #[cfg(feature = "ext-codemode")]
 pub use carnot_ext_codemode::{CodeModeConfig, CodeModeHost, CodeModeModule, CodeModeTool};
@@ -133,6 +137,7 @@ pub struct CarnotBuilder {
     explicit_model: bool,
     provider: Option<Arc<dyn Provider>>,
     provider_registry: Option<ProviderRegistry>,
+    #[cfg(feature = "ext-claude-sub")]
     claude_code_source: Option<Arc<ClaudeCodeSource>>,
     extra_adapters: Vec<Arc<dyn ApiAdapter>>,
     extra_modules: Vec<Arc<dyn Module>>,
@@ -173,6 +178,7 @@ impl CarnotBuilder {
             explicit_model: false,
             provider: None,
             provider_registry: None,
+            #[cfg(feature = "ext-claude-sub")]
             claude_code_source: None,
             extra_adapters: Vec::new(),
             extra_modules: Vec::new(),
@@ -603,7 +609,8 @@ impl CarnotBuilder {
     }
 
     /// Opt-in reuse of an existing Claude Code sign-in (`~/.claude/.credentials.json` and,
-    /// on macOS, the login keychain) when no explicit Anthropic env var or Carnot OAuth login is set.
+    /// on macOS, the login keychain) for the detached `claude-sub` provider extension.
+    #[cfg(feature = "ext-claude-sub")]
     pub fn claude_code_credentials(mut self, enabled: bool) -> Self {
         self.claude_code_source = enabled
             .then(ClaudeCodeSource::default_locations)
@@ -612,7 +619,8 @@ impl CarnotBuilder {
         self
     }
 
-    /// Attaches an explicit [`ClaudeCodeSource`] for opt-in Claude Code credential reuse.
+    /// Attaches an explicit [`ClaudeCodeSource`] for the detached `claude-sub` provider extension.
+    #[cfg(feature = "ext-claude-sub")]
     pub fn claude_code_source(mut self, source: Arc<ClaudeCodeSource>) -> Self {
         self.claude_code_source = Some(source);
         self
@@ -695,10 +703,19 @@ impl CarnotBuilder {
             .map_err(CarnotError::Sandbox)?;
         let mut registry = match self.provider_registry.take() {
             Some(reg) => reg,
-            None => ProviderRegistry::load_default_with_claude_code(
-                &self.config.provider_config_paths,
-                self.claude_code_source.clone(),
-            )?,
+            None => {
+                #[cfg(feature = "ext-claude-sub")]
+                {
+                    let mut reg =
+                        ProviderRegistry::load_default(&self.config.provider_config_paths)?;
+                    carnot_ext_claude_sub::register(&mut reg, self.claude_code_source.clone())?;
+                    reg
+                }
+                #[cfg(not(feature = "ext-claude-sub"))]
+                {
+                    ProviderRegistry::load_default(&self.config.provider_config_paths)?
+                }
+            }
         };
         for adapter in self.extra_adapters {
             registry.register_adapter(adapter);
@@ -724,6 +741,16 @@ impl CarnotBuilder {
         }
         if self.config.scrubbed_env_vars.is_empty() {
             self.config.scrubbed_env_vars = registry.catalog().secret_env_vars();
+            if !self
+                .config
+                .scrubbed_env_vars
+                .iter()
+                .any(|k| k == "ANTHROPIC_OAUTH_TOKEN")
+            {
+                self.config
+                    .scrubbed_env_vars
+                    .push("ANTHROPIC_OAUTH_TOKEN".into());
+            }
         }
         // Pre-authorize the deterministic read-only workspace CAS fallback root without touching disk at startup.
         let fallback_cas_root = CasStore::fallback_root(&self.config.workspace_root);

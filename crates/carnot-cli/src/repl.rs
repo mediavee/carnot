@@ -414,8 +414,7 @@ pub(crate) fn parse_effort(s: &str) -> Option<ReasoningEffort> {
 pub(crate) async fn run_repl(
     agent: Arc<Agent>,
     default_provider: String,
-    provider_configs: Vec<PathBuf>,
-    claude_code: Option<Arc<carnot::ClaudeCodeSource>>,
+    registry_loader: Arc<dyn Fn() -> carnot::Result<ProviderRegistry> + Send + Sync>,
 ) -> i32 {
     let theme = Theme::detect();
     let stdin_rx = spawn_stdin_reader();
@@ -521,10 +520,7 @@ pub(crate) async fn run_repl(
                         let cw = agent.current_context_window().await;
                         eprintln!("model={cur} context_window={}", fmt_tokens(cw));
                     } else {
-                        match ProviderRegistry::load_default_with_claude_code(
-                            &provider_configs,
-                            claude_code.clone(),
-                        ) {
+                        match registry_loader() {
                             Ok(reg) => {
                                 let (prov_id, model_id) =
                                     reg.resolve_model_spec(rest, None).unwrap_or_else(|| {

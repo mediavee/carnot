@@ -88,8 +88,11 @@ pub(crate) async fn build_agent_full(
         .trust_workspace_extensions(cli.trust_workspace_extensions);
     if let Some(reg) = reg_opt {
         b = b.provider_registry(reg);
-    } else if cli.claude_code_credentials {
-        b = b.claude_code_credentials(true);
+    } else {
+        #[cfg(feature = "ext-claude-sub")]
+        if cli.claude_code_credentials {
+            b = b.claude_code_credentials(true);
+        }
     }
     if let Some(ref sd) = cli.session_dir {
         b = b.session_dir(sd.clone());
@@ -363,8 +366,11 @@ async fn build_agent_with_replay_handle(
         .replay_handle(handle);
     if let Some(reg) = reg_opt {
         b = b.provider_registry(reg);
-    } else if cli.claude_code_credentials {
-        b = b.claude_code_credentials(true);
+    } else {
+        #[cfg(feature = "ext-claude-sub")]
+        if cli.claude_code_credentials {
+            b = b.claude_code_credentials(true);
+        }
     }
     if cli.no_sandbox {
         b = b

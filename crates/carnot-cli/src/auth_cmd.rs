@@ -5,14 +5,13 @@ use serde_json::json;
 use std::time::Duration;
 
 pub(crate) async fn run_auth_cmd(cli: &Cli, action: &AuthCommands) -> i32 {
-    let mut catalog = match carnot::ProviderCatalog::load_layered(&cli.provider_configs) {
-        Ok(c) => c,
+    let catalog = match cli.load_provider_registry() {
+        Ok(r) => r.catalog_arc(),
         Err(e) => {
             eprintln!("auth catalog error: {e}");
             return 1;
         }
     };
-    catalog.set_claude_code(cli.claude_code_source());
     let Some(store) = carnot::AuthStore::open_default() else {
         eprintln!("auth error: could not determine HOME directory for ~/.carnot/auth.json");
         return 1;

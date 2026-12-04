@@ -12,14 +12,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-mod claude_code;
 mod flows;
 mod pkce;
 mod store;
 #[cfg(test)]
 mod tests;
 
-pub use claude_code::{ClaudeCodeInspection, ClaudeCodeSource};
 pub use flows::{login_with_oauth, refresh_stored_token, save_manual_token};
 pub use pkce::{
     extract_code_from_manual_input, generate_oauth_state, generate_pkce_pair, now_epoch_secs,

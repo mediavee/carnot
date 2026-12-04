@@ -215,9 +215,9 @@ carnot replay ./run.cassette.jsonl --fork-at 3 --model anthropic/sonnet --fork-p
 | **HTTP/SSE & TS SDK** | `carnot serve` ([`sdk/ts`](sdk/ts/src/index.ts)) | `hyper` HTTP/1.1 + SSE with Bearer auth, CSRF checks, and `Last-Event-ID` replay |
 | **Terminal TUI / REPL** | `carnot` / `carnot --plain` | Ratatui TUI with mid-turn steer, `/context`, `/cache`, `/goal`, `/fleet`, `/fork`, `/undo` |
 
-Built-in extensions (8 crates, all optional on the `carnot` library crate):
-- Included in default `carnot-cli` builds: `web`, `lsp`, `subagent`, `memory`, `goal`, `hooks`, `claude-plugins`.
-- Opt-in (`--features ext-codemode` or `--features all-ext`): `codemode` (QuickJS async sandbox via `rquickjs`).
+Built-in extensions (9 crates, all optional on the `carnot` library crate):
+- Included in default `carnot-cli` builds: `web`, `lsp`, `subagent`, `memory`, `goal`.
+- Opt-in (`--features ext-...` or `--features all-ext`): `hooks`, `claude-plugins`, `claude-sub` (detached Claude Pro/Max subscription provider), `codemode` (QuickJS async sandbox via `rquickjs`).
 - Drop-in file extensions: place executable scripts in `~/.carnot/extensions/` or pass `--ext ./my_ext.py` (`carnot-ext/1` JSON-RPC).
 
 ## Providers
@@ -263,7 +263,7 @@ CLI helpers: `carnot providers`, `carnot models --all`, `carnot auth login|statu
 </picture>
 
 <details>
-<summary>Workspace crates (14 core crates + 8 extensions)</summary>
+<summary>Workspace crates (14 core crates + 9 extensions)</summary>
 
 | Crate | Role |
 | :--- | :--- |
@@ -281,7 +281,7 @@ CLI helpers: `carnot providers`, `carnot models --all`, `carnot auth login|statu
 | `carnot-sandbox` | macOS Seatbelt, Linux `bwrap`, Linux Landlock fallback, `WorkspaceDenyPolicy`, `EgressProxyConfig` |
 | `carnot-cas` | BLAKE3 spill store with secret redaction and output compressors |
 | `carnot-core` | Leaf domain types (`Message`, `ToolEffects`, `Usage`, `SessionMetrics`, `CarnotConfig`) |
-| `extensions/carnot-ext-*` | `web`, `lsp`, `subagent`, `memory`, `goal`, `hooks`, `claude-plugins`, `codemode` |
+| `extensions/carnot-ext-*` | `web`, `lsp`, `subagent`, `memory`, `goal`, `hooks`, `claude-plugins`, `claude-sub`, `codemode` |
 
 </details>
 

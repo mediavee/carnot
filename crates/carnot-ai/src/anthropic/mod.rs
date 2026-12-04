@@ -6,7 +6,6 @@
 
 mod request;
 mod stream;
-mod subscription;
 #[cfg(test)]
 mod tests;
 
@@ -23,6 +22,7 @@ use carnot_core::{
     CarnotError, ContentBlock, ContentOrigin, Message, ProviderWebCapabilities, Result, Role,
 };
 use futures_util::StreamExt;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +32,38 @@ use tokio_util::sync::CancellationToken;
 const API_ID: &str = "anthropic-messages";
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const HTTP_HEADERS_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Optional wire-framing hook allowing external `anthropic-messages`-based provider extensions
+/// to customize HTTP headers, beta flags, system blocks, and tool-name casing without duplicating
+/// the streaming HTTP/SSE client or polluting `carnot-ai` with vendor-specific logic.
+pub trait AnthropicWireHook: Send + Sync + std::fmt::Debug {
+    /// Additional HTTP headers (inserted only when not already present in `spec.headers`).
+    fn extra_headers(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Additional `anthropic-beta` values appended before request dispatch.
+    fn extra_betas(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Maps an outgoing tool name onto its wire name.
+    fn map_outgoing_tool_name<'a>(&self, name: &'a str) -> &'a str {
+        name
+    }
+
+    /// Maps an incoming streamed `tool_use` name back to Carnot's declared tool name.
+    fn map_incoming_tool_name(&self, wire_name: &str, _declared_tools: &[String]) -> String {
+        wire_name.to_owned()
+    }
+
+    /// Optional custom `system` blocks. When `Some(blocks)` is returned, `system` carries those
+    /// blocks and Carnot's static system prompt is relocated to the start of the first user
+    /// message with BP1 cache control intact.
+    fn override_system_blocks(&self, _first_user_text: &str) -> Option<Vec<Value>> {
+        None
+    }
+}
 
 #[derive(Debug)]
 pub struct AnthropicMessagesAdapter;
@@ -66,6 +98,7 @@ pub struct AnthropicProvider {
     spec: ResolvedProviderSpec,
     cache_diagnosis: bool,
     last_message_id: Arc<std::sync::Mutex<Option<String>>>,
+    wire_hook: Option<Arc<dyn AnthropicWireHook>>,
 }
 
 impl AnthropicProvider {
@@ -113,8 +146,7 @@ impl AnthropicProvider {
         Self::from_spec(spec)
     }
 
-    pub fn from_spec(mut spec: ResolvedProviderSpec) -> Self {
-        subscription::normalize_subscription_auth(&mut spec);
+    pub fn from_spec(spec: ResolvedProviderSpec) -> Self {
         let client = crate::build_http_client_for_url(&spec.base_url);
         let cache_diagnosis = std::env::var("CARNOT_CACHE_DIAGNOSIS")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -123,11 +155,19 @@ impl AnthropicProvider {
             spec,
             cache_diagnosis,
             last_message_id: Arc::new(std::sync::Mutex::new(None)),
+            wire_hook: None,
         }
     }
 
-    pub(super) fn is_subscription(&self) -> bool {
-        subscription::is_claude_subscription(&self.spec)
+    /// Attaches an optional [`AnthropicWireHook`] for protocol-compatible extensions.
+    #[must_use]
+    pub fn with_wire_hook(mut self, hook: Arc<dyn AnthropicWireHook>) -> Self {
+        self.wire_hook = Some(hook);
+        self
+    }
+
+    pub(super) fn wire_hook(&self) -> Option<&dyn AnthropicWireHook> {
+        self.wire_hook.as_deref()
     }
 
     #[must_use]
@@ -209,7 +249,6 @@ impl Provider for AnthropicProvider {
     ) -> BoxFuture<'_, Result<mpsc::Receiver<StreamEvent>>> {
         Box::pin(async move {
             let raw_url = messages_url(&self.spec.base_url);
-            let is_sub = self.is_subscription();
             let body = self.build_body(&request);
             let mut extra_headers: Vec<(String, String)> = Vec::new();
             let has_header = |name: &str| {
@@ -221,26 +260,19 @@ impl Provider for AnthropicProvider {
             if !has_header("anthropic-version") {
                 extra_headers.push(("anthropic-version".into(), "2023-06-01".into()));
             }
-            if is_sub {
-                if !has_header("anthropic-dangerous-direct-browser-access") {
-                    extra_headers.push((
-                        "anthropic-dangerous-direct-browser-access".into(),
-                        "true".into(),
-                    ));
-                }
-                if !has_header("user-agent") {
-                    extra_headers.push(("user-agent".into(), subscription::user_agent()));
-                }
-                if !has_header("x-app") {
-                    extra_headers.push(("x-app".into(), "cli".into()));
+            if let Some(hook) = self.wire_hook() {
+                for (name, value) in hook.extra_headers() {
+                    if !has_header(&name) {
+                        extra_headers.push((name, value));
+                    }
                 }
             }
             // Data-driven betas (empty by default so gateways/Bedrock/Vertex never 400!)
             let mut betas = self.spec.betas.clone();
-            if is_sub {
-                for beta in subscription::SUBSCRIPTION_BETAS {
-                    if !betas.iter().any(|b| b == beta) {
-                        betas.push(beta.to_owned());
+            if let Some(hook) = self.wire_hook() {
+                for beta in hook.extra_betas() {
+                    if !betas.iter().any(|b| b == &beta) {
+                        betas.push(beta);
                     }
                 }
             }
@@ -293,8 +325,12 @@ impl Provider for AnthropicProvider {
             let default_ttl = request.cache_ttl;
             let last_msg_id = Arc::clone(&self.last_message_id);
             let origin = ContentOrigin::new(API_ID, &self.spec.provider_id, &request.model);
-            let cc_tool_names: Option<Vec<String>> =
-                is_sub.then(|| request.tools.iter().map(|t| t.name.clone()).collect());
+            let stream_hook = self.wire_hook.clone();
+            let declared_tools: Vec<String> = if stream_hook.is_some() {
+                request.tools.iter().map(|t| t.name.clone()).collect()
+            } else {
+                Vec::new()
+            };
 
             tokio::spawn(async move {
                 let mut stream = resp.bytes_stream();
@@ -339,7 +375,8 @@ impl Provider for AnthropicProvider {
                             &frame_str,
                             &mut state,
                             default_ttl,
-                            cc_tool_names.as_deref(),
+                            stream_hook.as_deref(),
+                            &declared_tools,
                             &tx,
                         )
                         .await
@@ -366,7 +403,8 @@ impl Provider for AnthropicProvider {
                             &tail,
                             &mut state,
                             default_ttl,
-                            cc_tool_names.as_deref(),
+                            stream_hook.as_deref(),
+                            &declared_tools,
                             &tx,
                         )
                         .await

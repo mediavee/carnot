@@ -4,40 +4,14 @@
     "anthropic": {
       "api": "anthropic-messages",
       "aliases": ["claude"],
-      "description": "Anthropic Messages API (Claude 4.x / 5.x, x-api-key, Bearer gateway, or Claude Pro/Max OAuth)",
+      "description": "Anthropic Messages API (Claude 4.x / 5.x, x-api-key or Bearer gateway)",
       "base_url": "https://api.anthropic.com",
       "base_url_envs": ["ANTHROPIC_BASE_URL"],
       "default_model": "claude-sonnet-5-5",
       "auth_chain": [
         { "scheme": "bearer", "env": "ANTHROPIC_AUTH_TOKEN" },
-        { "scheme": "bearer", "env": "ANTHROPIC_OAUTH_TOKEN" },
-        { "scheme": "x-api-key", "env": "ANTHROPIC_API_KEY" },
-        { "scheme": "oauth" },
-        { "scheme": "claude-code" }
+        { "scheme": "x-api-key", "env": "ANTHROPIC_API_KEY" }
       ],
-      "oauth": {
-        "flow": "pkce",
-        "token_encoding": "json",
-        "authorize_url": "https://claude.ai/oauth/authorize",
-        "token_url": "https://platform.claude.com/v1/oauth/token",
-        "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
-        "scopes": [
-          "org:create_api_key",
-          "user:profile",
-          "user:inference",
-          "user:sessions:claude_code",
-          "user:mcp_servers",
-          "user:file_upload"
-        ],
-        "redirect_host": "localhost",
-        "redirect_port": 53692,
-        "callback_path": "/callback",
-        "manual_redirect_uri": "https://platform.claude.com/oauth/code/callback",
-        "send_state_on_exchange": true,
-        "extra_auth_params": {
-          "code": "true"
-        }
-      },
       "headers": {
         "anthropic-version": "2023-06-01"
       },
@@ -50,8 +24,7 @@
         "requires_thinking_signature": true,
         "supports_native_web_search": true,
         "supports_native_web_fetch": true,
-        "native_web_fetch_beta": "web-fetch-2025-09-10",
-        "claude_subscription_oauth": true
+        "native_web_fetch_beta": "web-fetch-2025-09-10"
       }
     },
     "openai": {
