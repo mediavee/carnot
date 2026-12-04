@@ -1,0 +1,26 @@
+# Minimal Linux container image for autonomous Carnot workers with full `bwrap` sandboxing.
+# See docs/docker-sandbox.md for the least-privilege `docker run` flags required so `bwrap`
+# stays active instead of falling back to additive-only Landlock.
+
+FROM rust:1.90-slim-bookworm AS builder
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        pkg-config ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY . .
+RUN cargo build --release --locked --bin carnot
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bubblewrap ca-certificates git ripgrep \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -u 1000 -s /bin/bash carnot
+
+COPY --from=builder /src/target/release/carnot /usr/local/bin/carnot
+RUN chmod 0755 /usr/local/bin/carnot \
+    && carnot --version \
+    && carnot audit-prefix >/dev/null
+
+USER carnot
+WORKDIR /workspace
+ENTRYPOINT ["carnot"]

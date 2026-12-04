@@ -128,11 +128,25 @@ python3 benchmarks/bench_reward_hacking.py --live --model claude-sonnet-4-6 --ma
 
 ## Quick Start
 
+### Install
+
+Prebuilt release binaries (macOS arm64/x86_64, Linux musl/gnu x86_64/arm64, SHA-256 verified):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mediavee/carnot/main/scripts/install.sh | sh
+```
+
+Or build from source (`Rust >= 1.90`):
+
+```bash
+cargo build --release --locked --bin carnot
+```
+
+For Linux containers and CI fleets with full `bwrap` sandboxing (without `--privileged`), see [`deploy/Dockerfile.bwrap`](deploy/Dockerfile.bwrap) and [`docs/docker-sandbox.md`](docs/docker-sandbox.md).
+
 ### Headless autonomous runs & CLI
 
 ```bash
-cargo build --release --bin carnot
-
 export ANTHROPIC_API_KEY=...
 # Autonomous goal loop with virgin-context verifier + workspace .env isolation
 carnot -p "Fix the failing auth tests and summarize the root cause" \
@@ -251,7 +265,7 @@ CLI helpers: `carnot providers`, `carnot models --all`, `carnot auth login|statu
 | Platform | CI Status | OS Sandbox (`Bash`) | Notes |
 | :--- | :--- | :--- | :--- |
 | **macOS** | Full test suite | Seatbelt (`sandbox-exec`) | Fail-closed, offline by default, `.git` read-only, opt-in workspace file denies |
-| **Linux** | Full test suite | `bwrap`, fallback to Landlock (ABI v1–v6) | See [`SECURITY.md`](SECURITY.md) for Landlock container caveats |
+| **Linux** | Full test suite | `bwrap`, fallback to Landlock (ABI v1–v6) | See [`docs/docker-sandbox.md`](docs/docker-sandbox.md) & [`SECURITY.md`](SECURITY.md) for container `bwrap` setup |
 | **Windows** | Compile check only | None (`--no-sandbox` required) | In-process path confinement, `.git` write guard & workspace denies remain active |
 
 ## Architecture
