@@ -32,8 +32,13 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-const MAX_ANCHORED_GOAL_CHARS: usize = 24_000;
+pub(crate) const MAX_ANCHORED_GOAL_CHARS: usize = 24_000;
 const MAX_FOLLOWUP_INSTRUCTION_CHARS: usize = 4_000;
+const MAX_PINNED_FOLLOWUPS: usize = 16;
+
+pub(crate) const USER_STEER_TAG: &str = "[user-steer]";
+pub(crate) const EMPTY_REPLY_NUDGE: &str = "Your previous response contained no visible text or tool calls. Please complete the task or provide your concise final answer.";
+pub(crate) const MAX_TOKENS_NUDGE: &str = "Your previous response hit max_tokens and was truncated. Continue from where you left off (split large writes/edits into smaller calls if needed).";
 const SEMANTIC_COMPACTION_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,28 +143,61 @@ pub fn hydrate_anchors_from_session(messages: &[Arc<Message>]) -> (Option<String
             continue;
         }
 
-        if msg.role == Role::User
-            && msg.has_text()
-            && !trimmed.starts_with("[carnot:")
-            && !trimmed.starts_with("[autonomous-gate ")
-        {
-            if goal.is_none() {
-                goal = Some(clip_anchor_text(trimmed, MAX_ANCHORED_GOAL_CHARS));
-            } else {
-                let clipped = clip_anchor_text(trimmed, MAX_FOLLOWUP_INSTRUCTION_CHARS);
-                if followups.last().map(String::as_str) != Some(clipped.as_str())
-                    && goal.as_deref() != Some(clipped.as_str())
-                {
-                    followups.push(clipped);
-                    if followups.len() > 16 {
-                        followups.remove(0);
-                    }
-                }
+        if msg.role != Role::User {
+            continue;
+        }
+        // The user's own text is the last untagged block: `prompt()` stores module notes and
+        // turn-1 context (AGENTS.md, date) as earlier blocks of the same message.
+        let mut prompt_text: Option<&str> = None;
+        for block in &msg.content {
+            let ContentBlock::Text { text } = block else {
+                continue;
+            };
+            let text = text.trim();
+            if let Some(steer) = text.strip_prefix(USER_STEER_TAG) {
+                pin_hydrated_followup(&mut followups, goal.as_deref(), steer);
+            } else if !is_harness_text(text) {
+                prompt_text = Some(text);
             }
+        }
+        let Some(text) = prompt_text else {
+            continue;
+        };
+        if goal.is_none() {
+            goal = Some(clip_anchor_text(text, MAX_ANCHORED_GOAL_CHARS));
+        } else {
+            pin_hydrated_followup(&mut followups, goal.as_deref(), text);
         }
     }
 
     (goal, followups)
+}
+
+fn is_harness_text(text: &str) -> bool {
+    text.is_empty()
+        || text.starts_with("[carnot:")
+        || text.starts_with("[autonomous-gate ")
+        || text == EMPTY_REPLY_NUDGE
+        || text == MAX_TOKENS_NUDGE
+}
+
+fn pin_hydrated_followup(followups: &mut Vec<String>, goal: Option<&str>, text: &str) {
+    let clipped = clip_anchor_text(text, MAX_FOLLOWUP_INSTRUCTION_CHARS);
+    if clipped.is_empty()
+        || followups.last().map(String::as_str) == Some(clipped.as_str())
+        || goal == Some(clipped.as_str())
+    {
+        return;
+    }
+    pin_followup(followups, &clipped);
+}
+
+/// Appends a user follow-up to the Tier-0 ring, evicting the oldest past the cap.
+pub(crate) fn pin_followup(followups: &mut Vec<String>, text: &str) {
+    followups.push(clip_anchor_text(text, MAX_FOLLOWUP_INSTRUCTION_CHARS));
+    if followups.len() > MAX_PINNED_FOLLOWUPS {
+        followups.remove(0);
+    }
 }
 
 /// Chooses the optimal compaction effort:
@@ -821,6 +859,80 @@ Phase 2:\nLine A\nLine B\n\n\
                 "Phase 3: export CSV".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn hydrate_anchors_keeps_raw_prompt_of_goal_session_first_message() {
+        let first = Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::Text {
+                    text: "[carnot:goal]\nCriterion: tests pass".into(),
+                },
+                ContentBlock::Text {
+                    text: "[workspace-facts]\nAGENTS.md says hi\n\n[date: 2026-12-04 UTC]".into(),
+                },
+                ContentBlock::Text {
+                    text: "Fix the parser without touching tests".into(),
+                },
+            ],
+        };
+        let msgs = vec![
+            Arc::new(first),
+            Arc::new(Message::assistant_text("working")),
+        ];
+        let (goal, followups) = hydrate_anchors_from_session(&msgs);
+        assert_eq!(
+            goal.as_deref(),
+            Some("Fix the parser without touching tests"),
+            "goal must be the user's prompt, not harness preamble"
+        );
+        assert!(
+            followups.is_empty(),
+            "no follow-ups expected: {followups:?}"
+        );
+    }
+
+    #[test]
+    fn hydrate_anchors_skips_harness_nudges_and_unwraps_steers() {
+        let steer_in_tool_result = Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: vec![carnot_core::ToolResultBlock::text("ok")],
+                    is_error: false,
+                },
+                ContentBlock::Text {
+                    text: format!("{USER_STEER_TAG}\nUse sync parsing only"),
+                },
+            ],
+        };
+        let max_tokens_recovery = Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::ToolResult {
+                    tool_use_id: "t2".into(),
+                    content: vec![carnot_core::ToolResultBlock::text("not executed")],
+                    is_error: true,
+                },
+                ContentBlock::Text {
+                    text: MAX_TOKENS_NUDGE.into(),
+                },
+            ],
+        };
+        let msgs = vec![
+            Arc::new(Message::user_text("Initial task")),
+            Arc::new(Message::assistant_text("")),
+            Arc::new(Message::user_text(EMPTY_REPLY_NUDGE)),
+            Arc::new(Message::assistant_text("calling tool")),
+            Arc::new(steer_in_tool_result),
+            Arc::new(Message::assistant_text("truncated")),
+            Arc::new(max_tokens_recovery),
+        ];
+        let (goal, followups) = hydrate_anchors_from_session(&msgs);
+        assert_eq!(goal.as_deref(), Some("Initial task"));
+        assert_eq!(followups, vec!["Use sync parsing only".to_string()]);
     }
 
     #[test]

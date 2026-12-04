@@ -2,7 +2,8 @@
 //! permission/hook gating, autonomous verification gates, and proactive compaction.
 
 use crate::compaction::{
-    CompactionMode, clip_anchor_text, effective_proactive_trigger, execute_compaction,
+    CompactionMode, EMPTY_REPLY_NUDGE, MAX_ANCHORED_GOAL_CHARS, MAX_TOKENS_NUDGE, USER_STEER_TAG,
+    clip_anchor_text, effective_proactive_trigger, execute_compaction, pin_followup,
 };
 use crate::context::{
     PrefixFingerprint, compute_messages_prefix_hash, compute_wire_static_hash,
@@ -141,22 +142,21 @@ impl Agent {
                 other => extra_blocks.push(other),
             }
         }
-        let mut initial_text = text_parts.join("\n");
+        let initial_text = text_parts.join("\n");
         let raw_prompt_for_hooks = initial_text.clone();
+        // Harness context (turn-1 blocks, date tag) goes in its own block before the user's text
+        // so resume can tell the two apart when rebuilding the Tier-0 anchor.
+        let mut preamble_parts: Vec<String> = Vec::new();
 
         // Capture full verbatim user objective BEFORE Turn-1 `[workspace-facts]`/`AGENTS.md` injection
         // (and track any subsequent follow-up prompts so compaction NEVER drops user requirements!)
         if !initial_text.trim().is_empty() {
             let mut goal = self.raw_user_goal.lock().await;
             if goal.is_none() {
-                *goal = Some(clip_anchor_text(&initial_text, 24_000));
+                *goal = Some(clip_anchor_text(&initial_text, MAX_ANCHORED_GOAL_CHARS));
             } else {
                 drop(goal);
-                let mut followups = self.user_instructions.lock().await;
-                followups.push(clip_anchor_text(&initial_text, 4_000));
-                if followups.len() > 16 {
-                    followups.remove(0);
-                }
+                pin_followup(&mut *self.user_instructions.lock().await, &initial_text);
             }
         }
 
@@ -169,12 +169,7 @@ impl Agent {
             let mut last_date = self.last_emitted_date.lock().await;
             if last_date.as_deref() != Some(today.as_str()) {
                 *last_date = Some(today.clone());
-                let tag = format!("[date: {today} UTC]");
-                if initial_text.is_empty() {
-                    initial_text = tag;
-                } else {
-                    initial_text = format!("{tag}\n\n{initial_text}");
-                }
+                preamble_parts.push(format!("[date: {today} UTC]"));
             }
         }
 
@@ -211,18 +206,17 @@ impl Agent {
                         turn1_blocks.push(dir);
                     }
                 }
-                if !turn1_blocks.is_empty() {
-                    if initial_text.is_empty() {
-                        initial_text = turn1_blocks.join("\n\n");
-                    } else {
-                        initial_text = format!("{}\n\n{initial_text}", turn1_blocks.join("\n\n"));
-                    }
-                }
+                preamble_parts.splice(0..0, turn1_blocks);
             }
         }
 
-        let mut initial_content: Vec<ContentBlock> = Vec::with_capacity(1 + extra_blocks.len());
-        if !initial_text.is_empty() || extra_blocks.is_empty() {
+        let mut initial_content: Vec<ContentBlock> = Vec::with_capacity(2 + extra_blocks.len());
+        if !preamble_parts.is_empty() {
+            initial_content.push(ContentBlock::Text {
+                text: preamble_parts.join("\n\n"),
+            });
+        }
+        if !initial_text.is_empty() || (initial_content.is_empty() && extra_blocks.is_empty()) {
             initial_content.push(ContentBlock::Text { text: initial_text });
         }
         initial_content.extend(extra_blocks);
@@ -755,7 +749,7 @@ impl Agent {
                 {
                     consecutive_max_tokens += 1;
                     recovery_blocks.push(ContentBlock::Text {
-                        text: "Your previous response hit max_tokens and was truncated. Continue from where you left off (split large writes/edits into smaller calls if needed).".into(),
+                        text: MAX_TOKENS_NUDGE.into(),
                     });
                     self.session.lock().await.push_message(Message {
                         role: Role::User,
@@ -949,9 +943,10 @@ impl Agent {
                     && !empty_reply_retried
                 {
                     empty_reply_retried = true;
-                    self.session.lock().await.push_message(Message::user_text(
-                        "Your previous response contained no visible text or tool calls. Please complete the task or provide your concise final answer.",
-                    ))?;
+                    self.session
+                        .lock()
+                        .await
+                        .push_message(Message::user_text(EMPTY_REPLY_NUDGE))?;
                     continue;
                 }
 
@@ -971,19 +966,19 @@ impl Agent {
                         {
                             let mut followups = self.user_instructions.lock().await;
                             for st in &steers {
-                                followups.push(clip_anchor_text(st, 4_000));
-                                if followups.len() > 16 {
-                                    followups.remove(0);
-                                }
+                                pin_followup(&mut followups, st);
                             }
                         }
-                        self.session
-                            .lock()
-                            .await
-                            .push_message(Message::user_text(format!(
-                                "[user-steer]\n{}",
-                                steers.join("\n")
-                            )))?;
+                        // One block per steer so resume re-pins them exactly as captured here.
+                        self.session.lock().await.push_message(Message {
+                            role: Role::User,
+                            content: steers
+                                .iter()
+                                .map(|st| ContentBlock::Text {
+                                    text: format!("{USER_STEER_TAG}\n{st}"),
+                                })
+                                .collect(),
+                        })?;
                     }
                     if !notes.is_empty() {
                         self.session
@@ -1008,13 +1003,7 @@ impl Agent {
                 // Deliver next queued post-turn follow-up prompt (FIFO) only after current turn settled
                 let next_followup = self.pending_follow_ups.lock().await.pop_front();
                 if let Some(followup) = next_followup {
-                    {
-                        let mut followups = self.user_instructions.lock().await;
-                        followups.push(clip_anchor_text(&followup, 4_000));
-                        if followups.len() > 16 {
-                            followups.remove(0);
-                        }
-                    }
+                    pin_followup(&mut *self.user_instructions.lock().await, &followup);
                     let mut s = self.session.lock().await;
                     s.push_message(Message::user_text(followup))?;
                     s.mark_checkpoint("user_followup")?;
