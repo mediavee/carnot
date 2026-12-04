@@ -39,13 +39,39 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
+type RegistryLoaderFn =
+    dyn Fn(&[PathBuf]) -> carnot::Result<carnot::ProviderRegistry> + Send + Sync;
+
+/// Optional host-supplied callback to build a `ProviderRegistry` with custom adapters/extensions.
+#[derive(Clone)]
+pub struct RegistryLoader(Arc<RegistryLoaderFn>);
+
+impl RegistryLoader {
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn(&[PathBuf]) -> carnot::Result<carnot::ProviderRegistry> + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    pub fn load(&self, configs: &[PathBuf]) -> carnot::Result<carnot::ProviderRegistry> {
+        (self.0)(configs)
+    }
+}
+
+impl std::fmt::Debug for RegistryLoader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RegistryLoader(..)")
+    }
+}
+
 /// Startup metadata shown in the TUI header & welcome card.
 #[derive(Debug, Clone)]
 pub struct TuiLaunchInfo {
     pub default_provider: String,
     pub provider_configs: Vec<PathBuf>,
     pub active_extensions: Vec<String>,
-    pub claude_code_credentials: bool,
+    pub registry_loader: Option<RegistryLoader>,
 }
 
 /// RAII terminal guard that guarantees raw mode / alt screen / mouse / paste cleanup.
@@ -460,7 +486,7 @@ mod tests {
                 default_provider: "faux".into(),
                 provider_configs: Vec::new(),
                 active_extensions: vec!["web".into(), "memory".into()],
-                claude_code_credentials: false,
+                registry_loader: None,
             },
             tx,
         )

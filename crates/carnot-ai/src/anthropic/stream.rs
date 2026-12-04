@@ -107,7 +107,8 @@ pub(super) async fn handle_sse_frame(
     frame: &str,
     state: &mut SseParseState,
     default_ttl: CacheTtl,
-    cc_tool_names: Option<&[String]>,
+    wire_hook: Option<&dyn super::AnthropicWireHook>,
+    declared_tools: &[String],
     tx: &mpsc::Sender<StreamEvent>,
 ) -> Option<(String, bool)> {
     let mut data_parts: Vec<&str> = Vec::new();
@@ -211,10 +212,8 @@ pub(super) async fn handle_sse_frame(
                     },
                     Some("tool_use") => {
                         let raw_name = cb.get("name").and_then(Value::as_str).unwrap_or("");
-                        let name = match cc_tool_names {
-                            Some(tools) => {
-                                super::subscription::from_claude_code_name(raw_name, tools)
-                            }
+                        let name = match wire_hook {
+                            Some(hook) => hook.map_incoming_tool_name(raw_name, declared_tools),
                             None => raw_name.to_string(),
                         };
                         BlockBuilder::ToolUse {

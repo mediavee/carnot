@@ -2,7 +2,6 @@
 //! post-tool hooks, segment-fact tracking, and autonomous verification gates.
 
 use crate::Agent;
-use crate::compaction::clip_anchor_text;
 use crate::context::clip_utf8_preview;
 use crate::scheduler::{ActiveEager, EagerLaunch, ScheduledCall, partition_conflict_free_waves};
 use crate::segment::SegmentTracker;
@@ -331,10 +330,7 @@ impl Agent {
         for st in steers {
             {
                 let mut followups = self.user_instructions.lock().await;
-                followups.push(clip_anchor_text(&st, 4_000));
-                if followups.len() > 16 {
-                    followups.remove(0);
-                }
+                crate::compaction::push_followup_instruction(&mut followups, &st);
             }
             result_blocks.push(ContentBlock::Text {
                 text: format!("[user-steer]\n{st}"),

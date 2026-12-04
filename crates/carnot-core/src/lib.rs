@@ -1389,6 +1389,11 @@ pub struct CarnotConfig {
     /// denied across BOTH the OS sandbox (`Bash`) and in-process file tools (`Read`/`Edit`/`Write`/`Grep`).
     #[serde(default)]
     pub deny_workspace_paths: Vec<String>,
+    /// Host- or caller-pinned non-negotiable constraints preserved verbatim in Tier-0 compaction
+    /// anchors (`[carnot:pinned-constraints]`) across repeated compactions and `--resume`, never
+    /// evicted by the 16-slot follow-up FIFO ring.
+    #[serde(default)]
+    pub pinned_constraints: Vec<String>,
     /// Optional external egress proxy sidecar configuration (env vars + RO CA bundle mount).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_proxy: Option<EgressProxyConfig>,
@@ -1497,6 +1502,7 @@ impl CarnotConfig {
             extra_env: BTreeMap::new(),
             scrubbed_env_vars: Vec::new(),
             deny_workspace_paths: Vec::new(),
+            pinned_constraints: Vec::new(),
             egress_proxy: None,
             mcp_config_paths: Vec::new(),
             skills_dirs: Vec::new(),

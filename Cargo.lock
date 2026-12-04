@@ -234,6 +234,7 @@ dependencies = [
  "carnot-core",
  "carnot-ext",
  "carnot-ext-claude-plugins",
+ "carnot-ext-claude-sub",
  "carnot-ext-codemode",
  "carnot-ext-goal",
  "carnot-ext-hooks",
@@ -376,6 +377,22 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "carnot-ext-claude-sub"
+version = "0.1.4"
+dependencies = [
+ "carnot-ai",
+ "carnot-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
  "uuid",
 ]
 

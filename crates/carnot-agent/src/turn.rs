@@ -153,10 +153,7 @@ impl Agent {
             } else {
                 drop(goal);
                 let mut followups = self.user_instructions.lock().await;
-                followups.push(clip_anchor_text(&initial_text, 4_000));
-                if followups.len() > 16 {
-                    followups.remove(0);
-                }
+                crate::compaction::push_followup_instruction(&mut followups, &initial_text);
             }
         }
 
@@ -184,6 +181,14 @@ impl Agent {
             if !*injected {
                 *injected = true;
                 let mut turn1_blocks = Vec::new();
+                {
+                    let pinned = self.pinned_constraints.lock().await;
+                    if let Some(pinned_block) =
+                        crate::compaction::format_pinned_constraints_block(&pinned)
+                    {
+                        turn1_blocks.push(pinned_block);
+                    }
+                }
                 for m in &self.modules {
                     if let Ok(Some(ctx)) = m.on_session_start(&self.config).await {
                         turn1_blocks.push(ctx);
@@ -971,10 +976,7 @@ impl Agent {
                         {
                             let mut followups = self.user_instructions.lock().await;
                             for st in &steers {
-                                followups.push(clip_anchor_text(st, 4_000));
-                                if followups.len() > 16 {
-                                    followups.remove(0);
-                                }
+                                crate::compaction::push_followup_instruction(&mut followups, st);
                             }
                         }
                         self.session
@@ -1010,10 +1012,7 @@ impl Agent {
                 if let Some(followup) = next_followup {
                     {
                         let mut followups = self.user_instructions.lock().await;
-                        followups.push(clip_anchor_text(&followup, 4_000));
-                        if followups.len() > 16 {
-                            followups.remove(0);
-                        }
+                        crate::compaction::push_followup_instruction(&mut followups, &followup);
                     }
                     let mut s = self.session.lock().await;
                     s.push_message(Message::user_text(followup))?;
@@ -1061,6 +1060,7 @@ impl Agent {
             &self.events,
             &self.raw_user_goal,
             &self.user_instructions,
+            &self.pinned_constraints,
             &seg_snap,
             None,
             cancel,

@@ -99,6 +99,7 @@ pub struct Agent {
     turn1_injected: Mutex<bool>,
     raw_user_goal: Mutex<Option<String>>,
     user_instructions: Mutex<Vec<String>>,
+    pinned_constraints: Mutex<Vec<String>>,
     pending_steers: Mutex<Vec<String>>,
     pending_system_notes: Mutex<Vec<String>>,
     steer_notify: Arc<Notify>,
@@ -342,6 +343,13 @@ impl Agent {
     ) -> Self {
         let (hydrated_goal, hydrated_followups) =
             hydrate_anchors_from_session(session.active_messages());
+        let mut pinned = Vec::new();
+        for c in &config.pinned_constraints {
+            compaction::push_pinned_constraint(&mut pinned, c);
+        }
+        for c in compaction::hydrate_pinned_constraints_from_session(session.active_messages()) {
+            compaction::push_pinned_constraint(&mut pinned, &c);
+        }
         let events = Arc::new(EventLog::new());
 
         // Detect tool-set drift on `--resume` / `--resume --fork` (e.g. session originally ran with
@@ -397,6 +405,7 @@ impl Agent {
             turn1_injected: Mutex::new(turn1_already_injected),
             raw_user_goal: Mutex::new(hydrated_goal),
             user_instructions: Mutex::new(hydrated_followups),
+            pinned_constraints: Mutex::new(pinned),
             pending_steers: Mutex::new(Vec::new()),
             pending_system_notes: Mutex::new(Vec::new()),
             steer_notify: Arc::new(Notify::new()),

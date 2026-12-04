@@ -1,9 +1,12 @@
 //! CLI argument definitions, profiles, layered config merging, and extension flags.
 
 use crate::config;
-use carnot::{CacheTtl, ClaudeCodeSource, Profile, ProviderRegistry, ReasoningEffort};
+#[cfg(feature = "ext-claude-sub")]
+use carnot::ClaudeCodeSource;
+use carnot::{CacheTtl, Profile, ProviderRegistry, ReasoningEffort};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+#[cfg(feature = "ext-claude-sub")]
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -717,6 +720,7 @@ impl Cli {
         !self.no_codemode && (self.codemode || self.default_batteries())
     }
 
+    #[cfg(feature = "ext-claude-sub")]
     pub(crate) fn claude_code_source(&self) -> Option<Arc<ClaudeCodeSource>> {
         self.claude_code_credentials
             .then(ClaudeCodeSource::default_locations)
@@ -725,10 +729,16 @@ impl Cli {
     }
 
     pub(crate) fn load_provider_registry(&self) -> carnot::Result<ProviderRegistry> {
-        ProviderRegistry::load_default_with_claude_code(
-            &self.provider_configs,
-            self.claude_code_source(),
-        )
+        #[cfg(feature = "ext-claude-sub")]
+        {
+            let mut reg = ProviderRegistry::load_default(&self.provider_configs)?;
+            carnot::register_claude_sub(&mut reg, self.claude_code_source())?;
+            Ok(reg)
+        }
+        #[cfg(not(feature = "ext-claude-sub"))]
+        {
+            ProviderRegistry::load_default(&self.provider_configs)
+        }
     }
 
     /// Resolves `--provider`, or auto-selects the first configured cloud provider before falling

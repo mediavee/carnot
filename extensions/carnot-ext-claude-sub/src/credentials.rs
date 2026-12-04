@@ -7,10 +7,11 @@
 //! and writes rotated tokens back in place so Claude Code keeps working.
 //!
 //! Nothing here is reachable unless the caller explicitly constructs a [`ClaudeCodeSource`] and
-//! attaches it to a [`crate::catalog::ProviderCatalog`]: no default location is ever read implicitly.
+//! registers it with [`crate::register`] or [`crate::register_catalog`]: no default location is
+//! ever read implicitly.
 
-use super::{encode_form, oauth_err};
-use crate::build_http_client_for_url;
+use carnot_ai::catalog::DynamicAuthSource;
+use carnot_ai::{BoxFuture, build_http_client_for_url};
 use carnot_core::{CarnotError, Result};
 use serde_json::Value;
 use std::fmt;
@@ -21,7 +22,24 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-const PROVIDER: &str = "anthropic";
+const PROVIDER: &str = "claude-sub";
+
+fn oauth_err(provider: &str, message: String) -> CarnotError {
+    CarnotError::Provider {
+        provider: provider.to_string(),
+        message,
+        retryable: false,
+        retry_after_ms: None,
+    }
+}
+
+fn encode_form(pairs: &[(String, String)]) -> String {
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs {
+        ser.append_pair(k, v);
+    }
+    ser.finish()
+}
 const FILE_SOURCE: &str = "file";
 const PRIMARY_SERVICE: &str = "Claude Code-credentials";
 #[cfg(not(test))]
@@ -75,6 +93,24 @@ impl fmt::Debug for ClaudeCodeSource {
             .field("keychain", &self.security_bin.is_some())
             .field("account", &self.account)
             .finish_non_exhaustive()
+    }
+}
+
+impl DynamicAuthSource for ClaudeCodeSource {
+    fn name(&self) -> &'static str {
+        crate::CLAUDE_CODE_AUTH_NAME
+    }
+
+    fn inspect_label(&self) -> Option<String> {
+        self.inspect_sync()
+            .map(|info| format!("claude-code:{}", info.source))
+    }
+
+    fn access_token<'a>(
+        &'a self,
+        rejected_token: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move { ClaudeCodeSource::access_token(self, rejected_token).await })
     }
 }
 
