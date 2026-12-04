@@ -9,7 +9,7 @@
 //! layered/overridden at runtime by `~/.carnot/providers.json` and explicit `--provider-config`.
 
 use crate::compat::json_merge_patch;
-use crate::oauth::{AuthStore, ClaudeCodeSource, OAuthConfig, OAuthTokenManager};
+use crate::oauth::{AuthStore, OAuthConfig, OAuthTokenManager};
 use carnot_core::{CarnotError, ModelPricing, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,6 +20,27 @@ use std::sync::Arc;
 /// Embedded default provider + model catalog (pure data, zero hardcoded Rust provider branches).
 pub const EMBEDDED_PROVIDERS_JSON: &str = include_str!("../catalog/providers.json");
 
+/// Pluggable dynamic bearer-token source registered by optional provider/auth extensions
+/// (e.g. external keychains, cloud STS, or enterprise secret brokers).
+pub trait DynamicAuthSource: Send + Sync + std::fmt::Debug {
+    /// Custom scheme identifier matched against `{ "scheme": "custom", "name": "<id>" }`.
+    fn name(&self) -> &str;
+
+    /// Secret-safe label reported when credentials are available (`None` when unconfigured).
+    fn inspect_label(&self) -> Option<String>;
+
+    /// Fetches a Bearer access token, refreshing when `rejected_token` is `Some(...)`.
+    fn access_token<'a>(
+        &'a self,
+        rejected_token: Option<&'a str>,
+    ) -> crate::BoxFuture<'a, Result<String>>;
+
+    /// Whether this source supports reactive `401` token refresh (defaults to `true`).
+    fn supports_refresh(&self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderCatalog {
     #[serde(default = "default_schema_version")]
@@ -28,10 +49,9 @@ pub struct ProviderCatalog {
     pub providers: BTreeMap<String, ProviderEntry>,
     #[serde(default)]
     pub models: BTreeMap<String, ModelEntry>,
-    /// Opt-in Claude Code sign-in source (`~/.claude/.credentials.json` + macOS Keychain).
-    /// Never populated implicitly; must be attached by the caller.
+    /// Pluggable dynamic auth sources registered explicitly by host code or extensions.
     #[serde(skip)]
-    claude_code: Option<Arc<ClaudeCodeSource>>,
+    custom_auth: BTreeMap<String, Arc<dyn DynamicAuthSource>>,
 }
 
 fn default_schema_version() -> u32 {
@@ -148,13 +168,16 @@ pub enum AuthScheme {
     Header,
     Query,
     Oauth,
-    ClaudeCode,
+    Custom,
     None,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthEntry {
     pub scheme: AuthScheme,
+    /// Dynamic auth source identifier matched when `scheme == AuthScheme::Custom`.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub env: Option<String>,
     #[serde(default)]
@@ -190,8 +213,8 @@ pub enum ResolvedAuth {
         manager: Arc<OAuthTokenManager>,
         source: String,
     },
-    ClaudeCode {
-        claude_code: Arc<ClaudeCodeSource>,
+    DynamicBearer {
+        auth: Arc<dyn DynamicAuthSource>,
         source: String,
     },
 }
@@ -222,8 +245,8 @@ impl std::fmt::Debug for ResolvedAuth {
                 .field("token", &"<redacted>")
                 .field("source", source)
                 .finish(),
-            Self::ClaudeCode { source, .. } => f
-                .debug_struct("ResolvedAuth::ClaudeCode")
+            Self::DynamicBearer { source, .. } => f
+                .debug_struct("ResolvedAuth::DynamicBearer")
                 .field("token", &"<redacted>")
                 .field("source", source)
                 .finish(),
@@ -260,15 +283,18 @@ impl ResolvedAuth {
 
     pub fn apply_to_request(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match self {
-            Self::None | Self::Query { .. } | Self::OAuth { .. } | Self::ClaudeCode { .. } => req,
+            Self::None | Self::Query { .. } | Self::OAuth { .. } | Self::DynamicBearer { .. } => {
+                req
+            }
             Self::Bearer { token, .. } => req.bearer_auth(token),
             Self::Header { name, value, .. } => req.header(name.as_str(), value.as_str()),
         }
     }
 
-    /// Async auth application that supports proactive & compare-and-swap OAuth token refresh.
-    /// Returns the modified `RequestBuilder` and (for OAuth / Claude Code) the exact access token
-    /// attached so an HTTP `401` retry can pass it as `rejected_token` to deduplicate concurrent refreshes.
+    /// Async auth application that supports proactive & compare-and-swap token refresh.
+    /// Returns the modified `RequestBuilder` and (for OAuth / dynamic bearer sources) the exact
+    /// access token attached so an HTTP `401` retry can pass it as `rejected_token` to deduplicate
+    /// concurrent refreshes.
     pub async fn apply_to_request_async(
         &self,
         req: reqwest::RequestBuilder,
@@ -279,20 +305,20 @@ impl ResolvedAuth {
                 let token = manager.access_token(rejected_token).await?;
                 Ok((req.bearer_auth(&token), Some(token)))
             }
-            Self::ClaudeCode { claude_code, .. } => {
-                let token = claude_code.access_token(rejected_token).await?;
+            Self::DynamicBearer { auth, .. } => {
+                let token = auth.access_token(rejected_token).await?;
                 Ok((req.bearer_auth(&token), Some(token)))
             }
             other => Ok((other.apply_to_request(req), None)),
         }
     }
 
-    /// True if this credential can be refreshed (e.g., OAuth with a stored `refresh_token`,
-    /// or an opt-in Claude Code sign-in source).
+    /// True if this credential can be refreshed (e.g. OAuth with a stored `refresh_token`
+    /// or a pluggable dynamic bearer source).
     pub fn supports_refresh(&self) -> bool {
         match self {
             Self::OAuth { manager, .. } => manager.supports_refresh(),
-            Self::ClaudeCode { .. } => true,
+            Self::DynamicBearer { auth, .. } => auth.supports_refresh(),
             _ => false,
         }
     }
@@ -304,7 +330,7 @@ impl ResolvedAuth {
             | Self::Header { source, .. }
             | Self::Query { source, .. }
             | Self::OAuth { source, .. }
-            | Self::ClaudeCode { source, .. } => source,
+            | Self::DynamicBearer { source, .. } => source,
         }
     }
 }
@@ -407,15 +433,6 @@ pub struct CompatFlags {
     /// Emit `""` instead of `null` for empty assistant `content` on tool-calling messages.
     #[serde(default)]
     pub empty_assistant_content_as_empty_string: Option<bool>,
-    /// OAuth tokens for this Anthropic provider represent a Claude Pro/Max subscription and
-    /// require Claude Code wire headers, billing block, and tool-name casing.
-    #[serde(default)]
-    pub claude_subscription_oauth: Option<bool>,
-    /// Explicitly force (`true`) or disable (`false`) Claude Pro/Max subscription wire framing
-    /// regardless of credential shape (e.g. when a local key proxy swaps a dummy Bearer token
-    /// for a real `sk-ant-oat` credential upstream).
-    #[serde(default)]
-    pub claude_subscription: Option<bool>,
 }
 
 impl CompatFlags {
@@ -509,10 +526,6 @@ impl CompatFlags {
             empty_assistant_content_as_empty_string: ov
                 .empty_assistant_content_as_empty_string
                 .or(self.empty_assistant_content_as_empty_string),
-            claude_subscription_oauth: ov
-                .claude_subscription_oauth
-                .or(self.claude_subscription_oauth),
-            claude_subscription: ov.claude_subscription.or(self.claude_subscription),
         }
     }
 }
@@ -784,22 +797,35 @@ impl ProviderCatalog {
         Ok(Arc::try_unwrap(arc).unwrap_or_else(|shared| (*shared).clone()))
     }
 
-    /// Attaches an opt-in [`ClaudeCodeSource`] so `claude-code` auth entries can reuse an
-    /// existing Claude Code sign-in.
+    /// Registers a pluggable [`DynamicAuthSource`] matched against `{ "scheme": "custom", "name": "<id>" }`.
+    pub fn register_auth_source(&mut self, source: Arc<dyn DynamicAuthSource>) {
+        self.custom_auth
+            .insert(source.name().to_ascii_lowercase(), source);
+    }
+
+    /// Builder-style helper to register a pluggable [`DynamicAuthSource`].
     #[must_use]
-    pub fn with_claude_code(mut self, source: Arc<ClaudeCodeSource>) -> Self {
-        self.claude_code = Some(source);
+    pub fn with_auth_source(mut self, source: Arc<dyn DynamicAuthSource>) -> Self {
+        self.register_auth_source(source);
         self
     }
 
-    /// Sets or clears the opt-in [`ClaudeCodeSource`].
-    pub fn set_claude_code(&mut self, source: Option<Arc<ClaudeCodeSource>>) {
-        self.claude_code = source;
+    /// Returns a registered [`DynamicAuthSource`] by name, if any.
+    pub fn auth_source(&self, name: &str) -> Option<&Arc<dyn DynamicAuthSource>> {
+        self.custom_auth.get(&name.to_ascii_lowercase())
     }
 
-    /// Returns the attached opt-in [`ClaudeCodeSource`], if configured.
-    pub fn claude_code(&self) -> Option<&Arc<ClaudeCodeSource>> {
-        self.claude_code.as_ref()
+    /// Parses and merges an in-memory JSON provider/model overlay into this catalog.
+    pub fn merge_json(&mut self, raw: &str) -> Result<()> {
+        let overlay: ProviderCatalog =
+            serde_json::from_str(raw).map_err(|e| CarnotError::Provider {
+                provider: "catalog".into(),
+                message: format!("invalid JSON in provider catalog overlay: {e}"),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+        self.merge(overlay);
+        Ok(())
     }
 
     pub fn merge_file(&mut self, path: &Path) -> Result<()> {
@@ -1043,7 +1069,7 @@ impl ProviderCatalog {
             canonical_id,
             auth_chain,
             entry.oauth.as_ref(),
-            self.claude_code.as_ref(),
+            &self.custom_auth,
         )?;
 
         // Model-level API override > provider model_route API > provider default API
@@ -1139,7 +1165,7 @@ impl ProviderCatalog {
                     &entry.auth_chain,
                     entry.oauth.as_ref(),
                     &stored_tokens,
-                    self.claude_code.as_ref(),
+                    &self.custom_auth,
                 ) {
                     Some(src) => (true, src),
                     None => (false, "missing".into()),
@@ -1171,7 +1197,7 @@ fn probe_auth_chain(
     chain: &[AuthEntry],
     oauth_cfg: Option<&OAuthConfig>,
     stored_tokens: &BTreeMap<String, crate::oauth::OAuthStoredToken>,
-    claude_code: Option<&Arc<ClaudeCodeSource>>,
+    custom_auth: &BTreeMap<String, Arc<dyn DynamicAuthSource>>,
 ) -> Option<String> {
     if chain.is_empty() {
         return Some("none".into());
@@ -1189,11 +1215,12 @@ fn probe_auth_chain(
             }
             continue;
         }
-        if matches!(entry.scheme, AuthScheme::ClaudeCode) {
-            if let Some(cc) = claude_code
-                && let Some(info) = cc.inspect_sync()
+        if matches!(entry.scheme, AuthScheme::Custom) {
+            if let Some(name) = entry.name.as_deref()
+                && let Some(src) = custom_auth.get(&name.to_ascii_lowercase())
+                && let Some(label) = src.inspect_label()
             {
-                return Some(format!("claude-code:{}", info.source));
+                return Some(label);
             }
             continue;
         }
@@ -1213,7 +1240,7 @@ fn resolve_auth_chain(
     provider_id: &str,
     chain: &[AuthEntry],
     oauth_cfg: Option<&OAuthConfig>,
-    claude_code: Option<&Arc<ClaudeCodeSource>>,
+    custom_auth: &BTreeMap<String, Arc<dyn DynamicAuthSource>>,
 ) -> Result<ResolvedAuth> {
     if chain.is_empty() {
         return Ok(ResolvedAuth::None);
@@ -1241,18 +1268,19 @@ fn resolve_auth_chain(
             }
             continue;
         }
-        if matches!(entry.scheme, AuthScheme::ClaudeCode) {
-            if let Some(cc) = claude_code {
-                tried_hints.push("Claude Code sign-in".into());
-                if let Some(info) = cc.inspect_sync() {
-                    let source = format!("claude-code:{}", info.source);
+        if matches!(entry.scheme, AuthScheme::Custom) {
+            if let Some(name) = entry.name.as_deref()
+                && let Some(src) = custom_auth.get(&name.to_ascii_lowercase())
+            {
+                tried_hints.push(format!("custom auth `{name}`"));
+                if let Some(source) = src.inspect_label() {
                     tracing::debug!(
                         provider = %provider_id,
                         auth_source = %source,
-                        "resolved Claude Code sign-in credentials"
+                        "resolved dynamic auth provider credentials"
                     );
-                    return Ok(ResolvedAuth::ClaudeCode {
-                        claude_code: Arc::clone(cc),
+                    return Ok(ResolvedAuth::DynamicBearer {
+                        auth: Arc::clone(src),
                         source,
                     });
                 }
@@ -1313,7 +1341,7 @@ fn resolve_auth_chain(
                     value,
                     source,
                 },
-                AuthScheme::Oauth | AuthScheme::ClaudeCode | AuthScheme::None => ResolvedAuth::None,
+                AuthScheme::Oauth | AuthScheme::Custom | AuthScheme::None => ResolvedAuth::None,
             });
         }
     }

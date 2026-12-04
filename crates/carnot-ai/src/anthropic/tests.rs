@@ -570,285 +570,29 @@ fn pending_server_call_in_the_last_message_is_kept() {
     );
 }
 
-#[test]
-fn subscription_cloaks_system_billing_header_tools_and_preserves_4slot_cache_ladder() {
-    let catalog = ProviderCatalog::embedded().expect("embedded catalog");
-    let (_, entry) = catalog.find_provider("anthropic").expect("anthropic entry");
-    assert_eq!(
-        entry.compat.claude_subscription_oauth,
-        Some(true),
-        "embedded anthropic catalog enables subscription cloaking for OAuth"
-    );
-    assert!(
-        catalog
-            .secret_env_vars()
-            .contains(&"ANTHROPIC_OAUTH_TOKEN".to_string()),
-        "ANTHROPIC_OAUTH_TOKEN must be scrubbed from child environments"
-    );
+#[derive(Debug)]
+struct MockWireHook;
 
-    let mut headers = BTreeMap::new();
-    headers.insert("anthropic-version".into(), "2023-06-01".into());
-    let spec = ResolvedProviderSpec {
-        provider_id: "anthropic".into(),
-        api: API_ID.into(),
-        base_url: "https://api.anthropic.com".into(),
-        fallback_base_urls: Vec::new(),
-        project_id: None,
-        // Even if supplied via x-api-key header, sk-ant-oat must normalize to Bearer & cloak.
-        auth: ResolvedAuth::Header {
-            name: "x-api-key".into(),
-            value: "sk-ant-oat01-test-token".into(),
-            source: "env:TEST_API_KEY".into(),
-        },
-        headers,
-        query_params: BTreeMap::new(),
-        betas: Vec::new(),
-        cache_diagnosis_beta: None,
-        native_tool_search: true,
-        compat: entry.compat.clone(),
-        usage_map: crate::catalog::UsageMap::default(),
-        body_patch: None,
-        subprocess: None,
-        catalog_models: catalog.models.clone(),
-    };
-    let p = AnthropicProvider::from_spec(spec);
-    assert!(
-        matches!(p.spec.auth, ResolvedAuth::Bearer { .. }),
-        "sk-ant-oat token must normalize to Bearer auth"
-    );
-    assert!(
-        p.is_subscription(),
-        "sk-ant-oat activates subscription mode"
-    );
+impl super::AnthropicWireHook for MockWireHook {
+    fn map_outgoing_tool_name<'a>(&self, name: &'a str) -> &'a str {
+        if name == "read" { "Read" } else { name }
+    }
 
-    let req = ProviderRequest {
-        model: "claude-sonnet-5-5".into(),
-        static_system_prompt: "CARNOT_STATIC_PROMPT".into(),
-        tools: vec![
-            ToolSpec {
-                name: "read".into(),
-                description: "Read file".into(),
-                input_schema: json!({"type": "object"}),
-                defer_loading: false,
-            },
-            ToolSpec {
-                name: "edit".into(),
-                description: "Edit file".into(),
-                input_schema: json!({"type": "object"}),
-                defer_loading: false,
-            },
-        ],
-        prefix_hash: "abc".into(),
-        session_id: "sess-sub".into(),
-        messages: vec![
-            Arc::new(Message::user_text("hello there, friend of carnot")),
-            Arc::new(Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::ToolUse {
-                    id: "toolu_1".into(),
-                    name: "read".into(),
-                    input: json!({"path": "a.rs"}),
-                    invalid_json: None,
-                    provider_meta: None,
-                    origin: None,
-                }],
-            }),
-            Arc::new(Message {
-                role: Role::User,
-                content: vec![ContentBlock::ToolResult {
-                    tool_use_id: "toolu_1".into(),
-                    content: vec![ToolResultBlock::text("ok")],
-                    is_error: false,
-                }],
-            }),
-            Arc::new(Message::assistant_text("done")),
-            Arc::new(Message::user_text("next step")),
-        ],
-        checkpoint_index: Some(2),
-        cache_ttl: CacheTtl::Hybrid,
-        effort: ReasoningEffort::High,
-        max_output_tokens: 32_768,
-        skip_tail_cache_write: false,
-        native_web: carnot_core::NativeWebConfig::default(),
-        ephemeral_tail_notes: Vec::new(),
-    };
-
-    let body = p.build_body(&req);
-    let system = body["system"].as_array().expect("system array");
-    assert_eq!(system.len(), 2, "system has only billing header + identity");
-    assert_eq!(
-        system[0]["text"].as_str(),
-        Some(subscription::billing_header("hello there, friend of carnot").as_str()),
-        "billing header computed from original first user text before prompt relocation"
-    );
-    assert!(
-        system[0]["text"]
-            .as_str()
-            .is_some_and(|t| t.starts_with(&format!(
-                "x-anthropic-billing-header: cc_version={}.",
-                subscription::CLAUDE_CODE_VERSION
-            ))),
-        "billing header carries current Claude Code version"
-    );
-    assert_eq!(
-        system[1]["text"],
-        subscription::CLAUDE_CODE_IDENTITY,
-        "identity block"
-    );
-    assert!(
-        system[0].get("cache_control").is_none() && system[1].get("cache_control").is_none(),
-        "system blocks carry no cache_control when static prompt moved"
-    );
-
-    // Moved static prompt at messages[0].content[0] (BP1 = 1h), original Turn-1 at [1] (BP2 = 1h).
-    assert_eq!(
-        body["messages"][0]["content"][0]["text"], "CARNOT_STATIC_PROMPT",
-        "static prompt relocated to messages[0].content[0]"
-    );
-    assert_eq!(
-        body["messages"][0]["content"][0]["cache_control"]["ttl"], "1h",
-        "BP1 on moved static prompt"
-    );
-    assert_eq!(
-        body["messages"][0]["content"][1]["text"], "hello there, friend of carnot",
-        "original turn-1 user text preserved"
-    );
-    assert_eq!(
-        body["messages"][0]["content"][1]["cache_control"]["ttl"], "1h",
-        "BP2 on Turn-1 user text"
-    );
-    assert_eq!(
-        body["messages"][2]["content"][0]["cache_control"]["ttl"], "5m",
-        "BP3 on checkpoint"
-    );
-    assert_eq!(
-        body["messages"][4]["content"][0]["cache_control"]["ttl"], "5m",
-        "BP4 on rolling tail"
-    );
-    let encoded = serde_json::to_string(&body).expect("json");
-    assert_eq!(
-        encoded.matches("\"cache_control\"").count(),
-        4,
-        "subscription mode must respect Anthropic 4-breakpoint max"
-    );
-
-    // Tool names mapped to Claude Code casing in tools[] and assistant tool_use history.
-    assert_eq!(body["tools"][0]["name"], "Read", "tool 0 mapped to Read");
-    assert_eq!(body["tools"][1]["name"], "Edit", "tool 1 mapped to Edit");
-    assert_eq!(
-        body["tools"][1]["eager_input_streaming"], true,
-        "eager_input_streaming still enabled on Edit"
-    );
-    assert_eq!(
-        body["messages"][1]["content"][0]["name"], "Read",
-        "historical tool_use name mapped to Read"
-    );
-
-    // Non-subscription Bearer gateway token must NOT cloak.
-    let mut gw_spec = p.spec;
-    gw_spec.auth = ResolvedAuth::Bearer {
-        token: "gw-regular-bearer-token".into(),
-        source: "env:ANTHROPIC_AUTH_TOKEN".into(),
-    };
-    let gw = AnthropicProvider::from_spec(gw_spec.clone());
-    assert!(
-        !gw.is_subscription(),
-        "non-oat Bearer gateway token must not trigger subscription cloaking"
-    );
-
-    // Explicit `compat.claude_subscription = Some(true)` forces subscription framing even behind
-    // a secret-hiding key proxy that issues an opaque Bearer token.
-    gw_spec.compat.claude_subscription = Some(true);
-    let proxied = AnthropicProvider::from_spec(gw_spec);
-    assert!(
-        proxied.is_subscription(),
-        "compat.claude_subscription=true must activate subscription framing for proxy tokens"
-    );
+    fn override_system_blocks(&self, first_user_text: &str) -> Option<Vec<Value>> {
+        Some(vec![
+            json!({"type": "text", "text": format!("hook-hdr:{first_user_text}")}),
+            json!({"type": "text", "text": "hook-identity"}),
+        ])
+    }
 }
 
-#[tokio::test]
-async fn subscription_stream_sends_claude_code_headers_and_remaps_tool_names_back() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let sse = concat!(
-        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_sub1\",\"usage\":{\"input_tokens\":5}}}\n\n",
-        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_sub1\",\"name\":\"Read\"}}\n\n",
-        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}}\n\n",
-        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":10}}\n\n",
-        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
-    );
-    let captured = Arc::new(std::sync::Mutex::new(String::new()));
-    let cap_clone = Arc::clone(&captured);
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.expect("accept");
-        let mut buf = [0u8; 8192];
-        let n = stream.read(&mut buf).await.expect("read");
-        *cap_clone.lock().expect("lock") = String::from_utf8_lossy(&buf[..n]).into_owned();
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
-            sse.len()
-        );
-        stream.write_all(resp.as_bytes()).await.expect("write");
-    });
-
-    let dir = std::env::temp_dir().join(format!("carnot-anth-cc-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let creds_path = dir.join(".credentials.json");
-    let far_future = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("time")
-        .as_millis() as i64
-        + 3_600_000;
-    std::fs::write(
-        &creds_path,
-        json!({
-            "claudeAiOauth": {
-                "accessToken": "sk-ant-oat01-live",
-                "refreshToken": "R1",
-                "expiresAt": far_future
-            }
-        })
-        .to_string(),
-    )
-    .expect("write creds");
-
-    let cc = Arc::new(crate::oauth::ClaudeCodeSource::from_credentials_file(
-        &creds_path,
-    ));
-    let mut catalog = ProviderCatalog::embedded()
-        .expect("catalog")
-        .with_claude_code(cc);
-    // Point anthropic base_url at our mock server and restrict auth_chain to claude-code so
-    // ambient env vars on the developer machine do not interfere.
-    let ant = catalog.providers.get_mut("anthropic").expect("anthropic");
-    ant.base_url = format!("http://{addr}");
-    ant.base_url_envs.clear();
-    ant.auth_chain = vec![crate::catalog::AuthEntry {
-        scheme: crate::catalog::AuthScheme::ClaudeCode,
-        env: None,
-        header_name: None,
-        query_param: None,
-        profile: None,
-        cmd: None,
-    }];
-
-    let spec = catalog
-        .resolve_spec("anthropic", Some("claude-sonnet-5-5"))
-        .expect("resolve claude-code spec");
-    assert_eq!(
-        spec.auth.source_label(),
-        "claude-code:file",
-        "resolved from opt-in ClaudeCodeSource"
-    );
-
-    let provider = AnthropicProvider::from_spec(spec);
+#[test]
+fn wire_hook_relocates_static_prompt_and_preserves_4slot_cache_ladder() {
+    let p =
+        AnthropicProvider::new("sk-ant-api03-test".into()).with_wire_hook(Arc::new(MockWireHook));
     let req = ProviderRequest {
         model: "claude-sonnet-5-5".into(),
-        static_system_prompt: "STATIC".into(),
+        static_system_prompt: "Carnot static prompt.".into(),
         tools: vec![ToolSpec {
             name: "read".into(),
             description: "Read file".into(),
@@ -857,71 +601,60 @@ async fn subscription_stream_sends_claude_code_headers_and_remaps_tool_names_bac
         }],
         prefix_hash: "p".into(),
         session_id: "s".into(),
-        messages: vec![Arc::new(Message::user_text("read Cargo.toml"))],
-        checkpoint_index: None,
-        cache_ttl: CacheTtl::Short,
-        effort: ReasoningEffort::High,
-        max_output_tokens: 4096,
+        messages: vec![
+            Arc::new(Message::user_text("hello hook")),
+            Arc::new(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "toolu_1".into(),
+                    name: "read".into(),
+                    input: json!({"path": "a.rs"}),
+                    invalid_json: None,
+                    origin: None,
+                    provider_meta: None,
+                }],
+            }),
+            Arc::new(Message::user_text("follow up")),
+        ],
+        checkpoint_index: Some(1),
+        cache_ttl: CacheTtl::Hybrid,
+        effort: ReasoningEffort::Medium,
+        max_output_tokens: 1024,
         skip_tail_cache_write: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
     };
 
-    let mut rx = provider
-        .stream(req, CancellationToken::new())
-        .await
-        .expect("stream");
-    let mut ready_name = None;
-    let mut done_tool_name = None;
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            StreamEvent::ToolCallReady { name, .. } => ready_name = Some(name),
-            StreamEvent::Done { message, .. } => {
-                done_tool_name = message.content.into_iter().find_map(|b| match b {
-                    ContentBlock::ToolUse { name, .. } => Some(name),
-                    _ => None,
-                });
-            }
-            _ => {}
-        }
-    }
-    server.await.expect("server");
-
-    let raw_req = captured.lock().expect("lock").to_ascii_lowercase();
-    assert!(
-        raw_req.contains("authorization: bearer sk-ant-oat01-live"),
-        "must send Bearer token from ClaudeCodeSource: {raw_req}"
+    let body = p.build_body(&req);
+    let sys = body["system"].as_array().expect("system array");
+    assert_eq!(sys.len(), 2, "wire hook supplies 2 system blocks");
+    assert_eq!(
+        sys[0]["text"], "hook-hdr:hello hook",
+        "first_user_text forwarded"
     );
-    assert!(
-        !raw_req.contains("x-api-key:"),
-        "must never send x-api-key in subscription mode"
-    );
-    assert!(
-        raw_req.contains(&format!(
-            "user-agent: claude-cli/{} (external, sdk-cli)",
-            subscription::CLAUDE_CODE_VERSION
-        )),
-        "must send claude-cli user-agent: {raw_req}"
-    );
-    assert!(raw_req.contains("x-app: cli"), "must send x-app: cli");
-    assert!(
-        raw_req.contains("anthropic-dangerous-direct-browser-access: true"),
-        "must send anthropic-dangerous-direct-browser-access"
-    );
-    assert!(
-        raw_req.contains("claude-code-20250219") && raw_req.contains("oauth-2025-04-20"),
-        "must send subscription betas: {raw_req}"
+    assert_eq!(sys[1]["text"], "hook-identity", "identity block preserved");
+    assert_eq!(
+        body["tools"][0]["name"], "Read",
+        "wire hook maps outgoing tool declaration"
     );
     assert_eq!(
-        ready_name.as_deref(),
-        Some("read"),
-        "ToolCallReady remaps Read back to declared lowercase tool name"
+        body["messages"][0]["content"][0]["text"], "Carnot static prompt.",
+        "static prompt relocated to first user message with BP1"
+    );
+    assert!(
+        body["messages"][0]["content"][0]
+            .get("cache_control")
+            .is_some(),
+        "relocated static prompt retains cache_control"
     );
     assert_eq!(
-        done_tool_name.as_deref(),
-        Some("read"),
-        "Done message ToolUse remaps Read back to declared lowercase tool name"
+        body["messages"][1]["content"][0]["name"], "Read",
+        "historical tool_use name mapped through wire hook"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
+    // Count total cache_control breakpoints across the serialized body: must stay <= 4.
+    let cc_count = body.to_string().matches("\"cache_control\"").count();
+    assert!(
+        cc_count <= 4,
+        "must respect Anthropic 4-breakpoint limit (got {cc_count})"
+    );
 }

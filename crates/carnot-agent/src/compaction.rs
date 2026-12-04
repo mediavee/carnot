@@ -102,6 +102,137 @@ fn extract_carnot_section<'a>(doc: &'a str, marker: &str) -> Option<&'a str> {
     (!body.is_empty()).then_some(body)
 }
 
+const MAX_PINNED_CONSTRAINTS: usize = 32;
+const MAX_PINNED_CONSTRAINT_CHARS: usize = 2_000;
+
+/// Returns `true` for short purely phatic acknowledgements or continuation nudges (`"ok"`,
+/// `"continue"`, `"go ahead"`, `"retry"`, `"lgtm"`, `"merci"`, `"vas-y"`, ...) that carry no
+/// durable requirement and must not evict real constraints from the 16-slot follow-up FIFO ring.
+///
+/// Intentionally conservative: anything longer than 24 characters or outside the explicit phatic
+/// set (e.g. `"no unsafe"` or `"use port 8080"`) is always kept.
+pub fn is_trivial_followup(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let normalized: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized.is_empty() || normalized.len() > 24 {
+        return false;
+    }
+    matches!(
+        normalized.as_str(),
+        "ok" | "okay"
+            | "k"
+            | "yes"
+            | "yep"
+            | "yup"
+            | "yeah"
+            | "oui"
+            | "ouais"
+            | "continue"
+            | "go"
+            | "go on"
+            | "go ahead"
+            | "proceed"
+            | "keep going"
+            | "next"
+            | "more"
+            | "retry"
+            | "try again"
+            | "again"
+            | "lgtm"
+            | "looks good"
+            | "sounds good"
+            | "good"
+            | "great"
+            | "nice"
+            | "thanks"
+            | "thank you"
+            | "thx"
+            | "merci"
+            | "done"
+            | "vas-y"
+            | "vas y"
+            | "c est bon"
+            | "parfait"
+    )
+}
+
+/// Pushes a non-trivial, deduplicated user follow-up instruction into the 16-slot Tier-0 FIFO ring.
+pub(crate) fn push_followup_instruction(followups: &mut Vec<String>, text: &str) {
+    if is_trivial_followup(text) {
+        return;
+    }
+    let clipped = clip_anchor_text(text, MAX_FOLLOWUP_INSTRUCTION_CHARS);
+    if followups.last().map(String::as_str) == Some(clipped.as_str()) {
+        return;
+    }
+    followups.push(clipped);
+    if followups.len() > 16 {
+        followups.remove(0);
+    }
+}
+
+/// Pushes a non-empty, deduplicated pinned constraint into the non-evicting Tier-0 list.
+pub(crate) fn push_pinned_constraint(pinned: &mut Vec<String>, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let clipped = clip_anchor_text(trimmed, MAX_PINNED_CONSTRAINT_CHARS);
+    if pinned.iter().any(|existing| existing == &clipped) {
+        return;
+    }
+    if pinned.len() < MAX_PINNED_CONSTRAINTS {
+        pinned.push(clipped);
+    }
+}
+
+/// Formats non-evicting pinned constraints into a `[carnot:pinned-constraints]` section block.
+pub(crate) fn format_pinned_constraints_block(pinned: &[String]) -> Option<String> {
+    if pinned.is_empty() {
+        return None;
+    }
+    let mut out = String::from("[carnot:pinned-constraints]\n");
+    for item in pinned {
+        let _ = writeln!(
+            out,
+            "- {}",
+            clip_anchor_text(item, MAX_PINNED_CONSTRAINT_CHARS)
+        );
+    }
+    Some(out)
+}
+
+/// Rehydrates host/caller-pinned constraints from persisted `[carnot:pinned-constraints]` sections.
+pub fn hydrate_pinned_constraints_from_session(messages: &[Arc<Message>]) -> Vec<String> {
+    let mut pinned = Vec::new();
+    for msg in messages {
+        let full_text = msg.text_concat();
+        let trimmed = full_text.trim();
+        if let Some(psec) = extract_carnot_section(trimmed, "[carnot:pinned-constraints]") {
+            for line in psec.lines() {
+                let item = line.trim().strip_prefix("- ").unwrap_or(line.trim());
+                push_pinned_constraint(&mut pinned, item);
+            }
+        }
+    }
+    pinned
+}
+
 /// Rehydrates Tier-0 sacred user anchors (`raw_user_goal` + chronological follow-ups) directly
 /// from persisted `SessionStore::active_messages()`. Ensures `--resume`, ACP `session/load`,
 /// and multi-compaction chains NEVER lose Phase-1 constraints or follow-up corrections.
@@ -131,7 +262,7 @@ pub fn hydrate_anchors_from_session(messages: &[Arc<Message>]) -> (Option<String
                     }
                     let body = c.split_once('\n').map_or(c, |(_, rest)| rest.trim());
                     if !body.is_empty() {
-                        followups.push(clip_anchor_text(body, MAX_FOLLOWUP_INSTRUCTION_CHARS));
+                        push_followup_instruction(&mut followups, body);
                     }
                 }
             }
@@ -147,13 +278,8 @@ pub fn hydrate_anchors_from_session(messages: &[Arc<Message>]) -> (Option<String
                 goal = Some(clip_anchor_text(trimmed, MAX_ANCHORED_GOAL_CHARS));
             } else {
                 let clipped = clip_anchor_text(trimmed, MAX_FOLLOWUP_INSTRUCTION_CHARS);
-                if followups.last().map(String::as_str) != Some(clipped.as_str())
-                    && goal.as_deref() != Some(clipped.as_str())
-                {
-                    followups.push(clipped);
-                    if followups.len() > 16 {
-                        followups.remove(0);
-                    }
+                if goal.as_deref() != Some(clipped.as_str()) {
+                    push_followup_instruction(&mut followups, trimmed);
                 }
             }
         }
@@ -500,6 +626,7 @@ pub(crate) async fn execute_compaction(
     events: &crate::EventLog,
     raw_user_goal: &Mutex<Option<String>>,
     user_instructions: &Mutex<Vec<String>>,
+    pinned_constraints: &Mutex<Vec<String>>,
     seg: &SegmentTracker,
     custom_focus: Option<&str>,
     cancel: CancellationToken,
@@ -603,7 +730,8 @@ pub(crate) async fn execute_compaction(
 
     let used_semantic_llm = semantic_handoff.is_some();
 
-    // Tier 0: Gather sacred verbatim user objective & follow-up instructions
+    // Tier 0: Gather sacred verbatim pinned constraints, user objective & follow-up instructions
+    let pinned = pinned_constraints.lock().await.clone();
     let captured_goal = raw_user_goal.lock().await.clone();
     let followups = user_instructions.lock().await.clone();
 
@@ -634,6 +762,10 @@ pub(crate) async fn execute_compaction(
         "Older turns were compacted (full verbatim audit log remains on disk in session JSONL).\n",
     );
 
+    if let Some(pinned_block) = format_pinned_constraints_block(&pinned) {
+        summary.push('\n');
+        summary.push_str(&pinned_block);
+    }
     if !orig_goal.is_empty() {
         summary.push_str("\n[carnot:anchored-objective]\n");
         summary.push_str(&clip_anchor_text(&orig_goal, MAX_ANCHORED_GOAL_CHARS));
@@ -878,5 +1010,87 @@ Read-only inspected files (details above): docs/spec.md, src/b.rs\n",
             extract_file_ops_from_session(&msgs, &SegmentTracker::default());
         assert_eq!(modified, vec!["src/a.rs", "src/b.rs"]);
         assert_eq!(read_only, vec!["docs/spec.md", "src/c.rs"]);
+    }
+
+    #[test]
+    fn trivial_followup_filter_ignores_phatic_nudges_and_keeps_short_constraints() {
+        for phatic in [
+            "ok",
+            "Okay!",
+            "  Continue. ",
+            "go ahead",
+            "LGTM",
+            "retry",
+            "merci!",
+            "vas-y",
+            "yes",
+        ] {
+            assert!(
+                is_trivial_followup(phatic),
+                "expected `{phatic}` to be filtered as trivial"
+            );
+        }
+        for real in [
+            "no unsafe",
+            "use port 8080",
+            "NEVER modify Cargo.lock",
+            "keep public signature",
+            "continue only after running cargo test",
+        ] {
+            assert!(
+                !is_trivial_followup(real),
+                "expected `{real}` to be preserved as real instruction"
+            );
+        }
+    }
+
+    #[test]
+    fn phatic_nudges_do_not_evict_real_followups_from_tier0_ring() {
+        let mut msgs: Vec<Arc<Message>> = vec![
+            Arc::new(Message::user_text("Refactor auth module.")),
+            Arc::new(Message::user_text("NEVER modify Cargo.lock")),
+            Arc::new(Message::user_text("DO NOT touch migrations/0001_init.sql")),
+        ];
+        for _ in 0..25 {
+            msgs.push(Arc::new(Message::user_text("continue")));
+            msgs.push(Arc::new(Message::user_text("ok!")));
+        }
+        let (goal, followups) = hydrate_anchors_from_session(&msgs);
+        assert_eq!(
+            goal.as_deref(),
+            Some("Refactor auth module."),
+            "initial goal stays anchored"
+        );
+        assert_eq!(
+            followups,
+            vec![
+                "NEVER modify Cargo.lock".to_string(),
+                "DO NOT touch migrations/0001_init.sql".to_string(),
+            ],
+            "25 phatic nudges must not evict real constraints"
+        );
+    }
+
+    #[test]
+    fn pinned_constraints_roundtrip_across_compaction_and_resume() {
+        let block = format_pinned_constraints_block(&[
+            "NEVER modify Cargo.lock".into(),
+            "DO NOT weaken existing tests".into(),
+        ])
+        .expect("pinned block");
+        let compacted = Message::system_note(format!(
+            "[carnot:compaction mode=manual semantic_llm=true session=s1]\n\n\
+{block}\n\
+[carnot:anchored-objective]\nRefactor auth\n"
+        ));
+        let hydrated = hydrate_pinned_constraints_from_session(&[Arc::new(compacted)]);
+        assert_eq!(
+            hydrated,
+            vec![
+                "NEVER modify Cargo.lock".to_string(),
+                "DO NOT weaken existing tests".to_string(),
+            ],
+            "pinned constraints must round-trip verbatim across compactions"
+        );
     }
 }

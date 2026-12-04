@@ -25,6 +25,7 @@ ext-lsp = ["carnot/ext-lsp"]
 ext-subagent = ["carnot/ext-subagent"]
 ext-hooks = ["carnot/ext-hooks"]
 ext-claude-plugins = ["carnot/ext-claude-plugins"]
+ext-claude-sub = ["carnot/ext-claude-sub"]
 ext-memory = ["carnot/ext-memory"]
 ext-codemode = ["carnot/ext-codemode"]
 ext-goal = ["carnot/ext-goal"]
@@ -32,13 +33,14 @@ default-ext = [
     "ext-web",
     "ext-lsp",
     "ext-subagent",
-    "ext-hooks",
-    "ext-claude-plugins",
     "ext-memory",
     "ext-goal",
 ]
 all-ext = [
     "default-ext",
+    "ext-hooks",
+    "ext-claude-plugins",
+    "ext-claude-sub",
     "ext-codemode",
 ]
 

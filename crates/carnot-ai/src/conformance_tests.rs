@@ -1132,6 +1132,7 @@ fn resolve_spec_no_env(
     {
         entry.auth_chain = vec![crate::catalog::AuthEntry {
             scheme: crate::catalog::AuthScheme::None,
+            name: None,
             env: None,
             header_name: None,
             query_param: None,

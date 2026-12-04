@@ -484,23 +484,55 @@ async fn async_main(cli: Cli, cwd: PathBuf) -> i32 {
                         || matches!(std::env::var("TERM").ok().as_deref(), Some("dumb"));
                     let reg_opt = cli.load_provider_registry().ok();
                     let default_provider = cli.resolved_provider(reg_opt.as_ref());
+                    let repl_configs = cli.provider_configs.clone();
+                    let repl_cc = cli.claude_code_credentials;
+                    let make_registry = move || {
+                        #[cfg(feature = "ext-claude-sub")]
+                        {
+                            let mut reg = carnot::ProviderRegistry::load_default(&repl_configs)?;
+                            let cc = repl_cc
+                                .then(carnot::ClaudeCodeSource::default_locations)
+                                .flatten()
+                                .map(std::sync::Arc::new);
+                            carnot::register_claude_sub(&mut reg, cc)?;
+                            Ok(reg)
+                        }
+                        #[cfg(not(feature = "ext-claude-sub"))]
+                        {
+                            let _ = repl_cc;
+                            carnot::ProviderRegistry::load_default(&repl_configs)
+                        }
+                    };
                     #[cfg(feature = "tui")]
                     let rc = if want_plain {
-                        repl::run_repl(
-                            agent,
-                            default_provider,
-                            cli.provider_configs.clone(),
-                            cli.claude_code_source(),
-                        )
-                        .await
+                        repl::run_repl(agent, default_provider, std::sync::Arc::new(make_registry))
+                            .await
                     } else {
+                        let tui_cc = cli.claude_code_credentials;
+                        let tui_loader = carnot_tui::RegistryLoader::new(move |cfgs| {
+                            #[cfg(feature = "ext-claude-sub")]
+                            {
+                                let mut reg = carnot::ProviderRegistry::load_default(cfgs)?;
+                                let cc = tui_cc
+                                    .then(carnot::ClaudeCodeSource::default_locations)
+                                    .flatten()
+                                    .map(std::sync::Arc::new);
+                                carnot::register_claude_sub(&mut reg, cc)?;
+                                Ok(reg)
+                            }
+                            #[cfg(not(feature = "ext-claude-sub"))]
+                            {
+                                let _ = tui_cc;
+                                carnot::ProviderRegistry::load_default(cfgs)
+                            }
+                        });
                         carnot_tui::run_tui(
                             agent,
                             carnot_tui::TuiLaunchInfo {
                                 default_provider,
                                 provider_configs: cli.provider_configs.clone(),
                                 active_extensions: active_extension_badges(&cli),
-                                claude_code_credentials: cli.claude_code_credentials,
+                                registry_loader: Some(tui_loader),
                             },
                         )
                         .await
@@ -508,13 +540,8 @@ async fn async_main(cli: Cli, cwd: PathBuf) -> i32 {
                     #[cfg(not(feature = "tui"))]
                     let rc = {
                         let _ = want_plain;
-                        repl::run_repl(
-                            agent,
-                            default_provider,
-                            cli.provider_configs.clone(),
-                            cli.claude_code_source(),
-                        )
-                        .await
+                        repl::run_repl(agent, default_provider, std::sync::Arc::new(make_registry))
+                            .await
                     };
                     mcp.shutdown_all().await;
                     return rc;

@@ -70,17 +70,39 @@ impl Agent {
         let has_msgs = !loaded.active_messages().is_empty();
         let (hydrated_goal, hydrated_followups) =
             hydrate_anchors_from_session(loaded.active_messages());
+        let mut hydrated_pinned = Vec::new();
+        for c in &self.config.pinned_constraints {
+            crate::compaction::push_pinned_constraint(&mut hydrated_pinned, c);
+        }
+        for c in
+            crate::compaction::hydrate_pinned_constraints_from_session(loaded.active_messages())
+        {
+            crate::compaction::push_pinned_constraint(&mut hydrated_pinned, &c);
+        }
         let loaded_date = last_date_tag_in_messages(loaded.active_messages());
         *self.session.lock().await = loaded;
         *self.turn1_injected.lock().await = has_msgs;
         *self.raw_user_goal.lock().await = hydrated_goal;
         *self.user_instructions.lock().await = hydrated_followups;
+        *self.pinned_constraints.lock().await = hydrated_pinned;
         *self.last_prefix_state.lock().await = None;
         *self.last_prompt_context_tokens.lock().await = None;
         *self.active_segment.lock().await = SegmentTracker::default();
         *self.last_emitted_date.lock().await = loaded_date;
         self.tools.reset_read_tracker();
         Ok(sid)
+    }
+
+    /// Pins a non-negotiable constraint verbatim into Tier-0 compaction anchors
+    /// (`[carnot:pinned-constraints]`) so it is never evicted by the 16-slot follow-up FIFO ring.
+    pub async fn pin_constraint(&self, constraint: impl Into<String>) {
+        let mut pinned = self.pinned_constraints.lock().await;
+        crate::compaction::push_pinned_constraint(&mut pinned, &constraint.into());
+    }
+
+    /// Returns a snapshot of currently pinned Tier-0 constraints.
+    pub async fn pinned_constraints(&self) -> Vec<String> {
+        self.pinned_constraints.lock().await.clone()
     }
 
     /// Returns a snapshot of active conversation messages (for ACP `session/load` history replay).
@@ -603,6 +625,7 @@ impl Agent {
             &self.events,
             &self.raw_user_goal,
             &self.user_instructions,
+            &self.pinned_constraints,
             &seg_snapshot,
             focus,
             CancellationToken::new(),

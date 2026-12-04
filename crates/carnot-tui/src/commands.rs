@@ -38,13 +38,11 @@ impl TuiApp {
     }
 
     fn load_registry(&self) -> carnot::Result<ProviderRegistry> {
-        let cc = self
-            .launch
-            .claude_code_credentials
-            .then(carnot::ClaudeCodeSource::default_locations)
-            .flatten()
-            .map(Arc::new);
-        ProviderRegistry::load_default_with_claude_code(&self.launch.provider_configs, cc)
+        if let Some(ref loader) = self.launch.registry_loader {
+            loader.load(&self.launch.provider_configs)
+        } else {
+            ProviderRegistry::load_default(&self.launch.provider_configs)
+        }
     }
 
     pub(crate) fn open_model_picker(&mut self) {

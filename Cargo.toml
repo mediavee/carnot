@@ -20,6 +20,7 @@ members = [
     "extensions/carnot-ext-subagent",
     "extensions/carnot-ext-hooks",
     "extensions/carnot-ext-claude-plugins",
+    "extensions/carnot-ext-claude-sub",
     "extensions/carnot-ext-memory",
     "extensions/carnot-ext-codemode",
     "extensions/carnot-ext-goal",
@@ -129,6 +130,7 @@ carnot-ext-lsp = { version = "0.1.4", path = "extensions/carnot-ext-lsp" }
 carnot-ext-subagent = { version = "0.1.4", path = "extensions/carnot-ext-subagent" }
 carnot-ext-hooks = { version = "0.1.4", path = "extensions/carnot-ext-hooks" }
 carnot-ext-claude-plugins = { version = "0.1.4", path = "extensions/carnot-ext-claude-plugins" }
+carnot-ext-claude-sub = { version = "0.1.4", path = "extensions/carnot-ext-claude-sub" }
 carnot-ext-memory = { version = "0.1.4", path = "extensions/carnot-ext-memory" }
 carnot-ext-codemode = { version = "0.1.4", path = "extensions/carnot-ext-codemode" }
 carnot-ext-goal = { version = "0.1.4", path = "extensions/carnot-ext-goal" }

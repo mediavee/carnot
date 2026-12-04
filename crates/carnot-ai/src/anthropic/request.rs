@@ -1,6 +1,6 @@
 //! Anthropic Messages wire request body construction and content-block encoding.
 
-use super::{API_ID, AnthropicProvider, subscription};
+use super::{API_ID, AnthropicProvider, AnthropicWireHook};
 use crate::ProviderRequest;
 use crate::compat::{can_replay_origin, normalize_tool_call_id};
 use carnot_core::{CacheTtl, ContentBlock, ReasoningEffort, Role, ToolResultBlock};
@@ -90,15 +90,12 @@ impl AnthropicProvider {
             }
             tools_json.push(wf);
         }
-        let is_sub = self.is_subscription();
+        let wire_hook = self.wire_hook();
         let allow_eager = compat.supports_eager_input_streaming.unwrap_or(true);
         let require_sig = compat.requires_thinking_signature.unwrap_or(true);
         for t in &req.tools {
-            let wire_name = if is_sub {
-                subscription::to_claude_code_name(&t.name)
-            } else {
-                t.name.as_str()
-            };
+            let wire_name =
+                wire_hook.map_or(t.name.as_str(), |h| h.map_outgoing_tool_name(&t.name));
             let mut obj = json!({
                 "name": wire_name,
                 "description": t.description,
@@ -126,7 +123,7 @@ impl AnthropicProvider {
                 &self.spec.provider_id,
                 &req.model,
                 require_sig,
-                is_sub,
+                wire_hook,
             );
             if blocks.is_empty() {
                 continue;
@@ -187,16 +184,13 @@ impl AnthropicProvider {
         // caches `tools` + `static_system_prompt` together (since both are frozen in Carnot),
         // freeing a full cache_control slot for Turn-1 (AGENTS.md + workspace-facts + goal) on 1h!
         //
-        // In Claude subscription OAuth mode, `system` must carry only the billing header and the
-        // Claude Code identity block; Carnot's static system prompt moves to index 0 of the first
-        // user message with BP1 attached so the 4-slot monotonic TTL ladder stays intact.
+        // When an optional wire hook overrides `system` blocks, relocate Carnot's static system
+        // prompt to index 0 of the first user message with BP1 attached so the 4-slot monotonic
+        // TTL ladder stays intact.
         let mut moved_prefix_idx: Option<usize> = None;
-        let system_blocks = if is_sub {
-            let header = subscription::billing_header(first_user_text(&wire_messages));
-            let mut sys = vec![
-                json!({"type": "text", "text": header}),
-                json!({"type": "text", "text": subscription::CLAUDE_CODE_IDENTITY}),
-            ];
+        let system_blocks = if let Some(mut sys) =
+            wire_hook.and_then(|h| h.override_system_blocks(first_user_text(&wire_messages)))
+        {
             if !req.static_system_prompt.is_empty() {
                 if let Some((idx, (_, blocks, _))) = wire_messages
                     .iter_mut()
@@ -219,7 +213,7 @@ impl AnthropicProvider {
                         "cache_control": static_cc,
                     }));
                 }
-            } else if let Some(obj) = sys[1].as_object_mut() {
+            } else if let Some(obj) = sys.last_mut().and_then(Value::as_object_mut) {
                 obj.insert("cache_control".into(), static_cc.clone());
             }
             sys
@@ -394,7 +388,7 @@ fn encode_blocks(
     provider_id: &str,
     model: &str,
     require_thinking_signature: bool,
-    subscription: bool,
+    wire_hook: Option<&dyn AnthropicWireHook>,
 ) -> Vec<Value> {
     blocks
         .iter()
@@ -434,7 +428,7 @@ fn encode_blocks(
             } => Some(json!({
                 "type": "tool_use",
                 "id": normalize_tool_call_id(id),
-                "name": if subscription { subscription::to_claude_code_name(name) } else { name.as_str() },
+                "name": wire_hook.map_or(name.as_str(), |h| h.map_outgoing_tool_name(name)),
                 "input": input,
             })),
             ContentBlock::ToolResult {
