@@ -538,3 +538,75 @@ async fn a_stopped_request_leaves_its_announced_id_unused() {
     assert_eq!(ids.announced.len(), 2);
     assert_eq!(ids.journaled, ids.announced[..1]);
 }
+
+/// Records the cache retention of every request and shortens the rolling tail to 300 ms.
+#[derive(Debug)]
+struct TtlProbe {
+    inner: StepProvider,
+    ttls: std::sync::Mutex<Vec<CacheTtl>>,
+}
+
+impl carnot_ai::Provider for TtlProbe {
+    fn name(&self) -> &'static str {
+        "ttl-probe"
+    }
+
+    fn rolling_cache_ttl_ms(&self, _model: &str, ttl: CacheTtl) -> u64 {
+        match ttl {
+            CacheTtl::Long => 3_600_000,
+            CacheTtl::Short | CacheTtl::Hybrid => 300,
+        }
+    }
+
+    fn stream(
+        &self,
+        request: carnot_ai::ProviderRequest,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> carnot_ai::BoxFuture<'_, Result<tokio::sync::mpsc::Receiver<carnot_ai::StreamEvent>>> {
+        self.ttls.lock().expect("ttls").push(request.cache_ttl);
+        self.inner.stream(request, cancel)
+    }
+}
+
+#[tokio::test]
+async fn hybrid_cache_moves_to_long_once_a_gap_outlives_the_rolling_tail() {
+    let dir = std::env::temp_dir().join(format!("carnot-ttl-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let mut cfg = CarnotConfig::new(dir.clone());
+    cfg.modules.sandbox = false;
+    cfg.session_dir = dir.join("sessions");
+    assert_eq!(cfg.cache_ttl, CacheTtl::Hybrid);
+    let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+    let tools = ToolRegistry::with_canonical_lid_tools(&cfg, cas);
+    let provider = Arc::new(TtlProbe {
+        inner: StepProvider::new(Vec::new()),
+        ttls: std::sync::Mutex::new(Vec::new()),
+    });
+    let agent = Agent::new(
+        cfg,
+        Arc::clone(&provider) as Arc<dyn carnot_ai::Provider>,
+        tools,
+        Vec::new(),
+        true,
+    )
+    .expect("agent");
+
+    agent.prompt("one").await.expect("one");
+    agent.prompt("two").await.expect("two");
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    agent.prompt("three").await.expect("three");
+    agent.prompt("four").await.expect("four");
+
+    let ttls = provider.ttls.lock().expect("ttls").clone();
+    assert_eq!(
+        ttls,
+        [
+            CacheTtl::Hybrid,
+            CacheTtl::Hybrid,
+            CacheTtl::Long,
+            CacheTtl::Long
+        ]
+    );
+    assert_eq!(agent.current_cache_ttl().await, CacheTtl::Long);
+    let _ = std::fs::remove_dir_all(&dir);
+}

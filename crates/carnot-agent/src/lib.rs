@@ -81,6 +81,7 @@ struct ActiveRuntime {
     cache_ttl: CacheTtl,
     context_window: u64,
     max_output_tokens: u32,
+    last_request_start_ms: Option<u64>,
 }
 
 /// The Carnot Agent runtime holding one session, provider, tool registry, module chain, and `EventLog`.
@@ -379,6 +380,7 @@ impl Agent {
             cache_ttl: config.cache_ttl,
             context_window: config.context_window,
             max_output_tokens: config.max_output_tokens,
+            last_request_start_ms: None,
         };
 
         let initial_date = last_date_tag_in_messages(session.active_messages());

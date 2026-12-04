@@ -486,6 +486,29 @@ impl Agent {
         self.runtime.lock().await.cache_ttl = ttl;
     }
 
+    /// Records the start of a provider request and moves a `Hybrid` session to `Long` once a gap
+    /// between requests outlives the rolling tail. Gaps come from long tool runs and human pauses,
+    /// and each one rewrites the whole tail at the short TTL; the tail is already cold at the switch.
+    pub(crate) async fn note_request_start(&self) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let last_activity = self.session.lock().await.last_activity_unix_ms();
+        let mut rt = self.runtime.lock().await;
+        let previous = rt.last_request_start_ms.or(last_activity);
+        rt.last_request_start_ms = Some(now_ms);
+        if rt.cache_ttl == CacheTtl::Hybrid
+            && previous.is_some_and(|last| {
+                now_ms.saturating_sub(last)
+                    >= rt
+                        .provider
+                        .rolling_cache_ttl_ms(&rt.model, CacheTtl::Hybrid)
+            })
+        {
+            rt.cache_ttl = CacheTtl::Long;
+        }
+    }
+
     pub async fn current_context_window(&self) -> u64 {
         self.runtime.lock().await.context_window
     }
