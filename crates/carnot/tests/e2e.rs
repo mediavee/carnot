@@ -741,6 +741,98 @@ async fn e2e_tool_search_fallback_and_session_resume() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn e2e_resumed_session_anchors_user_prompt_not_harness_text() {
+    #[derive(Debug)]
+    struct GoalNoteModule;
+    impl Module for GoalNoteModule {
+        fn name(&self) -> &'static str {
+            "goal_note"
+        }
+        fn before_prompt<'a>(
+            &'a self,
+            _prompt_text: &'a str,
+        ) -> carnot_ext::BoxFuture<'a, Result<Vec<carnot_ext::PromptInjection>>> {
+            Box::pin(async {
+                Ok(vec![carnot_ext::PromptInjection {
+                    text: "[carnot:goal]\nCriterion: tests pass".into(),
+                    ephemeral: false,
+                }])
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("carnot-anchor-{}", uuid::Uuid::new_v4()));
+    let sdir = dir.join("sessions");
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(
+        dir.join("AGENTS.md"),
+        "AGENTS_RULE_BODY: prefer small diffs\n",
+    )
+    .expect("agents");
+
+    let mut cfg = CarnotConfig::new(dir.clone());
+    cfg.session_dir = sdir.clone();
+    cfg.modules.sandbox = false;
+
+    let faux1 = Arc::new(FauxProvider::new(vec![
+        ScriptedTurn::text(""),
+        ScriptedTurn::text("First pass done."),
+    ]));
+    let agent1 = CarnotBuilder::new(dir.clone())
+        .config(cfg.clone())
+        .with_module(Arc::new(GoalNoteModule))
+        .provider(Arc::clone(&faux1) as Arc<dyn carnot::Provider>)
+        .persist_session(true)
+        .build()
+        .expect("build1");
+    let sid = agent1.session_id().await;
+    agent1
+        .prompt("OBJECTIVE_ALPHA: fix the parser without touching tests")
+        .await
+        .expect("run1");
+    let reqs1 = faux1.recorded_requests();
+    let first_ctx = msgs_json(&reqs1[0].messages);
+    assert!(first_ctx.contains("[carnot:goal]") && first_ctx.contains("AGENTS_RULE_BODY"));
+    // The empty first reply makes the harness push its own nudge as a user-role message.
+    assert!(msgs_json(&reqs1[1].messages).contains("no visible text"));
+
+    let faux2 = Arc::new(FauxProvider::new(vec![ScriptedTurn::text(
+        "## 1. Exact Constraints & Edge Cases\n- none\n## 6. Immediate Next Step\nContinue.",
+    )]));
+    let agent2 = CarnotBuilder::new(dir.clone())
+        .config(cfg)
+        .resume_session(sdir.join(format!("{sid}.jsonl")))
+        .provider(Arc::clone(&faux2) as Arc<dyn carnot::Provider>)
+        .build()
+        .expect("build2");
+    agent2.compact_now().await.expect("compact_now");
+
+    let summary = agent2
+        .active_messages()
+        .await
+        .first()
+        .map(|m| m.text_concat())
+        .unwrap_or_default();
+    let anchor = summary
+        .split("[carnot:anchored-objective]")
+        .nth(1)
+        .and_then(|rest| rest.split("\n[carnot:").next())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    assert_eq!(
+        anchor, "OBJECTIVE_ALPHA: fix the parser without touching tests",
+        "resumed anchor must be the user's prompt only; summary was:\n{summary}"
+    );
+    assert!(
+        !summary.contains("[carnot:user-followups]"),
+        "harness nudge must not be pinned as a user follow-up; summary was:\n{summary}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "ext-subagent")]
 #[tokio::test]
 async fn e2e_subagent_inherits_policy_guard_and_cannot_bypass() {
