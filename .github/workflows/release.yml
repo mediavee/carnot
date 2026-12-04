@@ -38,15 +38,19 @@ jobs:
             echo "Tag version (${TAG_VER}) does not match Cargo.toml (${CARGO_VER})" >&2
             exit 1
           fi
-      - name: Check formatting, minimal builds, clippy & rustdoc
+      - name: Check formatting, minimal builds, clippy, rustdoc & catalog
         run: |
           cargo fmt --all -- --check
           cargo check -p carnot-tools --no-default-features
           cargo check -p carnot-cli --no-default-features
+          cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy --workspace --all-targets --all-features -- -D warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --lib
+          python3 scripts/validate_catalog.py
       - name: Run full workspace test suite
-        run: cargo test --workspace --all-features --quiet
+        run: |
+          cargo test --workspace --quiet
+          cargo test --workspace --all-features --quiet
 
   verify-windows:
     name: Verify Windows compile
@@ -112,6 +116,11 @@ jobs:
             cross_arm64: true
             musl: false
             native_test: false
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            cross_arm64: false
+            musl: true
+            native_test: true
           - os: macos-latest
             target: aarch64-apple-darwin
             cross_arm64: false
@@ -143,6 +152,7 @@ jobs:
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
@@ -151,7 +161,7 @@ jobs:
             VER="${{ github.event.inputs.version || '0.1.0-dryrun' }}"
           fi
           ARCHIVE="carnot-${VER}-${{ matrix.target }}.tar.gz"
-          cargo build --release --target ${{ matrix.target }} --bin carnot
+          cargo build --release --locked --target ${{ matrix.target }} --bin carnot
           mkdir -p staging
           cp "target/${{ matrix.target }}/release/carnot" staging/carnot
           cp LICENSE-MIT LICENSE-APACHE README.md staging/
