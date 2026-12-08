@@ -20,12 +20,16 @@ jobs:
   check:
     name: Format, Clippy & Rustdoc
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Check minimal builds (no tree-sitter / no default CLI features)
@@ -50,10 +54,14 @@ jobs:
   msrv:
     name: MSRV (Rust 1.90)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
       - name: Check workspace under declared MSRV
         run: cargo check --workspace --all-features --locked
 
@@ -61,10 +69,14 @@ jobs:
     # Compile-only gate: Windows has no native OS sandbox backend yet (requires --no-sandbox at runtime).
     name: Windows compile check (no OS sandbox)
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
       - name: Check workspace on Windows
         run: cargo check --workspace --all-features --locked
 
@@ -75,10 +87,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
       - name: Run workspace test suite (default features)
         run: cargo test --workspace
       - name: Run workspace test suite (all features)
