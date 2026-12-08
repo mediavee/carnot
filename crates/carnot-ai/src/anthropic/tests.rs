@@ -401,6 +401,62 @@ fn ephemeral_tail_notes_never_capture_cache_breakpoints_on_turn1_or_multiturn() 
 }
 
 #[test]
+fn ephemeral_tail_notes_join_a_trailing_system_turn() {
+    let p = AnthropicProvider::new("test-key".into());
+    let req = ProviderRequest {
+        model: "claude-opus-5-5".into(),
+        static_system_prompt: "STATIC".into(),
+        tools: Vec::new(),
+        prefix_hash: "abc".into(),
+        session_id: "sess-1".into(),
+        messages: vec![
+            Arc::new(Message::user_text("goal")),
+            Arc::new(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "tu_1".into(),
+                    name: "Read".into(),
+                    input: json!({}),
+                    invalid_json: None,
+                    provider_meta: None,
+                    origin: None,
+                }],
+            }),
+            Arc::new(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "tu_1".into(),
+                    content: vec![ToolResultBlock::text("ok")],
+                    is_error: false,
+                }],
+            }),
+            Arc::new(Message::system_note("message queued while the turn ran")),
+        ],
+        checkpoint_index: Some(0),
+        cache_ttl: CacheTtl::Hybrid,
+        effort: ReasoningEffort::High,
+        max_output_tokens: 4096,
+        skip_tail_cache_write: false,
+        native_web: carnot_core::NativeWebConfig::default(),
+        ephemeral_tail_notes: vec!["[ephemeral] unattended turn".into()],
+    };
+    let body = p.build_body(&req);
+    let messages = body["messages"].as_array().expect("messages array");
+    let last = messages.last().expect("last message");
+    assert_eq!(
+        last["role"], "system",
+        "no user turn may follow the system turn"
+    );
+    assert_eq!(
+        last["content"][0]["text"],
+        "message queued while the turn ran"
+    );
+    assert!(last["content"][0].get("cache_control").is_some());
+    assert_eq!(last["content"][1]["text"], "[ephemeral] unattended turn");
+    assert!(last["content"][1].get("cache_control").is_none());
+}
+
+#[test]
 fn unanswered_server_tool_use_is_not_replayed() {
     let p = AnthropicProvider::new("test-key".into());
     let origin = Some(carnot_core::ContentOrigin {
