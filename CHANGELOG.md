@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.1.5] - 2026-12-09
+
+### Fixes
+- Anthropic: a system note queued while a turn ran (a message that arrived mid-turn) could end the request, and the unattended-run tail notes then followed it as a new user turn; the API refused the request with HTTP 400 (`role 'system' must precede an 'assistant' message or end the array`). The notes now join the trailing system turn.
+
 ## [0.1.4] - 2026-12-01
 
 ### Features
