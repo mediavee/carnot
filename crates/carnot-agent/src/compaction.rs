@@ -731,16 +731,20 @@ pub(crate) async fn execute_compaction(
         .map(|m| clip_anchor_text(&m.text_concat(), 1_600));
     // When semantic LLM synthesis is unavailable (EmergencyOverflow or provider error), carry
     // forward any prior `[carnot:task-handoff]` before the old compaction summary is evicted.
+    // Anchor on the LAST newline-delimited header so user quotes inside earlier Tier-0 anchors
+    // can never mask the real harness handoff section.
     let prior_handoff = if semantic_handoff.is_none() {
         compaction_summary_index(s.active_messages()).and_then(|idx| {
             let txt = s.active_messages()[idx].text_concat();
-            extract_carnot_section(&txt, "[carnot:task-handoff]")
-                .map(|body| {
-                    body.strip_prefix(HANDOFF_PROVENANCE_LINE)
-                        .map_or(body, str::trim_start)
-                })
-                .filter(|body| !body.is_empty())
-                .map(|body| clip_anchor_text(body, 6_000))
+            let marker = "\n[carnot:task-handoff]\n";
+            let start = txt.rfind(marker)? + marker.len();
+            let rest = &txt[start..];
+            let end = rest.find("\n[carnot:").unwrap_or(rest.len());
+            let body = rest[..end].trim();
+            let body = body
+                .strip_prefix(HANDOFF_PROVENANCE_LINE)
+                .map_or(body, str::trim_start);
+            (!body.is_empty()).then(|| clip_anchor_text(body, 6_000))
         })
     } else {
         None

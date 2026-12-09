@@ -1331,6 +1331,7 @@ fn is_self_contained_read_result(text: &str) -> bool {
         && !trimmed.starts_with(PRUNED_PREFIX)
         && !text.contains("\n[truncated: showing lines ")
         && !text.contains("[... directory outline truncated ...]")
+        && !text.contains(" [... line truncated;")
 }
 
 fn is_compaction_summary_msg(msg: &Message) -> bool {

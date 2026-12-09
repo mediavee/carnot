@@ -83,15 +83,16 @@ impl Agent {
             &loaded.static_system_prompt,
             &live_wire_tools,
         ) {
-            let drifted = match loaded.wire_prefix_hash.as_deref() {
+            let prefix_changed = match loaded.wire_prefix_hash.as_deref() {
                 Some(saved_wire) => saved_wire != live_wire_hash,
-                None => {
-                    live_tools_hash != loaded.prefix_hash
-                        || (!loaded.active_messages().is_empty()
-                            && (self.config.native_web.search || self.config.native_web.fetch))
-                }
+                None => live_tools_hash != loaded.prefix_hash,
             };
-            if drifted {
+            let legacy_untracked_thinking = loaded.wire_prefix_hash.is_none()
+                && loaded
+                    .active_messages()
+                    .iter()
+                    .any(|m| m.has_signed_thinking());
+            if prefix_changed || legacy_untracked_thinking {
                 let old_hash = loaded.prefix_hash.clone();
                 if loaded
                     .record_prefix_drift(&live_tools_hash, &live_wire_hash)
@@ -100,13 +101,15 @@ impl Agent {
                     loaded.prefix_hash.clone_from(&live_tools_hash);
                     loaded.strip_active_thinking();
                 }
-                self.events.push(AgentEvent::PrefixAudit {
-                    prefix_hash: live_tools_hash,
-                    stable: false,
-                    note: Some(format!(
-                        "session loaded with a different tool set or native_web config than saved header ({old_hash}); provider prompt cache will cold-start"
-                    )),
-                });
+                if prefix_changed {
+                    self.events.push(AgentEvent::PrefixAudit {
+                        prefix_hash: live_tools_hash,
+                        stable: false,
+                        note: Some(format!(
+                            "session loaded with a different tool set or native_web config than saved header ({old_hash}); provider prompt cache will cold-start"
+                        )),
+                    });
+                }
             }
         }
         let sid = loaded.session_id.clone();

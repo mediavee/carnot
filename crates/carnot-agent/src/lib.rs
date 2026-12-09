@@ -383,15 +383,19 @@ impl Agent {
             &session.static_system_prompt,
             &live_wire_tools,
         ) {
-            let drifted = match session.wire_prefix_hash.as_deref() {
+            let prefix_changed = match session.wire_prefix_hash.as_deref() {
                 Some(saved_wire) => saved_wire != live_wire_hash,
-                None => {
-                    live_tools_hash != session.prefix_hash
-                        || (!session.active_messages().is_empty()
-                            && (config.native_web.search || config.native_web.fetch))
-                }
+                None => live_tools_hash != session.prefix_hash,
             };
-            if drifted {
+            // Legacy JSONL headers written before `wire_prefix_hash` existed cannot prove whether
+            // provider-native web tools were enabled when old signed thinking blocks were created;
+            // strip unknown-origin signed thinking once and record the current wire prefix hash.
+            let legacy_untracked_thinking = session.wire_prefix_hash.is_none()
+                && session
+                    .active_messages()
+                    .iter()
+                    .any(|m| m.has_signed_thinking());
+            if prefix_changed || legacy_untracked_thinking {
                 let old_hash = session.prefix_hash.clone();
                 if session
                     .record_prefix_drift(&live_tools_hash, &live_wire_hash)
@@ -400,13 +404,15 @@ impl Agent {
                     session.prefix_hash.clone_from(&live_tools_hash);
                     session.strip_active_thinking();
                 }
-                events.push(AgentEvent::PrefixAudit {
-                    prefix_hash: live_tools_hash,
-                    stable: false,
-                    note: Some(format!(
-                        "session resumed with a different tool set or native_web config than saved header ({old_hash}); provider prompt cache will cold-start"
-                    )),
-                });
+                if prefix_changed {
+                    events.push(AgentEvent::PrefixAudit {
+                        prefix_hash: live_tools_hash,
+                        stable: false,
+                        note: Some(format!(
+                            "session resumed with a different tool set or native_web config than saved header ({old_hash}); provider prompt cache will cold-start"
+                        )),
+                    });
+                }
             }
         }
 
