@@ -39,6 +39,10 @@ pub enum SessionEntry {
         static_system_prompt: String,
         tools: Vec<ToolSpec>,
         prefix_hash: String,
+        /// BLAKE3 hash of `(static_system_prompt, tools, native_web)` matching the wire static
+        /// prefix so `--resume` / `session/load` detects native-web changes as well as tool changes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wire_prefix_hash: Option<String>,
     },
     Message {
         id: String,
@@ -164,6 +168,26 @@ pub fn compute_static_prefix_hash(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// Computes the deterministic BLAKE3 hash of the full wire static prefix
+/// (`static_system_prompt`, `tools`, `native_web`) used for runtime and resume drift detection.
+pub fn compute_wire_prefix_hash(
+    static_system_prompt: &str,
+    wire_tools: &[ToolSpec],
+    native_web: &carnot_core::NativeWebConfig,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(static_system_prompt.as_bytes());
+    h.update(&[0u8]);
+    if let Ok(tb) = serde_json::to_vec(wire_tools) {
+        h.update(&tb);
+    }
+    h.update(&[0u8]);
+    if let Ok(nb) = serde_json::to_vec(native_web) {
+        h.update(&nb);
+    }
+    h.finalize().to_hex().to_string()
+}
+
 /// A fresh session entry id: a `UUIDv7`, so ids sort by the millisecond they were made.
 pub fn new_entry_id() -> String {
     uuid::Uuid::now_v7().to_string()
@@ -228,6 +252,7 @@ pub struct SessionStore {
     pub static_system_prompt: String,
     pub tools: Vec<ToolSpec>,
     pub prefix_hash: String,
+    pub wire_prefix_hash: Option<String>,
     entries: Vec<SessionEntry>,
     active_messages: Vec<Arc<Message>>,
     checkpoint_index: Option<usize>,
@@ -274,6 +299,26 @@ impl SessionStore {
             static_system_prompt,
             tools,
             None,
+            None,
+        )
+    }
+
+    pub fn create_with_wire_prefix(
+        session_dir: Option<&Path>,
+        workspace_root: Option<PathBuf>,
+        model: String,
+        static_system_prompt: String,
+        tools: Vec<ToolSpec>,
+        wire_prefix_hash: String,
+    ) -> Result<Self> {
+        Self::create_with_workspace_and_cache_key(
+            session_dir,
+            workspace_root,
+            model,
+            static_system_prompt,
+            tools,
+            None,
+            Some(wire_prefix_hash),
         )
     }
 
@@ -284,6 +329,7 @@ impl SessionStore {
         static_system_prompt: String,
         tools: Vec<ToolSpec>,
         inherited_cache_key_id: Option<String>,
+        wire_prefix_hash: Option<String>,
     ) -> Result<Self> {
         let session_id = uuid::Uuid::now_v7().to_string();
         let cache_key_id = inherited_cache_key_id.unwrap_or_else(|| session_id.clone());
@@ -309,6 +355,7 @@ impl SessionStore {
             static_system_prompt: static_system_prompt.clone(),
             tools: tools.clone(),
             prefix_hash: prefix_hash.clone(),
+            wire_prefix_hash: wire_prefix_hash.clone(),
             entries: Vec::new(),
             active_messages: Vec::new(),
             checkpoint_index: None,
@@ -334,6 +381,7 @@ impl SessionStore {
                 static_system_prompt,
                 tools,
                 prefix_hash,
+                wire_prefix_hash,
             },
             true,
         )?;
@@ -415,6 +463,7 @@ impl SessionStore {
             static_system_prompt,
             tools,
             prefix_hash,
+            wire_prefix_hash,
             ..
         }) = entries.first().cloned()
         else {
@@ -442,6 +491,7 @@ impl SessionStore {
             static_system_prompt,
             tools,
             prefix_hash,
+            wire_prefix_hash,
             entries: Vec::new(),
             active_messages: Vec::new(),
             checkpoint_index: None,
@@ -482,7 +532,7 @@ impl SessionStore {
     ///
     /// The original session file on disk is NEVER modified.
     pub fn fork(&self, session_dir: Option<&Path>) -> Result<Self> {
-        Self::from_forked_snapshot_with_cache_key(
+        Self::from_forked_snapshot_with_wire_prefix(
             session_dir,
             self.workspace_root.clone(),
             self.model.clone(),
@@ -491,6 +541,7 @@ impl SessionStore {
             &self.active_messages,
             self.checkpoint_index,
             Some(self.cache_key_id.clone()),
+            self.wire_prefix_hash.clone(),
         )
     }
 
@@ -505,7 +556,7 @@ impl SessionStore {
         snapshot_messages: &[Arc<Message>],
         checkpoint_index: Option<usize>,
     ) -> Result<Self> {
-        Self::from_forked_snapshot_with_cache_key(
+        Self::from_forked_snapshot_with_wire_prefix(
             session_dir,
             workspace_root,
             model,
@@ -513,6 +564,7 @@ impl SessionStore {
             tools,
             snapshot_messages,
             checkpoint_index,
+            None,
             None,
         )
     }
@@ -534,6 +586,35 @@ impl SessionStore {
         checkpoint_index: Option<usize>,
         inherited_cache_key_id: Option<String>,
     ) -> Result<Self> {
+        Self::from_forked_snapshot_with_wire_prefix(
+            session_dir,
+            workspace_root,
+            model,
+            static_system_prompt,
+            tools,
+            snapshot_messages,
+            checkpoint_index,
+            inherited_cache_key_id,
+            None,
+        )
+    }
+
+    /// Builds a forked `SessionStore` preserving both `cache_key_id` and `wire_prefix_hash`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forked session constructor forwards explicit snapshot fields aligned with from_forked_snapshot_with_cache_key"
+    )]
+    pub fn from_forked_snapshot_with_wire_prefix(
+        session_dir: Option<&Path>,
+        workspace_root: Option<PathBuf>,
+        model: String,
+        static_system_prompt: String,
+        tools: Vec<ToolSpec>,
+        snapshot_messages: &[Arc<Message>],
+        checkpoint_index: Option<usize>,
+        inherited_cache_key_id: Option<String>,
+        wire_prefix_hash: Option<String>,
+    ) -> Result<Self> {
         let mut store = Self::create_with_workspace_and_cache_key(
             session_dir,
             workspace_root,
@@ -541,6 +622,7 @@ impl SessionStore {
             static_system_prompt,
             tools,
             inherited_cache_key_id,
+            wire_prefix_hash,
         )?;
         let sanitized = Self::sanitize_fork_messages(snapshot_messages);
         let persist = store.writer.is_some();
@@ -903,9 +985,29 @@ impl SessionStore {
         self.token_calibration
     }
 
-    /// Strips thinking blocks from the in-memory active history (leaving the JSONL log lossless).
-    /// Used when resuming a session whose static prefix changed so signed thinking blocks bound
-    /// to the old prefix never trigger HTTP 400 on Anthropic 5.x models.
+    /// Persists a static-prefix transition into the JSONL log and strips thinking blocks from all
+    /// prior active assistant messages in place (leaving message indices and raw JSONL entries
+    /// intact). Replaying the log later restores the updated prefix hashes and stripped state even
+    /// if the caller switches back to an earlier tool/web configuration.
+    pub fn record_prefix_drift(
+        &mut self,
+        new_prefix_hash: &str,
+        new_wire_prefix_hash: &str,
+    ) -> Result<()> {
+        let entry = SessionEntry::Custom {
+            id: new_entry_id(),
+            kind: PREFIX_DRIFT_CUSTOM_KIND.into(),
+            data: serde_json::json!({
+                "prefix_hash": new_prefix_hash,
+                "wire_prefix_hash": new_wire_prefix_hash,
+            }),
+            timestamp_unix_ms: now_unix_ms(),
+        };
+        self.append_entry(entry, true)
+    }
+
+    /// Strips thinking blocks from the in-memory active history in place (never shifting message
+    /// indices; wire adapters omit empty assistant messages).
     pub fn strip_active_thinking(&mut self) {
         if self.strip_thinking_from(0) {
             self.recompute_active_messages_est_tokens();
@@ -916,27 +1018,11 @@ impl SessionStore {
 
     fn strip_thinking_from(&mut self, start: usize) -> bool {
         let mut changed = false;
-        let mut i = start;
-        while i < self.active_messages.len() {
-            if self.active_messages[i].role == Role::Assistant
-                && self.active_messages[i].has_signed_thinking()
-            {
+        for slot in self.active_messages.iter_mut().skip(start) {
+            if slot.role == Role::Assistant && slot.has_signed_thinking() {
                 changed = true;
-                let stripped = self.active_messages[i].without_thinking();
-                if stripped.content.is_empty() {
-                    self.active_messages.remove(i);
-                    if let Some(cp) = self.checkpoint_index {
-                        if i < cp {
-                            self.checkpoint_index = Some(cp - 1);
-                        } else if i == cp {
-                            self.checkpoint_index = cp.checked_sub(1);
-                        }
-                    }
-                    continue;
-                }
-                self.active_messages[i] = Arc::new(stripped);
+                *slot = Arc::new(slot.without_thinking());
             }
-            i += 1;
         }
         changed
     }
@@ -1202,9 +1288,28 @@ impl SessionStore {
                 self.prev_calib_sample = None;
             }
             SessionEntry::Custom {
-                timestamp_unix_ms, ..
+                kind,
+                data,
+                timestamp_unix_ms,
+                ..
             } => {
                 self.last_activity_unix_ms = Some(*timestamp_unix_ms);
+                if kind == PREFIX_DRIFT_CUSTOM_KIND {
+                    if let Some(ph) = data.get("prefix_hash").and_then(serde_json::Value::as_str) {
+                        self.prefix_hash = ph.to_string();
+                    }
+                    if let Some(wph) = data
+                        .get("wire_prefix_hash")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        self.wire_prefix_hash = Some(wph.to_string());
+                    }
+                    if self.strip_thinking_from(0) {
+                        self.recompute_active_messages_est_tokens();
+                        self.last_usage_anchor = None;
+                        self.prev_calib_sample = None;
+                    }
+                }
             }
         }
     }
@@ -1212,6 +1317,21 @@ impl SessionStore {
 
 const FOLDED_READ_PREFIX: &str = "[folded superseded Read ";
 const PRUNED_PREFIX: &str = "[pruned cold tool_result:";
+const PREFIX_DRIFT_CUSTOM_KIND: &str = "carnot:prefix_drift";
+
+/// True when a `Read` tool result contains self-contained file text rather than an unchanged
+/// stub, a relative unified diff, a structural outline, a folded/pruned placeholder, or a
+/// truncated partial window.
+fn is_self_contained_read_result(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    !trimmed.starts_with("[unchanged:")
+        && !trimmed.starts_with("[changed since previous read")
+        && !trimmed.starts_with("[outline:")
+        && !trimmed.starts_with(FOLDED_READ_PREFIX)
+        && !trimmed.starts_with(PRUNED_PREFIX)
+        && !text.contains("\n[truncated: showing lines ")
+        && !text.contains("[... directory outline truncated ...]")
+}
 
 fn is_compaction_summary_msg(msg: &Message) -> bool {
     msg.role == Role::User
@@ -1232,10 +1352,10 @@ fn tool_file_path(input: &serde_json::Value) -> Option<&str> {
 }
 
 /// Maps the `tool_use_id` of every `Read` whose content a later succeeded call makes stale to its
-/// path: a later succeeded `Edit`/`Write` of the file, a later succeeded full read, or a later
-/// succeeded read of the same range/symbol/outline.
+/// path: a later succeeded `Edit`/`Write` of the file, a later succeeded self-contained full read,
+/// or a later succeeded self-contained read of the same range/symbol/outline.
 fn superseded_read_results(messages: &[Arc<Message>]) -> HashMap<String, String> {
-    let mut succeeded_ids: HashSet<&str> = HashSet::new();
+    let mut succeeded_results: HashMap<&str, String> = HashMap::new();
     for msg in messages {
         if msg.role != Role::User {
             continue;
@@ -1243,11 +1363,20 @@ fn superseded_read_results(messages: &[Arc<Message>]) -> HashMap<String, String>
         for block in &msg.content {
             if let carnot_core::ContentBlock::ToolResult {
                 tool_use_id,
+                content,
                 is_error: false,
-                ..
             } = block
             {
-                succeeded_ids.insert(tool_use_id.as_str());
+                let mut text = String::new();
+                for tb in content {
+                    if let carnot_core::ToolResultBlock::Text { text: t } = tb {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(t);
+                    }
+                }
+                succeeded_results.insert(tool_use_id.as_str(), text);
             }
         }
     }
@@ -1267,9 +1396,9 @@ fn superseded_read_results(messages: &[Arc<Message>]) -> HashMap<String, String>
             else {
                 continue;
             };
-            if !succeeded_ids.contains(id.as_str()) {
+            let Some(result_text) = succeeded_results.get(id.as_str()) else {
                 continue;
-            }
+            };
             let Some(path) = tool_file_path(input) else {
                 continue;
             };
@@ -1303,10 +1432,14 @@ fn superseded_read_results(messages: &[Arc<Message>]) -> HashMap<String, String>
                     {
                         superseded.insert(id.clone(), path.to_string());
                     }
-                    if is_full_read {
-                        fully_read_later.insert(path);
+                    // Unchanged stubs, relative diffs, outlines, and truncated reads do not
+                    // replace the file text of an earlier Read.
+                    if is_self_contained_read_result(result_text) {
+                        if is_full_read {
+                            fully_read_later.insert(path);
+                        }
+                        ranges_read_later.insert((path, range));
                     }
-                    ranges_read_later.insert((path, range));
                 }
                 _ => {}
             }
@@ -2199,6 +2332,151 @@ mod tests {
             assert!(summaries[0].text_concat().contains("second"));
             assert!(msgs[0].text_concat().starts_with("[workspace-facts]"));
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn superseded_read_never_folds_when_later_read_is_unchanged_diff_or_truncated() {
+        let mut s =
+            SessionStore::create(None, "m".into(), "STATIC".into(), vec![]).expect("create");
+        s.push_message(Message::user_text("goal")).expect("goal");
+        // Original full reads for three distinct files.
+        for (id, file) in [("r_a", "a.rs"), ("r_b", "b.rs"), ("r_c", "c.rs")] {
+            s.push_message(tool_call(
+                id,
+                "Read",
+                serde_json::json!({"file_path": file}),
+            ))
+            .expect("call");
+            s.push_message(tool_reply(
+                id,
+                format!("full contents of {file}\n").repeat(30),
+            ))
+            .expect("res");
+        }
+        // Later non-self-contained reads: unchanged stub, unified diff, and truncated slice.
+        s.push_message(tool_call(
+            "r_a2",
+            "Read",
+            serde_json::json!({"file_path": "a.rs"}),
+        ))
+        .expect("call");
+        s.push_message(tool_reply(
+            "r_a2",
+            "[unchanged: a.rs lines 1-30 identical to previous read]".into(),
+        ))
+        .expect("res");
+        s.push_message(tool_call(
+            "r_b2",
+            "Read",
+            serde_json::json!({"file_path": "b.rs"}),
+        ))
+        .expect("call");
+        s.push_message(tool_reply(
+            "r_b2",
+            "[changed since previous read — unified diff for b.rs lines 1-30]\n@@ -1 +1 @@".into(),
+        ))
+        .expect("res");
+        s.push_message(tool_call(
+            "r_c2",
+            "Read",
+            serde_json::json!({"file_path": "c.rs"}),
+        ))
+        .expect("call");
+        s.push_message(tool_reply(
+            "r_c2",
+            "1\thead\n[truncated: showing lines 1-1 of 500; pass offset=2 to read further]".into(),
+        ))
+        .expect("res");
+        s.push_message(Message::assistant_text("tail 1"))
+            .expect("t1");
+        s.push_message(Message::assistant_text("tail 2"))
+            .expect("t2");
+
+        let reclaimed = s.prune_cold_tool_results(2, 100_000, 1).expect("prune");
+        assert_eq!(
+            reclaimed, 0,
+            "stub/diff/truncated reads must never fold the original full read"
+        );
+        assert!(result_text(&s.active_messages()[2]).starts_with("full contents of a.rs"));
+        assert!(result_text(&s.active_messages()[4]).starts_with("full contents of b.rs"));
+        assert!(result_text(&s.active_messages()[6]).starts_with("full contents of c.rs"));
+    }
+
+    #[test]
+    fn prefix_drift_persists_thinking_strip_without_shifting_checkpoint_indices() {
+        let dir = std::env::temp_dir().join(format!("carnot-drift-idx-{}", uuid::Uuid::new_v4()));
+        let mut s = SessionStore::create_with_wire_prefix(
+            Some(&dir),
+            None,
+            "m".into(),
+            "STATIC".into(),
+            vec![],
+            "wire-h1".into(),
+        )
+        .expect("create");
+        let path = s.path.clone().expect("path");
+        s.push_message(Message::user_text("u0")).expect("u0");
+        // Thinking-only assistant message (becomes empty after strip).
+        s.push_message(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Thinking {
+                thinking: "only thinking".into(),
+                signature: Some("sig-h1".into()),
+                origin: None,
+            }],
+        })
+        .expect("a0");
+        s.push_message(Message::user_text("u1")).expect("u1");
+        let cp = s.mark_checkpoint("after-u1").expect("cp");
+        assert_eq!(cp, Some(2));
+
+        // Transition H1 -> H2: thinking is stripped in place without shifting index 2.
+        s.record_prefix_drift("tools-h2", "wire-h2")
+            .expect("drift h2");
+        assert_eq!(s.active_messages().len(), 3);
+        assert_eq!(s.checkpoint_index(), Some(2));
+        assert!(s.active_messages().iter().all(|m| !m.has_signed_thinking()));
+
+        // New message under H2 carries a signature bound to H2, followed by a checkpoint at index 3.
+        s.push_message(Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: "h2 thought".into(),
+                    signature: Some("sig-h2".into()),
+                    origin: None,
+                },
+                ContentBlock::Text {
+                    text: "reply h2".into(),
+                },
+            ],
+        })
+        .expect("a1");
+        assert_eq!(s.mark_checkpoint("after-h2").expect("cp2"), Some(3));
+
+        // Reload from JSONL: H1 signature stays stripped, H2 signature is active, checkpoint is 3.
+        let mut reloaded = SessionStore::load(&path).expect("reload");
+        assert_eq!(reloaded.wire_prefix_hash.as_deref(), Some("wire-h2"));
+        assert_eq!(reloaded.active_messages().len(), 4);
+        assert_eq!(reloaded.checkpoint_index(), Some(3));
+        assert!(!reloaded.active_messages()[1].has_signed_thinking());
+        assert!(reloaded.active_messages()[3].has_signed_thinking());
+
+        // Switching back H2 -> H1 records drift and strips the intermediate H2 signature too.
+        reloaded
+            .record_prefix_drift("tools-h1", "wire-h1")
+            .expect("drift back");
+        let final_reload = SessionStore::load(&path).expect("reload2");
+        assert_eq!(final_reload.wire_prefix_hash.as_deref(), Some("wire-h1"));
+        assert_eq!(final_reload.active_messages().len(), 4);
+        assert_eq!(final_reload.checkpoint_index(), Some(3));
+        assert!(
+            final_reload
+                .active_messages()
+                .iter()
+                .all(|m| !m.has_signed_thinking())
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

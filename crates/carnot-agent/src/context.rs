@@ -111,17 +111,7 @@ pub(crate) fn compute_wire_static_hash(
     wire_tools: &[ToolSpec],
     native_web: &NativeWebConfig,
 ) -> String {
-    let mut h = blake3::Hasher::new();
-    h.update(static_system_prompt.as_bytes());
-    h.update(&[0u8]);
-    if let Ok(tb) = serde_json::to_vec(wire_tools) {
-        h.update(&tb);
-    }
-    h.update(&[0u8]);
-    if let Ok(nb) = serde_json::to_vec(native_web) {
-        h.update(&nb);
-    }
-    h.finalize().to_hex().to_string()
+    carnot_session::compute_wire_prefix_hash(static_system_prompt, wire_tools, native_web)
 }
 
 pub(crate) fn compute_messages_prefix_hash(messages: &[Arc<Message>]) -> String {

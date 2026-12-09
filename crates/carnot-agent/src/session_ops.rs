@@ -74,20 +74,40 @@ impl Agent {
             .supports_native_tool_search();
         let live_wire_tools =
             tool_search::effective_tools_for_provider(&self.tools.specs(), supports_native_ts);
-        if let Ok(live_hash) = carnot_session::compute_static_prefix_hash(
+        let live_wire_hash = carnot_session::compute_wire_prefix_hash(
             &loaded.static_system_prompt,
             &live_wire_tools,
-        ) && live_hash != loaded.prefix_hash
-        {
-            let old_hash = std::mem::replace(&mut loaded.prefix_hash, live_hash.clone());
-            loaded.strip_active_thinking();
-            self.events.push(AgentEvent::PrefixAudit {
-                prefix_hash: live_hash,
-                stable: false,
-                note: Some(format!(
-                    "session loaded with a different tool set than saved header ({old_hash}); provider prompt cache will cold-start"
-                )),
-            });
+            &self.config.native_web,
+        );
+        if let Ok(live_tools_hash) = carnot_session::compute_static_prefix_hash(
+            &loaded.static_system_prompt,
+            &live_wire_tools,
+        ) {
+            let drifted = match loaded.wire_prefix_hash.as_deref() {
+                Some(saved_wire) => saved_wire != live_wire_hash,
+                None => {
+                    live_tools_hash != loaded.prefix_hash
+                        || (!loaded.active_messages().is_empty()
+                            && (self.config.native_web.search || self.config.native_web.fetch))
+                }
+            };
+            if drifted {
+                let old_hash = loaded.prefix_hash.clone();
+                if loaded
+                    .record_prefix_drift(&live_tools_hash, &live_wire_hash)
+                    .is_err()
+                {
+                    loaded.prefix_hash.clone_from(&live_tools_hash);
+                    loaded.strip_active_thinking();
+                }
+                self.events.push(AgentEvent::PrefixAudit {
+                    prefix_hash: live_tools_hash,
+                    stable: false,
+                    note: Some(format!(
+                        "session loaded with a different tool set or native_web config than saved header ({old_hash}); provider prompt cache will cold-start"
+                    )),
+                });
+            }
         }
         let sid = loaded.session_id.clone();
         let has_msgs = !loaded.active_messages().is_empty();

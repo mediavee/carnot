@@ -272,6 +272,10 @@ impl OpenAiProvider {
                         })
                         .collect();
 
+                    if txt.is_empty() && reasoning_txt.is_empty() && tool_calls.is_empty() {
+                        msg_end_wire_idx.push(None);
+                        continue;
+                    }
                     let empty_content = if compat
                         .empty_assistant_content_as_empty_string
                         .unwrap_or(false)

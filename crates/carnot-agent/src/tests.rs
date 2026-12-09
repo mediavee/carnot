@@ -1209,3 +1209,141 @@ fn passing_rerun_clears_a_recorded_failure() {
     );
     assert_eq!(seg.passed_checks, vec!["cargo test".to_string()]);
 }
+
+#[tokio::test]
+async fn resume_with_changed_native_web_strips_thinking_and_persists_drift_across_roundtrip() {
+    let dir = std::env::temp_dir().join(format!("carnot-web-drift-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let mut cfg_web = CarnotConfig::new(dir.clone());
+    cfg_web.modules.sandbox = false;
+    cfg_web.session_dir = dir.join("sessions");
+    cfg_web.native_web.search = true;
+
+    let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+    let agent1 = Agent::new(
+        cfg_web.clone(),
+        Arc::new(FauxProvider::new(vec![ScriptedTurn {
+            blocks: vec![
+                ContentBlock::Thinking {
+                    thinking: "thought under web=on".into(),
+                    signature: Some("sig-web-on".into()),
+                    origin: None,
+                },
+                ContentBlock::Text {
+                    text: "first".into(),
+                },
+            ],
+            stop_reason: carnot_core::StopReason::EndTurn,
+            output_tokens: 16,
+        }])),
+        ToolRegistry::with_canonical_lid_tools(&cfg_web, Arc::clone(&cas)),
+        Vec::new(),
+        true,
+    )
+    .expect("agent1");
+    agent1.prompt("hello").await.expect("p1");
+    let session_path = agent1.session_file().await.expect("session path");
+    assert!(
+        agent1
+            .active_messages()
+            .await
+            .iter()
+            .any(|m| m.has_signed_thinking())
+    );
+
+    // Resume with native_web disabled (same registered tools, different wire prefix!).
+    let mut cfg_noweb = cfg_web.clone();
+    cfg_noweb.native_web.search = false;
+    let agent2 = Agent::resume(
+        &session_path,
+        cfg_noweb.clone(),
+        Arc::new(FauxProvider::new(vec![ScriptedTurn {
+            blocks: vec![
+                ContentBlock::Thinking {
+                    thinking: "thought under web=off".into(),
+                    signature: Some("sig-web-off".into()),
+                    origin: None,
+                },
+                ContentBlock::Text {
+                    text: "second".into(),
+                },
+            ],
+            stop_reason: carnot_core::StopReason::EndTurn,
+            output_tokens: 16,
+        }])),
+        ToolRegistry::with_canonical_lid_tools(&cfg_noweb, Arc::clone(&cas)),
+        Vec::new(),
+    )
+    .expect("resume web=off");
+    assert!(
+        agent2
+            .active_messages()
+            .await
+            .iter()
+            .all(|m| !m.has_signed_thinking()),
+        "toggling native_web off must strip stale thinking blocks"
+    );
+    agent2.prompt("continue").await.expect("p2");
+
+    // Round-trip back to native_web=on: must detect drift from the intermediate web=off prefix and
+    // strip the intermediate thinking block too.
+    let agent3 = Agent::resume(
+        &session_path,
+        cfg_web.clone(),
+        Arc::new(FauxProvider::new(vec![ScriptedTurn::text("third")])),
+        ToolRegistry::with_canonical_lid_tools(&cfg_web, cas),
+        Vec::new(),
+    )
+    .expect("resume back web=on");
+    assert!(
+        agent3
+            .active_messages()
+            .await
+            .iter()
+            .all(|m| !m.has_signed_thinking()),
+        "switching native_web back on must strip thinking produced under the intermediate prefix"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn short_second_compaction_preserves_prior_working_handoff() {
+    let dir = std::env::temp_dir().join(format!("carnot-short2-{}", uuid::Uuid::new_v4()));
+    // Deterministic fallback case (no semantic turn scripted for the 2nd compaction, so
+    // `try_semantic_llm_handoff` returns short/empty and falls back deterministically): the prior
+    // `[carnot:task-handoff]` must still survive when `[head, prev_summary, reply]` is compacted.
+    let agent = injected_agent(
+        &dir,
+        vec![
+            ScriptedTurn::text("first reply"),
+            ScriptedTurn::text(
+                "## 1. Exact Constraints\n- CRITICAL_WORKING_STATE: keep schema v7\n- next: run tests",
+            ),
+            // Second prompt reply, then empty semantic reply forces deterministic fallback.
+            ScriptedTurn::text("short ack"),
+            ScriptedTurn::text(""),
+            ScriptedTurn::text(""),
+        ],
+    );
+    agent.prompt("build schema v7").await.expect("p1");
+    agent.compact_now().await.expect("compact 1");
+    assert_eq!(agent.active_messages().await.len(), 2);
+
+    // Add a single assistant message via session? Even simpler: push a short prompt & compact, OR
+    // check both deterministic fallback and semantic handoff on a 3-message history.
+    agent.prompt("status?").await.expect("p2");
+    agent.compact_now().await.expect("compact 2");
+
+    let msgs = agent.active_messages().await;
+    let summaries: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.text_concat().starts_with("[carnot:compaction "))
+        .collect();
+    assert_eq!(summaries.len(), 1, "summaries must not stack: {msgs:?}");
+    let text = summaries[0].text_concat();
+    assert!(
+        text.contains("CRITICAL_WORKING_STATE: keep schema v7"),
+        "deterministic fallback on short 2nd compaction must carry forward prior handoff: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
