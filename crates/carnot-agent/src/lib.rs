@@ -366,6 +366,9 @@ impl Agent {
         ) && live_hash != session.prefix_hash
         {
             let old_hash = std::mem::replace(&mut session.prefix_hash, live_hash.clone());
+            // Signed thinking blocks from prior turns are bound to the old static prefix; strip
+            // them from the in-memory view (JSONL stays lossless) so Anthropic 5.x never 400s.
+            session.strip_active_thinking();
             events.push(AgentEvent::PrefixAudit {
                 prefix_hash: live_hash,
                 stable: false,

@@ -890,6 +890,7 @@ def main():
                 "tools_bytes": turn1_a["tools_bytes"] if turn1_a else 0,
                 "static_prefix_bytes": turn1_a["static_prefix_bytes"] if turn1_a else 0,
                 "static_prefix_est_tokens": turn1_a["static_prefix_est_tokens"] if turn1_a else 0,
+                "static_prefix_eager_est_tokens": turn1_a["static_prefix_eager_est_tokens"] if turn1_a else 0,
                 "turn1_total_bytes": turn1_a["turn1_total_bytes"] if turn1_a else 0,
                 "has_cache_control": turn1_a["has_cache_control"] if turn1_a else False,
                 "cross_cwd_prefix_invariant": prefix_invariant,

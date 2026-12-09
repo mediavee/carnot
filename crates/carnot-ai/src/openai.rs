@@ -396,6 +396,10 @@ impl Provider for OpenAiProvider {
         &self.spec.provider_id
     }
 
+    fn uses_explicit_cache_breakpoints(&self, model: &str) -> bool {
+        should_inject_cache_control(&self.spec.effective_compat(model), model)
+    }
+
     fn rolling_cache_ttl_ms(&self, model: &str, ttl: CacheTtl) -> u64 {
         let compat = self.spec.effective_compat(model);
         if compat.supports_prompt_cache_retention.unwrap_or(false)
@@ -863,10 +867,14 @@ fn apply_openai_cache_control(
         used.push(turn1_wire);
     }
 
-    // BP3: stable checkpoint boundary (walk backward if exact checkpoint message has `content: null`,
-    // e.g. an assistant message containing only `tool_calls`, so BP3 is never silently wasted)
+    // BP3: stable checkpoint boundary (walk backward if the checkpoint message emitted no wire
+    // message or has `content: null`, e.g. tool-call-only assistant message, so BP3 is never lost)
     if let Some(cp_idx) = checkpoint_index
-        && let Some(&Some(cp_wire)) = msg_end_wire_idx.get(cp_idx)
+        && !msg_end_wire_idx.is_empty()
+        && let Some(cp_wire) = msg_end_wire_idx[..=cp_idx.min(msg_end_wire_idx.len() - 1)]
+            .iter()
+            .rev()
+            .find_map(|&w| w)
         && cp_wire < messages.len()
         && used.len() < 4
     {
@@ -940,6 +948,7 @@ mod tests {
             tools: Vec::new(),
             prefix_hash: "abcdef0123456789".into(),
             session_id: "sess-1".into(),
+            diagnosis_session_id: None,
             messages: messages.into_iter().map(Arc::new).collect(),
             checkpoint_index: cp,
             cache_ttl: CacheTtl::Hybrid,

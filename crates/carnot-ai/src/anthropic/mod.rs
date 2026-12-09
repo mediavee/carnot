@@ -249,6 +249,14 @@ impl Provider for AnthropicProvider {
         self.thinking_mode(model) == Some("budget")
     }
 
+    fn thinking_binds_prefix(&self, model: &str) -> bool {
+        self.thinking_mode(model).is_some()
+    }
+
+    fn uses_explicit_cache_breakpoints(&self, _model: &str) -> bool {
+        true
+    }
+
     fn stream(
         &self,
         request: ProviderRequest,
@@ -331,7 +339,11 @@ impl Provider for AnthropicProvider {
             let pricing = self.spec.effective_pricing(&request.model);
             let default_ttl = request.cache_ttl;
             let last_msg_id = Arc::clone(&self.last_message_id);
-            let session_id = request.session_id.clone();
+            let diag_session_id = request
+                .diagnosis_session_id
+                .clone()
+                .unwrap_or_else(|| request.session_id.clone());
+            let record_diag_id = !request.skip_tail_cache_write;
             let origin = ContentOrigin::new(API_ID, &self.spec.provider_id, &request.model);
             let stream_hook = self.wire_hook.clone();
             let declared_tools: Vec<String> = if stream_hook.is_some() {
@@ -441,13 +453,14 @@ impl Provider for AnthropicProvider {
                     return;
                 }
 
-                if let Some(mid) = state.message_id
+                if record_diag_id
+                    && let Some(mid) = state.message_id
                     && let Ok(mut g) = last_msg_id.lock()
                 {
-                    if g.len() >= MAX_TRACKED_SESSIONS && !g.contains_key(&session_id) {
+                    if g.len() >= MAX_TRACKED_SESSIONS && !g.contains_key(&diag_session_id) {
                         g.clear();
                     }
-                    g.insert(session_id, mid);
+                    g.insert(diag_session_id, mid);
                 }
                 state.usage.compute_cost(pricing);
                 let content: Vec<ContentBlock> = state

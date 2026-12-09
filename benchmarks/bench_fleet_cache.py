@@ -463,8 +463,9 @@ def extract_prefix_and_messages(body: dict[str, Any], protocol: str) -> tuple[li
 
     static_blocks = []
     tools = body.get("tools", [])
-    if tools:
-        static_blocks.append(json.dumps({"tools": tools}, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    eager_tools = [t for t in tools if not (isinstance(t, dict) and t.get("defer_loading"))] if isinstance(tools, list) else tools
+    if eager_tools:
+        static_blocks.append(json.dumps({"tools": eager_tools}, sort_keys=True, ensure_ascii=False).encode("utf-8"))
     sys_raw = body.get("system", "")
     if isinstance(sys_raw, list):
         for blk in sys_raw:

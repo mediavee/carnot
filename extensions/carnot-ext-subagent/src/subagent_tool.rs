@@ -175,6 +175,7 @@ impl SubagentTool {
             child_cfg.model = parent.current_model().await;
             child_cfg.effort = parent.current_effort().await;
             child_cfg.context_window = parent.current_context_window().await;
+            child_cfg.max_output_tokens = parent.current_max_output_tokens().await;
             parent_cache_ttl = parent.current_cache_ttl().await;
             live_provider = parent.current_provider().await;
         }

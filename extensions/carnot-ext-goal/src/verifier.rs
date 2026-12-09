@@ -298,6 +298,7 @@ pub(crate) async fn run_llm_verifier(
         skip_tail_cache_write: true,
         native_web: NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
+        diagnosis_session_id: None,
     };
 
     let mut rx = provider.stream(req, cancel.clone()).await?;

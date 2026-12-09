@@ -662,6 +662,8 @@ async fn serve_rpc_loop(
                         "cache_hit_rate": met.cache_hit_rate(),
                         "prefix_retention_rate": met.prefix_retention_rate(),
                         "cache_breaks": met.cache_breaks,
+                        "server_cache_shortfalls": met.server_cache_shortfalls,
+                        "uncached_tail_warnings": met.uncached_tail_warnings,
                     }
                 })
             }

@@ -65,7 +65,30 @@ impl Agent {
                 "agent is busy running a prompt; cancel first before loading a session".into(),
             ));
         };
-        let loaded = SessionStore::load(session_path)?;
+        let mut loaded = SessionStore::load(session_path)?;
+        let supports_native_ts = self
+            .runtime
+            .lock()
+            .await
+            .provider
+            .supports_native_tool_search();
+        let live_wire_tools =
+            tool_search::effective_tools_for_provider(&self.tools.specs(), supports_native_ts);
+        if let Ok(live_hash) = carnot_session::compute_static_prefix_hash(
+            &loaded.static_system_prompt,
+            &live_wire_tools,
+        ) && live_hash != loaded.prefix_hash
+        {
+            let old_hash = std::mem::replace(&mut loaded.prefix_hash, live_hash.clone());
+            loaded.strip_active_thinking();
+            self.events.push(AgentEvent::PrefixAudit {
+                prefix_hash: live_hash,
+                stable: false,
+                note: Some(format!(
+                    "session loaded with a different tool set than saved header ({old_hash}); provider prompt cache will cold-start"
+                )),
+            });
+        }
         let sid = loaded.session_id.clone();
         let has_msgs = !loaded.active_messages().is_empty();
         let (hydrated_goal, hydrated_followups) =
@@ -511,6 +534,22 @@ impl Agent {
 
     pub async fn current_context_window(&self) -> u64 {
         self.runtime.lock().await.context_window
+    }
+
+    pub async fn current_max_output_tokens(&self) -> u32 {
+        self.runtime.lock().await.max_output_tokens
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn backdate_last_request_ms(&self, delta_ms: u64) {
+        let mut rt = self.runtime.lock().await;
+        if let Some(last) = rt.last_request_start_ms.as_mut() {
+            *last = last.saturating_sub(delta_ms);
+        }
+        drop(rt);
+        if let Some(fp) = self.last_prefix_state.lock().await.as_mut() {
+            fp.request_start_ms = fp.request_start_ms.saturating_sub(delta_ms);
+        }
     }
 
     pub async fn current_context_tokens(&self) -> u64 {

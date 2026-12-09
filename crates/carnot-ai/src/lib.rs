@@ -80,7 +80,11 @@ pub struct ProviderRequest {
     pub prefix_hash: String,
     /// Stable session identifier used to isolate per-session provider cache keys (`prompt_cache_key`,
     /// `session_id_header`) so concurrent sessions with the same static prefix never collide.
+    /// Forked sessions inherit the parent's cache key here to share its warm prompt cache.
     pub session_id: String,
+    /// Unique per-session identity for provider-side diagnostics (e.g. Anthropic
+    /// `previous_message_id`), distinct from `session_id` when a fork inherits a cache key.
+    pub diagnosis_session_id: Option<String>,
     pub messages: Vec<Arc<Message>>,
     pub checkpoint_index: Option<usize>,
     pub cache_ttl: CacheTtl,
@@ -149,6 +153,19 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
     /// True when `ProviderRequest::max_output_tokens` feeds a cached request parameter for
     /// `model` (Anthropic `thinking.budget_tokens` is clamped below `max_tokens`).
     fn max_output_affects_cache(&self, _model: &str) -> bool {
+        false
+    }
+
+    /// True when signed thinking blocks are cryptographically bound to the exact preceding message
+    /// prefix (Anthropic thinking models), so ephemeral notes cannot be dropped on later requests
+    /// without returning HTTP 400.
+    fn thinking_binds_prefix(&self, _model: &str) -> bool {
+        false
+    }
+
+    /// True when this provider/model uses explicit request-side `cache_control` breakpoints
+    /// (Anthropic Messages, or `OpenRouter` pass-through for Anthropic/Gemini models).
+    fn uses_explicit_cache_breakpoints(&self, _model: &str) -> bool {
         false
     }
 

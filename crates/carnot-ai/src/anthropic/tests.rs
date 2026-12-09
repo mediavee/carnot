@@ -27,6 +27,7 @@ fn places_four_cache_breakpoints_and_skips_thinking_blocks() {
         skip_tail_cache_write: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
+        diagnosis_session_id: None,
     };
     let body = p.build_body(&req);
     // BP1 on system[0] covers tools + static system prompt; BP2 on messages[0] covers Turn-1;
@@ -75,6 +76,7 @@ fn hybrid_4slot_ladder_promotes_turn1_to_1h_with_monotonic_ttls() {
         skip_tail_cache_write: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
+        diagnosis_session_id: None,
     };
     let body = p.build_body(&req);
     // Exactly 4 breakpoints with strictly monotonic TTLs: 1h -> 1h -> 5m -> 5m
@@ -126,6 +128,7 @@ fn skip_tail_cache_write_keeps_warm_prefix_without_writing_dead_tail() {
         skip_tail_cache_write: true,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
+        diagnosis_session_id: None,
     };
     let body = p.build_body(&req);
     assert!(
@@ -251,6 +254,7 @@ fn exhaustive_cache_control_invariants_never_violate_anthropic_rules() {
                             skip_tail_cache_write: skip_tail,
                             native_web: native_web.clone(),
                             ephemeral_tail_notes: Vec::new(),
+                            diagnosis_session_id: None,
                         };
                         let body = p.build_body(&req);
 
@@ -365,6 +369,7 @@ fn ephemeral_tail_notes_never_capture_cache_breakpoints_on_turn1_or_multiturn() 
         skip_tail_cache_write: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: vec!["[ephemeral] unattended turn".into()],
+        diagnosis_session_id: None,
     };
     let b1 = p.build_body(&req_t1);
     assert!(b1.pointer("/messages/0/content/0/cache_control").is_some());
@@ -439,6 +444,7 @@ fn ephemeral_tail_notes_join_a_trailing_system_turn() {
         skip_tail_cache_write: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: vec!["[ephemeral] unattended turn".into()],
+        diagnosis_session_id: None,
     };
     let body = p.build_body(&req);
     let messages = body["messages"].as_array().expect("messages array");
@@ -515,6 +521,7 @@ fn unanswered_server_tool_use_is_not_replayed() {
         skip_tail_cache_write: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
+        diagnosis_session_id: None,
     };
     let body = p.build_body(&req);
     let ids: Vec<&str> = body
@@ -547,6 +554,7 @@ fn server_call_request(messages: Vec<Message>) -> ProviderRequest {
         skip_tail_cache_write: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
+        diagnosis_session_id: None,
     }
 }
 
@@ -679,6 +687,7 @@ fn wire_hook_relocates_static_prompt_and_preserves_4slot_cache_ladder() {
         skip_tail_cache_write: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
+        diagnosis_session_id: None,
     };
 
     let body = p.build_body(&req);
@@ -795,13 +804,58 @@ fn cache_diagnosis_previous_id_never_crosses_sessions() {
     p.last_message_id
         .lock()
         .expect("lock")
-        .insert("parent".into(), "msg_parent".into());
+        .insert("parent-sid".into(), "msg_parent".into());
+    // A forked worker shares the parent's `session_id` (inherited cache key) but carries its own
+    // `diagnosis_session_id`, so it must never send the parent's `previous_message_id`.
     let mut req = server_call_request(vec![Message::user_text("hi")]);
-    req.session_id = "worker".into();
+    req.session_id = "shared-cache-key".into();
+    req.diagnosis_session_id = Some("fork-sid".into());
     assert!(p.build_body(&req).get("diagnostics").is_none());
-    req.session_id = "parent".into();
+    req.diagnosis_session_id = Some("parent-sid".into());
     assert_eq!(
         p.build_body(&req)["diagnostics"]["previous_message_id"],
         "msg_parent"
+    );
+}
+
+#[test]
+fn bp3_and_bp4_fall_back_when_target_has_no_cacheable_blocks() {
+    let p = AnthropicProvider::new("test-key".into());
+    // Checkpoint message encodes to empty (unsigned thinking stripped), and the rolling tail is
+    // thinking-only; both BP3 and BP4 must fall back to earlier cacheable blocks instead of
+    // disappearing.
+    let messages = vec![
+        Message::user_text("turn 1"),
+        Message::assistant_text("step 1"),
+        Message::user_text("step 1 user"),
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Thinking {
+                thinking: "unsigned".into(),
+                signature: None,
+                origin: None,
+            }],
+        },
+        Message::user_text("step 2 user"),
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Thinking {
+                thinking: "signed only".into(),
+                signature: Some("sig-1".into()),
+                origin: Some(ContentOrigin::new(
+                    "anthropic-messages",
+                    "anthropic",
+                    "claude-opus-5-5",
+                )),
+            }],
+        },
+    ];
+    let mut req = server_call_request(messages);
+    req.checkpoint_index = Some(3);
+    let body = p.build_body(&req);
+    assert_eq!(
+        cache_marks(&body),
+        vec![(0, 0), (2, 0), (2, 1)],
+        "empty checkpoint falls back to preceding user block, thinking-only tail falls back to merged user block"
     );
 }

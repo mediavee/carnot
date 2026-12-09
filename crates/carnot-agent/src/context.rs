@@ -83,6 +83,8 @@ pub(crate) struct PrefixFingerprint {
     /// Whether this request wrote explicit cache entries (breakpoint-based caching).
     pub(crate) wrote_cache: bool,
     pub(crate) request_start_ms: u64,
+    /// Rolling cache TTL in milliseconds that applied to this request's written cache entry.
+    pub(crate) rolling_ttl_ms: u64,
 }
 
 /// Request parameters that change the cached messages prefix when they change: the effort or

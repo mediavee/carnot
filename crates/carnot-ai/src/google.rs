@@ -934,6 +934,7 @@ mod tests {
             skip_tail_cache_write: false,
             native_web: NativeWebConfig::default(),
             ephemeral_tail_notes: vec![],
+            diagnosis_session_id: None,
         };
 
         let direct = GoogleProvider::from_spec(
@@ -1017,6 +1018,7 @@ mod tests {
             skip_tail_cache_write: false,
             native_web: NativeWebConfig::default(),
             ephemeral_tail_notes: vec![],
+            diagnosis_session_id: None,
         };
 
         let mut rx = provider

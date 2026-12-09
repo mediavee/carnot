@@ -315,9 +315,9 @@ impl Agent {
         let mut consecutive_pause_turns: u8 = 0;
         let mut idle_turn_streak: u32 = 0;
         let mut empty_reply_retried = false;
-        // `(cached prefix tokens, request start)` of the previous request when this one should
-        // read at least that prefix back from the provider cache.
-        let mut cache_baseline: Option<(u64, u64)>;
+        // `(cached prefix tokens, request start, rolling TTL)` of the previous request when this
+        // one should read at least that prefix back from the provider cache.
+        let mut cache_baseline: Option<(u64, u64, u64)>;
 
         for _step in 0..self.config.max_turns {
             if cancel.is_cancelled() {
@@ -370,6 +370,20 @@ impl Agent {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64);
 
+            // On providers whose signed thinking blocks bind to the exact preceding prefix
+            // (Anthropic 5.x thinking models), dropping an ephemeral note after the model produces
+            // a signed thinking reply triggers HTTP 400 on the next request. Persist the note into
+            // the append-only session history instead so the wire prefix stays strictly monotonic.
+            if !ephemeral_notes.is_empty() && active_provider.thinking_binds_prefix(&eff_cfg.model)
+            {
+                let note = ephemeral_notes.join("\n\n");
+                self.session
+                    .lock()
+                    .await
+                    .push_message(Message::system_note(note))?;
+                ephemeral_notes.clear();
+            }
+
             let (req, turn_num, ctx_est) = {
                 let s = self.session.lock().await;
                 let ctx_est = s.effective_context_tokens();
@@ -388,6 +402,7 @@ impl Agent {
                     tools: wire_tools,
                     prefix_hash: proj.prefix_hash,
                     session_id: proj.cache_key_id,
+                    diagnosis_session_id: Some(s.session_id.clone()),
                     checkpoint_index: previous_tail
                         .filter(|&i| i < proj.messages.len())
                         .or(proj.checkpoint_index),
@@ -464,7 +479,11 @@ impl Agent {
                         }
                     }
                     if detected_break.is_none() && prev.wrote_cache {
-                        cache_baseline = Some((prev.cached_prefix_tokens, prev.request_start_ms));
+                        cache_baseline = Some((
+                            prev.cached_prefix_tokens,
+                            prev.request_start_ms,
+                            prev.rolling_ttl_ms,
+                        ));
                     }
                 } else {
                     self.events.push(AgentEvent::PrefixAudit {
@@ -500,6 +519,7 @@ impl Agent {
                     cached_prefix_tokens: 0,
                     wrote_cache: false,
                     request_start_ms,
+                    rolling_ttl_ms: active_provider.rolling_cache_ttl_ms(&req.model, req.cache_ttl),
                 });
             }
 
@@ -745,7 +765,7 @@ impl Agent {
                 cache_baseline,
                 request_start_ms,
                 expected_uncached_tokens,
-                active_provider.rolling_cache_ttl_ms(&eff_cfg.model, eff_cfg.cache_ttl),
+                active_provider.uses_explicit_cache_breakpoints(&eff_cfg.model),
             )
             .await;
             ephemeral_notes.clear();
@@ -1102,10 +1122,10 @@ impl Agent {
         &self,
         turn: u64,
         usage: &Usage,
-        baseline: Option<(u64, u64)>,
+        baseline: Option<(u64, u64, u64)>,
         request_start_ms: u64,
         expected_uncached_tokens: u64,
-        ttl_ms: u64,
+        uses_explicit_breakpoints: bool,
     ) {
         let wrote_cache = usage.cache_write_5m_tokens + usage.cache_write_1h_tokens > 0;
         let cached_prefix =
@@ -1114,8 +1134,8 @@ impl Agent {
             fp.cached_prefix_tokens = cached_prefix;
             fp.wrote_cache = wrote_cache;
         }
-        if let Some((expected, prev_start_ms)) = baseline
-            && request_start_ms.saturating_sub(prev_start_ms) < ttl_ms * 9 / 10
+        if let Some((expected, prev_start_ms, prev_ttl_ms)) = baseline
+            && request_start_ms.saturating_sub(prev_start_ms) < prev_ttl_ms * 9 / 10
             && expected.saturating_sub(usage.cache_read_tokens) > (expected / 20).max(512)
         {
             self.metrics.lock().await.server_cache_shortfalls += 1;
@@ -1132,7 +1152,10 @@ impl Agent {
                 cache_read_tokens: usage.cache_read_tokens,
             });
         }
-        if wrote_cache && usage.input_tokens > expected_uncached_tokens + 256 {
+        if uses_explicit_breakpoints
+            && wrote_cache
+            && usage.input_tokens > expected_uncached_tokens + 256
+        {
             self.metrics.lock().await.uncached_tail_warnings += 1;
             tracing::warn!(
                 target: "carnot::cache",

@@ -748,16 +748,34 @@ impl SessionStore {
     ) -> Result<()> {
         let n = self.active_messages.len();
         let keep_head = keep_head.min(n);
-        let mut tail_start = n.saturating_sub(requested_keep_tail).max(keep_head);
-        // S-1: Never start kept tail on a `tool_result` without its preceding `assistant(tool_use)`!
-        while tail_start > keep_head
-            && tail_start < n
-            && self.active_messages[tail_start].has_tool_result()
-        {
-            tail_start -= 1;
+        let mut tail_floor = keep_head;
+        while tail_floor < n && is_compaction_summary_msg(&self.active_messages[tail_floor]) {
+            tail_floor += 1;
         }
-        while tail_start < n && self.active_messages[tail_start].has_tool_result() {
-            tail_start += 1;
+        let mut tail_start = n.saturating_sub(requested_keep_tail).max(tail_floor);
+        // S-1: Never start kept tail on a `tool_result` without its preceding `assistant(tool_use)`!
+        let mut backed_up = tail_start;
+        while backed_up > tail_floor
+            && backed_up < n
+            && self.active_messages[backed_up].has_tool_result()
+        {
+            backed_up -= 1;
+        }
+        // If backing up would keep 100% of foldable messages when caller asked to fold at least one,
+        // advance past the leading `tool_result` instead so compaction still reduces context.
+        if tail_floor == keep_head
+            && requested_keep_tail < n.saturating_sub(tail_floor)
+            && backed_up == tail_floor
+            && tail_start > tail_floor
+        {
+            while tail_start < n && self.active_messages[tail_start].has_tool_result() {
+                tail_start += 1;
+            }
+        } else {
+            tail_start = backed_up;
+            while tail_start < n && self.active_messages[tail_start].has_tool_result() {
+                tail_start += 1;
+            }
         }
         let effective_keep_tail = n.saturating_sub(tail_start);
         // Emit as Role::User so `summary -> kept_assistant_tail` obeys strict role alternation
@@ -791,14 +809,18 @@ impl SessionStore {
         let tokens_before = self.effective_context_tokens();
         let n = self.active_messages.len();
         let keep_head = keep_head.min(n.saturating_sub(1));
-        let foldable = n - keep_head;
-        let min_keep = min_tail_messages.min(foldable);
-        let max_keep = max_tail_messages.max(min_keep).min(foldable);
+        let mut tail_floor = keep_head;
+        while tail_floor < n && is_compaction_summary_msg(&self.active_messages[tail_floor]) {
+            tail_floor += 1;
+        }
+        let tail_candidates = n - tail_floor;
+        let min_keep = min_tail_messages.min(tail_candidates);
+        let max_keep = max_tail_messages.max(min_keep).min(tail_candidates);
         let superseded = superseded_read_results(&self.active_messages);
 
         let mut acc_tokens = 0u64;
         let mut keep = 0usize;
-        for msg in self.active_messages[keep_head..].iter().rev() {
+        for msg in self.active_messages[tail_floor..].iter().rev() {
             let mt = fold_superseded_reads(msg, &superseded)
                 .map_or_else(|| msg.without_thinking(), |m| m.without_thinking())
                 .estimated_tokens();
@@ -812,9 +834,9 @@ impl SessionStore {
             keep += 1;
         }
 
-        // Never compact to keep 100% of active messages when there are older turns to fold
-        let capped_keep = if foldable > 2 {
-            keep.min(foldable - 1)
+        // Never compact to keep 100% of active messages when no prior summary was folded.
+        let capped_keep = if tail_floor == keep_head && tail_candidates >= 1 {
+            keep.min(tail_candidates - 1)
         } else {
             keep
         };
@@ -879,6 +901,44 @@ impl SessionStore {
     /// Current provider-calibrated scale factor (`1.0` before any provider usage observation).
     pub fn token_calibration_factor(&self) -> f64 {
         self.token_calibration
+    }
+
+    /// Strips thinking blocks from the in-memory active history (leaving the JSONL log lossless).
+    /// Used when resuming a session whose static prefix changed so signed thinking blocks bound
+    /// to the old prefix never trigger HTTP 400 on Anthropic 5.x models.
+    pub fn strip_active_thinking(&mut self) {
+        if self.strip_thinking_from(0) {
+            self.recompute_active_messages_est_tokens();
+            self.last_usage_anchor = None;
+            self.prev_calib_sample = None;
+        }
+    }
+
+    fn strip_thinking_from(&mut self, start: usize) -> bool {
+        let mut changed = false;
+        let mut i = start;
+        while i < self.active_messages.len() {
+            if self.active_messages[i].role == Role::Assistant
+                && self.active_messages[i].has_signed_thinking()
+            {
+                changed = true;
+                let stripped = self.active_messages[i].without_thinking();
+                if stripped.content.is_empty() {
+                    self.active_messages.remove(i);
+                    if let Some(cp) = self.checkpoint_index {
+                        if i < cp {
+                            self.checkpoint_index = Some(cp - 1);
+                        } else if i == cp {
+                            self.checkpoint_index = cp.checked_sub(1);
+                        }
+                    }
+                    continue;
+                }
+                self.active_messages[i] = Arc::new(stripped);
+            }
+            i += 1;
+        }
+        changed
     }
 
     /// Resets provider-specific usage anchor and token-calibration EMA (called on model/provider
@@ -1086,6 +1146,7 @@ impl SessionStore {
                 let head: Vec<Arc<Message>> = self.active_messages[..head_len].to_vec();
                 let tail: Vec<Arc<Message>> = self.active_messages[tail_start..]
                     .iter()
+                    .filter(|m| !is_compaction_summary_msg(m))
                     .filter_map(|m| {
                         let folded = fold_superseded_reads(m, &superseded);
                         let m = folded.as_ref().unwrap_or(m);
@@ -1122,10 +1183,19 @@ impl SessionStore {
                 } else {
                     HashMap::new()
                 };
-                for slot in &mut self.active_messages[..cutoff] {
+                let mut first_mutated: Option<usize> = None;
+                for (idx, slot) in self.active_messages[..cutoff].iter_mut().enumerate() {
                     if let Some(pruned) = cold_prune_message(slot, &superseded, *min_bytes) {
                         *slot = Arc::new(pruned);
+                        if first_mutated.is_none() {
+                            first_mutated = Some(idx);
+                        }
                     }
+                }
+                // Signed thinking blocks downstream of any rewritten message are bound to the
+                // pre-prune prefix; strip them (including in the kept tail) so replay never 400s.
+                if let Some(start) = first_mutated {
+                    self.strip_thinking_from(start);
                 }
                 self.recompute_active_messages_est_tokens();
                 self.last_usage_anchor = None;
@@ -1143,6 +1213,15 @@ impl SessionStore {
 const FOLDED_READ_PREFIX: &str = "[folded superseded Read ";
 const PRUNED_PREFIX: &str = "[pruned cold tool_result:";
 
+fn is_compaction_summary_msg(msg: &Message) -> bool {
+    msg.role == Role::User
+        && matches!(
+            msg.content.as_slice(),
+            [carnot_core::ContentBlock::Text { text }]
+                if text.trim_start().starts_with("[carnot:compaction ")
+        )
+}
+
 fn tool_file_path(input: &serde_json::Value) -> Option<&str> {
     input
         .get("file_path")
@@ -1152,9 +1231,27 @@ fn tool_file_path(input: &serde_json::Value) -> Option<&str> {
         .filter(|p| !p.is_empty())
 }
 
-/// Maps the `tool_use_id` of every `Read` whose content a later call makes stale to its path: a
-/// later `Edit`/`Write` of the file, a later full read, or a later read of the same range.
+/// Maps the `tool_use_id` of every `Read` whose content a later succeeded call makes stale to its
+/// path: a later succeeded `Edit`/`Write` of the file, a later succeeded full read, or a later
+/// succeeded read of the same range/symbol/outline.
 fn superseded_read_results(messages: &[Arc<Message>]) -> HashMap<String, String> {
+    let mut succeeded_ids: HashSet<&str> = HashSet::new();
+    for msg in messages {
+        if msg.role != Role::User {
+            continue;
+        }
+        for block in &msg.content {
+            if let carnot_core::ContentBlock::ToolResult {
+                tool_use_id,
+                is_error: false,
+                ..
+            } = block
+            {
+                succeeded_ids.insert(tool_use_id.as_str());
+            }
+        }
+    }
+
     let mut written_later: HashSet<&str> = HashSet::new();
     let mut fully_read_later: HashSet<&str> = HashSet::new();
     let mut ranges_read_later: HashSet<(&str, String)> = HashSet::new();
@@ -1170,6 +1267,9 @@ fn superseded_read_results(messages: &[Arc<Message>]) -> HashMap<String, String>
             else {
                 continue;
             };
+            if !succeeded_ids.contains(id.as_str()) {
+                continue;
+            }
             let Some(path) = tool_file_path(input) else {
                 continue;
             };
@@ -1178,10 +1278,24 @@ fn superseded_read_results(messages: &[Arc<Message>]) -> HashMap<String, String>
                     written_later.insert(path);
                 }
                 "Read" | "read" => {
+                    let is_outline = input
+                        .get("outline")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    let has_symbol = input
+                        .get("symbol")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let is_full_read = input.get("offset").is_none()
+                        && input.get("limit").is_none()
+                        && !is_outline
+                        && !has_symbol;
                     let range = format!(
-                        "{}:{}",
+                        "{}:{}:{}:{}",
                         input.get("offset").unwrap_or(&serde_json::Value::Null),
-                        input.get("limit").unwrap_or(&serde_json::Value::Null)
+                        input.get("limit").unwrap_or(&serde_json::Value::Null),
+                        input.get("symbol").unwrap_or(&serde_json::Value::Null),
+                        is_outline,
                     );
                     if written_later.contains(path)
                         || fully_read_later.contains(path)
@@ -1189,7 +1303,7 @@ fn superseded_read_results(messages: &[Arc<Message>]) -> HashMap<String, String>
                     {
                         superseded.insert(id.clone(), path.to_string());
                     }
-                    if input.get("offset").is_none() && input.get("limit").is_none() {
+                    if is_full_read {
                         fully_read_later.insert(path);
                     }
                     ranges_read_later.insert((path, range));
@@ -1909,6 +2023,182 @@ mod tests {
             "reset must clear provider usage anchor"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cold_prune_strips_downstream_thinking_blocks_including_after_reload() {
+        let dir = std::env::temp_dir().join(format!("carnot-cold-think-{}", uuid::Uuid::new_v4()));
+        let mut s =
+            SessionStore::create(Some(&dir), "m".into(), "STATIC".into(), vec![]).expect("create");
+        let path = s.path.clone().expect("path");
+        s.push_message(Message::user_text("goal")).expect("goal");
+        s.push_message(tool_call(
+            "r1",
+            "Read",
+            serde_json::json!({"file_path": "a.rs"}),
+        ))
+        .expect("r1");
+        s.push_message(tool_reply("r1", "A".repeat(4_000)))
+            .expect("res1");
+        s.push_message(tool_call(
+            "e1",
+            "Edit",
+            serde_json::json!({"file_path": "a.rs"}),
+        ))
+        .expect("e1");
+        s.push_message(tool_reply("e1", "edited".into()))
+            .expect("res2");
+        // Kept-tail assistant turn carrying signed thinking + redacted_thinking downstream of r1.
+        s.push_message(Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: "deep thought".into(),
+                    signature: Some("sig-1".into()),
+                    origin: None,
+                },
+                ContentBlock::Opaque {
+                    raw: serde_json::json!({"type": "redacted_thinking", "data": "xyz"}),
+                    origin: None,
+                },
+                ContentBlock::Text {
+                    text: "final answer".into(),
+                },
+            ],
+        })
+        .expect("tail assistant");
+
+        let reclaimed = s.prune_cold_tool_results(2, 100_000, 1).expect("prune");
+        assert!(reclaimed > 3_000);
+        for store in [&s, &SessionStore::load(&path).expect("reload")] {
+            assert!(
+                store
+                    .active_messages()
+                    .iter()
+                    .all(|m| !m.has_signed_thinking()),
+                "all downstream thinking/redacted_thinking blocks must be stripped after ColdPrune"
+            );
+            assert_eq!(
+                store.active_messages().last().map(|m| m.text_concat()),
+                Some("final answer".into())
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn superseded_read_ignores_failed_edits_and_partial_symbol_or_outline_reads() {
+        let mut s =
+            SessionStore::create(None, "m".into(), "STATIC".into(), vec![]).expect("create");
+        s.push_message(Message::user_text("goal")).expect("goal");
+        s.push_message(tool_call(
+            "r1",
+            "Read",
+            serde_json::json!({"file_path": "a.rs"}),
+        ))
+        .expect("r1");
+        s.push_message(tool_reply("r1", "full content A".repeat(40)))
+            .expect("res1");
+        // A failed Edit must NOT supersede r1.
+        s.push_message(tool_call(
+            "e_fail",
+            "Edit",
+            serde_json::json!({"file_path": "a.rs"}),
+        ))
+        .expect("e_fail");
+        s.push_message(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "e_fail".into(),
+                content: vec![ToolResultBlock::text("old_string not found")],
+                is_error: true,
+            }],
+        })
+        .expect("e_fail_res");
+        // An outline Read and a symbol Read must NOT supersede the earlier full Read.
+        s.push_message(tool_call(
+            "r_outline",
+            "Read",
+            serde_json::json!({"file_path": "a.rs", "outline": true}),
+        ))
+        .expect("r_outline");
+        s.push_message(tool_reply("r_outline", "fn foo()".into()))
+            .expect("r_outline_res");
+        s.push_message(tool_call(
+            "r_sym",
+            "Read",
+            serde_json::json!({"file_path": "a.rs", "symbol": "foo"}),
+        ))
+        .expect("r_sym");
+        s.push_message(tool_reply("r_sym", "fn foo() {}".into()))
+            .expect("r_sym_res");
+        s.push_message(Message::assistant_text("tail 1"))
+            .expect("t1");
+        s.push_message(Message::assistant_text("tail 2"))
+            .expect("t2");
+
+        let reclaimed = s.prune_cold_tool_results(2, 100_000, 1).expect("prune");
+        assert_eq!(reclaimed, 0, "no read was validly superseded");
+        assert_eq!(
+            result_text(&s.active_messages()[2]),
+            "full content A".repeat(40)
+        );
+    }
+
+    #[test]
+    fn short_compaction_folds_single_reply_and_never_stacks_prior_summaries() {
+        let dir = std::env::temp_dir().join(format!("carnot-short-cmp-{}", uuid::Uuid::new_v4()));
+        let mut s =
+            SessionStore::create(Some(&dir), "m".into(), "STATIC".into(), vec![]).expect("create");
+        let path = s.path.clone().expect("path");
+        s.push_message(Message::user_text("[workspace-facts]\n\ngoal"))
+            .expect("head");
+        s.push_message(Message::assistant_text("single reply"))
+            .expect("reply1");
+
+        // Case 1: `[head, reply]` with keep_head=1 folds `reply` instead of keeping 100%.
+        s.apply_compaction_budgeted(
+            "[carnot:compaction mode=manual] first".into(),
+            1,
+            50_000,
+            2,
+            6,
+        )
+        .expect("compact 1");
+        assert_eq!(s.active_messages().len(), 2);
+        assert!(
+            s.active_messages()[0]
+                .text_concat()
+                .starts_with("[workspace-facts]")
+        );
+        assert!(s.active_messages()[1].text_concat().contains("first"));
+
+        // Case 2: `[head, prev_summary, reply]` replaces `prev_summary` without stacking it.
+        s.push_message(Message::assistant_text("reply after first compaction"))
+            .expect("reply2");
+        s.apply_compaction_budgeted(
+            "[carnot:compaction mode=manual] second".into(),
+            1,
+            50_000,
+            2,
+            6,
+        )
+        .expect("compact 2");
+        for store in [&s, &SessionStore::load(&path).expect("reload")] {
+            let msgs = store.active_messages();
+            let summaries: Vec<_> = msgs
+                .iter()
+                .filter(|m| m.text_concat().starts_with("[carnot:compaction "))
+                .collect();
+            assert_eq!(
+                summaries.len(),
+                1,
+                "prior summary must never stack: {msgs:?}"
+            );
+            assert!(summaries[0].text_concat().contains("second"));
+            assert!(msgs[0].text_concat().starts_with("[workspace-facts]"));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

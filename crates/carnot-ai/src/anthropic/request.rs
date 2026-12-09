@@ -128,6 +128,9 @@ impl AnthropicProvider {
                 wire_hook,
             );
             if blocks.is_empty() {
+                if is_cp && let Some((_, prev_blocks, prev_cp)) = wire_messages.last_mut() {
+                    *prev_cp = Some(prev_blocks.len());
+                }
                 continue;
             }
 
@@ -249,58 +252,65 @@ impl AnthropicProvider {
             Some(last_idx)
         };
         let msg_count = wire_messages.len();
+        // 4-slot monotonic TTL ladder (1h -> 1h -> 5m -> 5m in Hybrid, max 4 blocks total):
+        //   BP1: system[0] (or moved static prompt in subscription mode) (`static_cc` = 1h)
+        //   BP2: messages[0] (`static_cc` = 1h) — covers Turn-1 (AGENTS.md + workspace-facts + goal)
+        //   BP3: end of the checkpoint message's own blocks (`conv_cc` = 5m), falling back to the
+        //        latest earlier message (>0) with an eligible non-thinking block
+        //   BP4: rolling_bp_idx > 0 (`conv_cc` = 5m), falling back similarly if tail is thinking-only
+        let mut bp3_target: Option<(usize, usize)> = None;
+        if msg_count > 0 && !(req.skip_tail_cache_write && msg_count == 1) {
+            let start = usize::from(moved_prefix_idx == Some(0));
+            let len = wire_messages[0].1.len();
+            attach_bp_in_slice(&mut wire_messages[0].1, start, len, &static_cc);
+        }
+        for (idx, (_, blocks, cp_end)) in wire_messages.iter().enumerate().skip(1) {
+            let len = blocks.len();
+            if let Some(end) = *cp_end {
+                let end = end.min(len);
+                let cp_ok = if idx == last_idx {
+                    !req.skip_tail_cache_write && end < len
+                } else if Some(idx) == rolling_bp_idx {
+                    end < len
+                } else {
+                    true
+                };
+                if cp_ok {
+                    bp3_target = Some((idx, end));
+                }
+            }
+        }
+        if let Some((cp_idx, end)) = bp3_target {
+            let start = usize::from(moved_prefix_idx == Some(cp_idx));
+            if !attach_bp_in_slice(&mut wire_messages[cp_idx].1, start, end, &conv_cc) {
+                for fallback in (1..cp_idx).rev() {
+                    let fb_start = usize::from(moved_prefix_idx == Some(fallback));
+                    let fb_len = wire_messages[fallback].1.len();
+                    if attach_bp_in_slice(
+                        &mut wire_messages[fallback].1,
+                        fb_start,
+                        fb_len,
+                        &conv_cc,
+                    ) {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(r_idx) = rolling_bp_idx
+            && r_idx > 0
+        {
+            for idx in (1..=r_idx).rev() {
+                let start = usize::from(moved_prefix_idx == Some(idx));
+                let len = wire_messages[idx].1.len();
+                if attach_bp_in_slice(&mut wire_messages[idx].1, start, len, &conv_cc) {
+                    break;
+                }
+            }
+        }
         let mut final_messages: Vec<Value> = wire_messages
             .into_iter()
-            .enumerate()
-            .map(|(idx, (role, mut blocks, cp_end))| {
-                // 4-slot monotonic TTL ladder (1h -> 1h -> 5m -> 5m in Hybrid, max 4 blocks total):
-                //   BP1: system[0] (or moved static prompt in subscription mode) (`static_cc` = 1h)
-                //   BP2: messages[0] (`static_cc` = 1h) — covers Turn-1 (AGENTS.md + workspace-facts + goal)
-                //   BP3: end of the checkpoint message's own blocks (`conv_cc` = 5m); the agent
-                //        points it at the previous request's tail (or a fork's inherited tail)
-                //   BP4: rolling_bp_idx > 0 (`conv_cc` = 5m)
-                let len = blocks.len();
-                let mut marks: Vec<(usize, &Value)> = Vec::with_capacity(2);
-                if idx == 0 {
-                    if !(req.skip_tail_cache_write && msg_count == 1) {
-                        marks.push((len, &static_cc));
-                    }
-                } else {
-                    if let Some(end) = cp_end {
-                        let end = end.min(len);
-                        let cp_ok = if idx == last_idx {
-                            !req.skip_tail_cache_write && end < len
-                        } else if Some(idx) == rolling_bp_idx {
-                            end < len
-                        } else {
-                            true
-                        };
-                        if cp_ok {
-                            marks.push((end, &conv_cc));
-                        }
-                    }
-                    if Some(idx) == rolling_bp_idx {
-                        marks.push((len, &conv_cc));
-                    }
-                }
-                for (end, cc) in marks {
-                    // Attach cache_control only to the last non-thinking / non-server-tool-use block,
-                    // skipping index 0 when it holds the relocated static system prompt (BP1).
-                    let start = usize::from(moved_prefix_idx == Some(idx));
-                    if let Some(slice) = blocks.get_mut(start..end)
-                        && let Some(target) = slice.iter_mut().rev().find(|b| {
-                            !matches!(
-                                b.get("type").and_then(Value::as_str),
-                                Some("thinking" | "redacted_thinking" | "server_tool_use")
-                            )
-                        })
-                        && let Some(obj) = target.as_object_mut()
-                    {
-                        obj.insert("cache_control".into(), cc.clone());
-                    }
-                }
-                json!({"role": role, "content": blocks})
-            })
+            .map(|(role, blocks, _)| json!({"role": role, "content": blocks}))
             .collect();
 
         // Append ephemeral per-turn notes AFTER all `cache_control` breakpoints are placed so
@@ -384,9 +394,13 @@ impl AnthropicProvider {
                 }
                 _ => {}
             }
+            let diag_key = req
+                .diagnosis_session_id
+                .as_deref()
+                .unwrap_or(&req.session_id);
             if self.cache_diagnosis
                 && let Ok(guard) = self.last_message_id.lock()
-                && let Some(prev_id) = guard.get(&req.session_id)
+                && let Some(prev_id) = guard.get(diag_key)
             {
                 m.insert(
                     "diagnostics".into(),
@@ -397,6 +411,27 @@ impl AnthropicProvider {
         self.spec.apply_body_patches(&req.model, &mut body);
         body
     }
+}
+
+/// Attaches `cache_control` to the last non-thinking / non-server-tool-use block in `start..end`.
+/// Returns `true` if a block in the slice was marked (or already held a breakpoint).
+fn attach_bp_in_slice(blocks: &mut [Value], start: usize, end: usize, cc: &Value) -> bool {
+    let Some(slice) = blocks.get_mut(start..end) else {
+        return false;
+    };
+    let Some(target) = slice.iter_mut().rev().find(|b| {
+        !matches!(
+            b.get("type").and_then(Value::as_str),
+            Some("thinking" | "redacted_thinking" | "server_tool_use")
+        )
+    }) else {
+        return false;
+    };
+    if let Some(obj) = target.as_object_mut() {
+        obj.entry("cache_control").or_insert_with(|| cc.clone());
+        return true;
+    }
+    false
 }
 
 fn first_user_text(messages: &[(String, Vec<Value>, Option<usize>)]) -> &str {
