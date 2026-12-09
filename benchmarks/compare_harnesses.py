@@ -524,6 +524,9 @@ def analyze_turn1_payload(requests: List[Dict[str, Any]], protocol: str) -> Dict
 
     tools_bytes = len(json.dumps(tools, ensure_ascii=False).encode("utf-8"))
     static_bytes = sys_bytes + tools_bytes
+    # `defer_loading` schemas are sent but not loaded into context until a tool search finds them.
+    eager_tools = [t for t in tools if not (isinstance(t, dict) and t.get("defer_loading"))] if isinstance(tools, list) else tools
+    eager_bytes = sys_bytes + len(json.dumps(eager_tools, ensure_ascii=False).encode("utf-8"))
     raw_json_str = json.dumps(body, sort_keys=True, ensure_ascii=False)
     has_cache_control = '"cache_control"' in raw_json_str
     has_prompt_cache_key = '"prompt_cache_key"' in raw_json_str
@@ -538,6 +541,7 @@ def analyze_turn1_payload(requests: List[Dict[str, Any]], protocol: str) -> Dict
         "tools_bytes": tools_bytes,
         "static_prefix_bytes": static_bytes,
         "static_prefix_est_tokens": round(static_bytes / 4.0),
+        "static_prefix_eager_est_tokens": round(eager_bytes / 4.0),
         "has_cache_control": has_cache_control or has_prompt_cache_key,
         "system_canonical": json.dumps(sys_canon_obj, sort_keys=True),
         "tools_canonical": json.dumps(tools, sort_keys=True),
@@ -886,6 +890,7 @@ def main():
                 "tools_bytes": turn1_a["tools_bytes"] if turn1_a else 0,
                 "static_prefix_bytes": turn1_a["static_prefix_bytes"] if turn1_a else 0,
                 "static_prefix_est_tokens": turn1_a["static_prefix_est_tokens"] if turn1_a else 0,
+                "static_prefix_eager_est_tokens": turn1_a["static_prefix_eager_est_tokens"] if turn1_a else 0,
                 "turn1_total_bytes": turn1_a["turn1_total_bytes"] if turn1_a else 0,
                 "has_cache_control": turn1_a["has_cache_control"] if turn1_a else False,
                 "cross_cwd_prefix_invariant": prefix_invariant,

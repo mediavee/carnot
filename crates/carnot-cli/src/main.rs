@@ -743,6 +743,22 @@ mod tests {
         assert!(cli.no_sandbox);
     }
 
+    #[cfg(feature = "ext-web")]
+    #[test]
+    fn implicit_web_stays_local_unless_the_web_is_requested() {
+        let mode = |args: &[&str]| {
+            let mut argv = vec!["carnot"];
+            argv.extend_from_slice(args);
+            Cli::try_parse_from(argv)
+                .expect("parse")
+                .effective_web_mode()
+        };
+        assert_eq!(mode(&[]), carnot::WebMode::Local);
+        assert_eq!(mode(&["--web"]), carnot::WebMode::Auto);
+        assert_eq!(mode(&["--allow-network"]), carnot::WebMode::Auto);
+        assert_eq!(mode(&["--web-mode", "native"]), carnot::WebMode::Native);
+    }
+
     #[test]
     fn detect_image_mime_recognizes_magic_bytes() {
         let png = b"\x89PNG\r\n\x1a\nrest";

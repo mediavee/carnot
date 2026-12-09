@@ -785,11 +785,18 @@ impl ModelPricing {
         }
     }
 
+    /// Prompt size above which this tier bills at a higher long-context rate, if any.
+    #[must_use]
+    pub fn long_context_threshold_tokens(self) -> Option<u64> {
+        ((self.input_per_mtok - Self::HAIKU_5_5.input_per_mtok).abs() < 1e-9).then_some(100_000)
+    }
+
     /// Resolves effective pricing tier accounting for Haiku 5.5 >100K long-context tier ($0.50/$2.50).
     #[must_use]
     pub fn for_context_tokens(self, total_context_tokens: u64) -> Self {
-        if (self.input_per_mtok - Self::HAIKU_5_5.input_per_mtok).abs() < 1e-9
-            && total_context_tokens > 100_000
+        if self
+            .long_context_threshold_tokens()
+            .is_some_and(|threshold| total_context_tokens > threshold)
         {
             Self::HAIKU_5_5_LONG
         } else {
@@ -1003,6 +1010,12 @@ pub struct SessionMetrics {
     pub edit_fuzzy_matches: u64,
     pub edit_failures: u64,
     pub semantic_bytes_saved: u64,
+    /// Turns that read fewer cached tokens than the previous turn had cached, inside the TTL.
+    #[serde(default)]
+    pub server_cache_shortfalls: u64,
+    /// Turns billed for uncached input beyond the ephemeral notes sent after the last breakpoint.
+    #[serde(default)]
+    pub uncached_tail_warnings: u64,
 }
 
 impl SessionMetrics {
@@ -1121,6 +1134,20 @@ pub enum AgentEvent {
         reason: String,
         expected_hash: String,
         actual_hash: String,
+    },
+    /// The provider served fewer cached tokens than the previous request had cached, although no
+    /// compaction, rewind, or model switch happened and the gap stayed inside the cache TTL.
+    CacheShortfallDetected {
+        turn: u64,
+        expected_cached_tokens: u64,
+        cache_read_tokens: u64,
+    },
+    /// The provider billed more uncached input than the ephemeral notes placed after the last
+    /// cache breakpoint, so part of the persisted conversation was sent without a cache entry.
+    UncachedTailDetected {
+        turn: u64,
+        uncached_input_tokens: u64,
+        expected_uncached_tokens: u64,
     },
     /// Live fleet worker lifecycle/activity telemetry pushed to the coordinator's `EventLog`
     /// (feeds TUI status bar, `/fleet`, ACP, HTTP SSE, and RPC without polling).

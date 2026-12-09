@@ -332,6 +332,18 @@ impl Provider for RecordingProvider {
         self.inner.effort_preserves_cache(model)
     }
 
+    fn max_output_affects_cache(&self, model: &str) -> bool {
+        self.inner.max_output_affects_cache(model)
+    }
+
+    fn thinking_binds_prefix(&self, model: &str) -> bool {
+        self.inner.thinking_binds_prefix(model)
+    }
+
+    fn uses_explicit_cache_breakpoints(&self, model: &str) -> bool {
+        self.inner.uses_explicit_cache_breakpoints(model)
+    }
+
     fn rolling_cache_ttl_ms(&self, model: &str, ttl: CacheTtl) -> u64 {
         self.inner.rolling_cache_ttl_ms(model, ttl)
     }

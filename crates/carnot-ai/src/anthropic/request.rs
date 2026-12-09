@@ -113,7 +113,9 @@ impl AnthropicProvider {
         }
 
         let allow_sys_role = self.supports_mid_system_role(&req.model);
-        let mut wire_messages: Vec<(String, Vec<Value>, bool)> =
+        // Third field: block count of the wire message right after the checkpoint message's
+        // blocks, so BP3 lands on the checkpoint's own last block even after later merges.
+        let mut wire_messages: Vec<(String, Vec<Value>, Option<usize>)> =
             Vec::with_capacity(req.messages.len());
 
         for (idx, msg) in req.messages.iter().enumerate() {
@@ -126,6 +128,9 @@ impl AnthropicProvider {
                 wire_hook,
             );
             if blocks.is_empty() {
+                if is_cp && let Some((_, prev_blocks, prev_cp)) = wire_messages.last_mut() {
+                    *prev_cp = Some(prev_blocks.len());
+                }
                 continue;
             }
 
@@ -135,17 +140,20 @@ impl AnthropicProvider {
                     .messages
                     .get(idx + 1)
                     .is_none_or(|m| m.role == Role::Assistant);
+                let cp_end = is_cp.then_some(blocks.len());
                 if allow_sys_role && prev_is_user && next_ok && !wire_messages.is_empty() {
-                    wire_messages.push(("system".into(), blocks, is_cp));
+                    wire_messages.push(("system".into(), blocks, cp_end));
                 } else if let Some((r, prev_blocks, prev_cp)) = wire_messages.last_mut() {
                     if r == "user" {
                         prev_blocks.extend(blocks);
-                        *prev_cp = *prev_cp || is_cp;
+                        if is_cp {
+                            *prev_cp = Some(prev_blocks.len());
+                        }
                     } else {
-                        wire_messages.push(("user".into(), blocks, is_cp));
+                        wire_messages.push(("user".into(), blocks, cp_end));
                     }
                 } else {
-                    wire_messages.push(("user".into(), blocks, is_cp));
+                    wire_messages.push(("user".into(), blocks, cp_end));
                 }
                 continue;
             }
@@ -160,22 +168,31 @@ impl AnthropicProvider {
                 && prev_role == role_str
             {
                 if role_str == "user" {
+                    let is_tool_result =
+                        |b: &Value| b.get("type").and_then(Value::as_str) == Some("tool_result");
+                    // Moving new tool results ahead of earlier text shifts the checkpoint's end.
+                    let reorders = blocks.iter().any(is_tool_result)
+                        && prev_blocks.iter().any(|b| !is_tool_result(b));
                     let mut merged = Vec::with_capacity(prev_blocks.len() + blocks.len());
                     merged.append(prev_blocks);
                     merged.extend(blocks);
                     let (trs, others): (Vec<Value>, Vec<Value>) =
-                        merged.into_iter().partition(|b| {
-                            b.get("type").and_then(Value::as_str) == Some("tool_result")
-                        });
+                        merged.into_iter().partition(is_tool_result);
                     prev_blocks.extend(trs);
                     prev_blocks.extend(others);
+                    if reorders && prev_cp.is_some() {
+                        *prev_cp = Some(prev_blocks.len());
+                    }
                 } else {
                     prev_blocks.extend(blocks);
                 }
-                *prev_cp = *prev_cp || is_cp;
+                if is_cp {
+                    *prev_cp = Some(prev_blocks.len());
+                }
                 continue;
             }
-            wire_messages.push((role_str.into(), blocks, is_cp));
+            let cp_end = is_cp.then_some(blocks.len());
+            wire_messages.push((role_str.into(), blocks, cp_end));
         }
 
         drop_unanswered_server_tool_uses(&mut wire_messages);
@@ -235,46 +252,65 @@ impl AnthropicProvider {
             Some(last_idx)
         };
         let msg_count = wire_messages.len();
-        let mut final_messages: Vec<Value> = wire_messages
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (role, mut blocks, is_cp))| {
-                // 4-slot monotonic TTL ladder (1h -> 1h -> 5m -> 5m in Hybrid, max 4 blocks total):
-                //   BP1: system[0] (or moved static prompt in subscription mode) (`static_cc` = 1h)
-                //   BP2: messages[0] (`static_cc` = 1h) — covers Turn-1 (AGENTS.md + workspace-facts + goal)
-                //   BP3: checkpoint_index > 0 (`conv_cc` = 5m)
-                //   BP4: rolling_bp_idx > 0 (`conv_cc` = 5m)
-                let cc_for_msg: Option<&Value> = if idx == 0 {
-                    if req.skip_tail_cache_write && msg_count == 1 {
-                        None
-                    } else {
-                        Some(&static_cc)
-                    }
-                } else if (is_cp && Some(idx) != rolling_bp_idx && idx != last_idx)
-                    || Some(idx) == rolling_bp_idx
-                {
-                    Some(&conv_cc)
+        // 4-slot monotonic TTL ladder (1h -> 1h -> 5m -> 5m in Hybrid, max 4 blocks total):
+        //   BP1: system[0] (or moved static prompt in subscription mode) (`static_cc` = 1h)
+        //   BP2: messages[0] (`static_cc` = 1h) — covers Turn-1 (AGENTS.md + workspace-facts + goal)
+        //   BP3: end of the checkpoint message's own blocks (`conv_cc` = 5m), falling back to the
+        //        latest earlier message (>0) with an eligible non-thinking block
+        //   BP4: rolling_bp_idx > 0 (`conv_cc` = 5m), falling back similarly if tail is thinking-only
+        let mut bp3_target: Option<(usize, usize)> = None;
+        if msg_count > 0 && !(req.skip_tail_cache_write && msg_count == 1) {
+            let start = usize::from(moved_prefix_idx == Some(0));
+            let len = wire_messages[0].1.len();
+            attach_bp_in_slice(&mut wire_messages[0].1, start, len, &static_cc);
+        }
+        for (idx, (_, blocks, cp_end)) in wire_messages.iter().enumerate().skip(1) {
+            let len = blocks.len();
+            if let Some(end) = *cp_end {
+                let end = end.min(len);
+                let cp_ok = if idx == last_idx {
+                    !req.skip_tail_cache_write && end < len
+                } else if Some(idx) == rolling_bp_idx {
+                    end < len
                 } else {
-                    None
+                    true
                 };
-                if let Some(cc) = cc_for_msg {
-                    // Attach cache_control only to the last non-thinking / non-server-tool-use block,
-                    // skipping index 0 when it holds the relocated static system prompt (BP1).
-                    let start = usize::from(moved_prefix_idx == Some(idx));
-                    if let Some(slice) = blocks.get_mut(start..)
-                        && let Some(target) = slice.iter_mut().rev().find(|b| {
-                            !matches!(
-                                b.get("type").and_then(Value::as_str),
-                                Some("thinking" | "redacted_thinking" | "server_tool_use")
-                            )
-                        })
-                        && let Some(obj) = target.as_object_mut()
-                    {
-                        obj.insert("cache_control".into(), cc.clone());
+                if cp_ok {
+                    bp3_target = Some((idx, end));
+                }
+            }
+        }
+        if let Some((cp_idx, end)) = bp3_target {
+            let start = usize::from(moved_prefix_idx == Some(cp_idx));
+            if !attach_bp_in_slice(&mut wire_messages[cp_idx].1, start, end, &conv_cc) {
+                for fallback in (1..cp_idx).rev() {
+                    let fb_start = usize::from(moved_prefix_idx == Some(fallback));
+                    let fb_len = wire_messages[fallback].1.len();
+                    if attach_bp_in_slice(
+                        &mut wire_messages[fallback].1,
+                        fb_start,
+                        fb_len,
+                        &conv_cc,
+                    ) {
+                        break;
                     }
                 }
-                json!({"role": role, "content": blocks})
-            })
+            }
+        }
+        if let Some(r_idx) = rolling_bp_idx
+            && r_idx > 0
+        {
+            for idx in (1..=r_idx).rev() {
+                let start = usize::from(moved_prefix_idx == Some(idx));
+                let len = wire_messages[idx].1.len();
+                if attach_bp_in_slice(&mut wire_messages[idx].1, start, len, &conv_cc) {
+                    break;
+                }
+            }
+        }
+        let mut final_messages: Vec<Value> = wire_messages
+            .into_iter()
+            .map(|(role, blocks, _)| json!({"role": role, "content": blocks}))
             .collect();
 
         // Append ephemeral per-turn notes AFTER all `cache_control` breakpoints are placed so
@@ -358,9 +394,13 @@ impl AnthropicProvider {
                 }
                 _ => {}
             }
+            let diag_key = req
+                .diagnosis_session_id
+                .as_deref()
+                .unwrap_or(&req.session_id);
             if self.cache_diagnosis
                 && let Ok(guard) = self.last_message_id.lock()
-                && let Some(ref prev_id) = *guard
+                && let Some(prev_id) = guard.get(diag_key)
             {
                 m.insert(
                     "diagnostics".into(),
@@ -373,7 +413,28 @@ impl AnthropicProvider {
     }
 }
 
-fn first_user_text(messages: &[(String, Vec<Value>, bool)]) -> &str {
+/// Attaches `cache_control` to the last non-thinking / non-server-tool-use block in `start..end`.
+/// Returns `true` if a block in the slice was marked (or already held a breakpoint).
+fn attach_bp_in_slice(blocks: &mut [Value], start: usize, end: usize, cc: &Value) -> bool {
+    let Some(slice) = blocks.get_mut(start..end) else {
+        return false;
+    };
+    let Some(target) = slice.iter_mut().rev().find(|b| {
+        !matches!(
+            b.get("type").and_then(Value::as_str),
+            Some("thinking" | "redacted_thinking" | "server_tool_use")
+        )
+    }) else {
+        return false;
+    };
+    if let Some(obj) = target.as_object_mut() {
+        obj.entry("cache_control").or_insert_with(|| cc.clone());
+        return true;
+    }
+    false
+}
+
+fn first_user_text(messages: &[(String, Vec<Value>, Option<usize>)]) -> &str {
     messages
         .iter()
         .find(|(role, _, _)| role == "user")
@@ -509,7 +570,7 @@ fn encode_blocks(
 /// `tool_use`); replaying it unanswered is an HTTP 400 on every later request of the session.
 /// The last message is kept whole: after `pause_turn` its pending call is what the API resumes,
 /// and the result of an earlier call may sit in a later assistant message.
-fn drop_unanswered_server_tool_uses(messages: &mut [(String, Vec<Value>, bool)]) {
+fn drop_unanswered_server_tool_uses(messages: &mut [(String, Vec<Value>, Option<usize>)]) {
     let answered: std::collections::HashSet<String> = messages
         .iter()
         .flat_map(|(_, blocks, _)| blocks)

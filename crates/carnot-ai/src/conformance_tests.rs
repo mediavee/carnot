@@ -137,6 +137,7 @@ fn sample_request(model: &str, messages: Vec<Message>) -> ProviderRequest {
         skip_tail_cache_write: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
+        diagnosis_session_id: None,
     }
 }
 

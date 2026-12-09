@@ -111,6 +111,9 @@ pub struct Agent {
     /// Live runtime prefix-freeze fingerprint checked before every provider request (< 5 µs)
     /// to detect unexpected static-prefix or reused-history cache breaks immediately.
     last_prefix_state: Mutex<Option<PrefixFingerprint>>,
+    /// Last message inherited from a forked parent, where the parent's latest request wrote its
+    /// cache entry; BP3 targets it until this agent completes its own first request.
+    inherited_tail: Mutex<Option<usize>>,
     /// Provider-billed context tokens from the previous turn on the same unbroken prefix,
     /// used to compute `SessionMetrics::prefix_retention_rate()`.
     last_prompt_context_tokens: Mutex<Option<u64>>,
@@ -154,13 +157,20 @@ impl Agent {
             &tools.specs(),
             provider.supports_native_tool_search(),
         );
+        let static_prompt = effective_static_system_prompt(&config);
+        let wire_prefix_hash = carnot_session::compute_wire_prefix_hash(
+            &static_prompt,
+            &tool_specs,
+            &config.native_web,
+        );
         let session_dir = persist_session.then_some(config.session_dir.as_path());
-        let session = SessionStore::create_with_workspace(
+        let session = SessionStore::create_with_wire_prefix(
             session_dir,
             Some(config.workspace_root.clone()),
             config.model.clone(),
-            effective_static_system_prompt(&config),
+            static_prompt,
             tool_specs,
+            wire_prefix_hash,
         )?;
         Ok(Self::from_session(
             config,
@@ -309,19 +319,27 @@ impl Agent {
             &tools.specs(),
             provider.supports_native_tool_search(),
         );
+        let static_prompt = effective_static_system_prompt(&config);
+        let wire_prefix_hash = carnot_session::compute_wire_prefix_hash(
+            &static_prompt,
+            &tool_specs,
+            &config.native_web,
+        );
         let session_dir = persist_session.then_some(config.session_dir.as_path());
-        let session = SessionStore::from_forked_snapshot_with_cache_key(
+        let session = SessionStore::from_forked_snapshot_with_wire_prefix(
             session_dir,
             Some(config.workspace_root.clone()),
             config.model.clone(),
-            effective_static_system_prompt(&config),
+            static_prompt,
             tool_specs,
             parent_messages,
             checkpoint_index,
             inherited_cache_key_id,
+            Some(wire_prefix_hash),
         )?;
-        let already_started = !session.active_messages().is_empty();
-        Ok(Self::from_session(
+        let inherited_tail = session.active_messages().len().checked_sub(1);
+        let already_started = inherited_tail.is_some();
+        let agent = Self::from_session(
             config,
             provider,
             tools,
@@ -329,7 +347,11 @@ impl Agent {
             session,
             already_started,
             question_broker,
-        ))
+        );
+        *agent.inherited_tail.try_lock().map_err(|_| {
+            carnot_core::CarnotError::Session("fresh agent state is locked".into())
+        })? = inherited_tail;
+        Ok(agent)
     }
 
     fn from_session(
@@ -345,26 +367,53 @@ impl Agent {
             hydrate_anchors_from_session(session.active_messages());
         let events = Arc::new(EventLog::new());
 
-        // Detect tool-set drift on `--resume` / `--resume --fork` (e.g. session originally ran with
-        // `--web` and was resumed without it): refresh `prefix_hash` so `prompt_cache_key` stays
-        // accurate and emit `PrefixAudit { stable: false }`.
+        // Detect tool-set or native-web drift on `--resume` / `--resume --fork` (e.g. session
+        // originally ran with `--web` and was resumed without it): persist a prefix-drift entry
+        // so stale signed thinking blocks stay stripped across reloads and H1 -> H2 -> H1 switches.
         let live_wire_tools = tool_search::effective_tools_for_provider(
             &tools.specs(),
             provider.supports_native_tool_search(),
         );
-        if let Ok(live_hash) = carnot_session::compute_static_prefix_hash(
+        let live_wire_hash = carnot_session::compute_wire_prefix_hash(
             &session.static_system_prompt,
             &live_wire_tools,
-        ) && live_hash != session.prefix_hash
-        {
-            let old_hash = std::mem::replace(&mut session.prefix_hash, live_hash.clone());
-            events.push(AgentEvent::PrefixAudit {
-                prefix_hash: live_hash,
-                stable: false,
-                note: Some(format!(
-                    "session resumed with a different tool set than saved header ({old_hash}); provider prompt cache will cold-start"
-                )),
-            });
+            &config.native_web,
+        );
+        if let Ok(live_tools_hash) = carnot_session::compute_static_prefix_hash(
+            &session.static_system_prompt,
+            &live_wire_tools,
+        ) {
+            let prefix_changed = match session.wire_prefix_hash.as_deref() {
+                Some(saved_wire) => saved_wire != live_wire_hash,
+                None => live_tools_hash != session.prefix_hash,
+            };
+            // Legacy JSONL headers written before `wire_prefix_hash` existed cannot prove whether
+            // provider-native web tools were enabled when old signed thinking blocks were created;
+            // strip unknown-origin signed thinking once and record the current wire prefix hash.
+            let legacy_untracked_thinking = session.wire_prefix_hash.is_none()
+                && session
+                    .active_messages()
+                    .iter()
+                    .any(|m| m.has_signed_thinking());
+            if prefix_changed || legacy_untracked_thinking {
+                let old_hash = session.prefix_hash.clone();
+                if session
+                    .record_prefix_drift(&live_tools_hash, &live_wire_hash)
+                    .is_err()
+                {
+                    session.prefix_hash.clone_from(&live_tools_hash);
+                    session.strip_active_thinking();
+                }
+                if prefix_changed {
+                    events.push(AgentEvent::PrefixAudit {
+                        prefix_hash: live_tools_hash,
+                        stable: false,
+                        note: Some(format!(
+                            "session resumed with a different tool set or native_web config than saved header ({old_hash}); provider prompt cache will cold-start"
+                        )),
+                    });
+                }
+            }
         }
 
         events.push(AgentEvent::SessionStarted {
@@ -408,6 +457,7 @@ impl Agent {
             goal_controller: std::sync::RwLock::new(None),
             deferred_server_descriptions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             last_prefix_state: Mutex::new(None),
+            inherited_tail: Mutex::new(None),
             last_prompt_context_tokens: Mutex::new(None),
             effect_locks: ToolEffectLocks::default(),
             active_segment: Mutex::new(SegmentTracker::default()),

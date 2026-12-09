@@ -23,13 +23,14 @@ use carnot_core::{
 };
 use futures_util::StreamExt;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const API_ID: &str = "anthropic-messages";
+const MAX_TRACKED_SESSIONS: usize = 1_024;
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const HTTP_HEADERS_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -97,7 +98,9 @@ pub struct AnthropicProvider {
     client: reqwest::Client,
     spec: ResolvedProviderSpec,
     cache_diagnosis: bool,
-    last_message_id: Arc<std::sync::Mutex<Option<String>>>,
+    /// Last response id per `ProviderRequest::session_id`: one provider instance serves the
+    /// coordinator and its subagents, whose cache diagnostics must not cross sessions.
+    last_message_id: Arc<std::sync::Mutex<HashMap<String, String>>>,
     wire_hook: Option<Arc<dyn AnthropicWireHook>>,
 }
 
@@ -154,7 +157,7 @@ impl AnthropicProvider {
             client,
             spec,
             cache_diagnosis,
-            last_message_id: Arc::new(std::sync::Mutex::new(None)),
+            last_message_id: Arc::new(std::sync::Mutex::new(HashMap::new())),
             wire_hook: None,
         }
     }
@@ -242,6 +245,18 @@ impl Provider for AnthropicProvider {
         self.supports_effort(model) && self.thinking_mode(model) != Some("budget")
     }
 
+    fn max_output_affects_cache(&self, model: &str) -> bool {
+        self.thinking_mode(model) == Some("budget")
+    }
+
+    fn thinking_binds_prefix(&self, model: &str) -> bool {
+        self.thinking_mode(model).is_some()
+    }
+
+    fn uses_explicit_cache_breakpoints(&self, _model: &str) -> bool {
+        true
+    }
+
     fn stream(
         &self,
         request: ProviderRequest,
@@ -324,6 +339,11 @@ impl Provider for AnthropicProvider {
             let pricing = self.spec.effective_pricing(&request.model);
             let default_ttl = request.cache_ttl;
             let last_msg_id = Arc::clone(&self.last_message_id);
+            let diag_session_id = request
+                .diagnosis_session_id
+                .clone()
+                .unwrap_or_else(|| request.session_id.clone());
+            let record_diag_id = !request.skip_tail_cache_write;
             let origin = ContentOrigin::new(API_ID, &self.spec.provider_id, &request.model);
             let stream_hook = self.wire_hook.clone();
             let declared_tools: Vec<String> = if stream_hook.is_some() {
@@ -433,10 +453,14 @@ impl Provider for AnthropicProvider {
                     return;
                 }
 
-                if let Some(mid) = state.message_id
+                if record_diag_id
+                    && let Some(mid) = state.message_id
                     && let Ok(mut g) = last_msg_id.lock()
                 {
-                    *g = Some(mid);
+                    if g.len() >= MAX_TRACKED_SESSIONS && !g.contains_key(&diag_session_id) {
+                        g.clear();
+                    }
+                    g.insert(diag_session_id, mid);
                 }
                 state.usage.compute_cost(pricing);
                 let content: Vec<ContentBlock> = state

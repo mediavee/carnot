@@ -10,6 +10,8 @@ pub(crate) struct SegmentTracker {
     pub(crate) files_edited: Vec<String>,
     pub(crate) handles_created: Vec<String>,
     pub(crate) failed_attempts: Vec<String>,
+    /// Previously failing commands whose latest run exited 0 (their failure entry is dropped).
+    pub(crate) passed_checks: Vec<String>,
 }
 
 impl SegmentTracker {
@@ -68,8 +70,23 @@ impl SegmentTracker {
                     Self::push_unique(&mut self.files_edited, p.to_string());
                 }
             }
+            "Bash"
+                if !out.is_error
+                    && out.details.get("exit_code").and_then(Value::as_i64) == Some(0) =>
+            {
+                if let Some(cmd) = input.get("command").and_then(|v| v.as_str()) {
+                    let failed_prefix = format!("`{cmd}` -> ");
+                    let failures = self.failed_attempts.len();
+                    self.failed_attempts
+                        .retain(|f| !f.starts_with(&failed_prefix));
+                    if self.failed_attempts.len() < failures {
+                        Self::push_unique(&mut self.passed_checks, cmd.to_string());
+                    }
+                }
+            }
             "Bash" if out.is_error => {
                 if let Some(cmd) = input.get("command").and_then(|v| v.as_str()) {
+                    self.passed_checks.retain(|c| c != cmd);
                     let first_line = out
                         .text_only()
                         .lines()

@@ -63,6 +63,11 @@ pub enum BoundaryAction {
         signal: String,
         message: String,
     },
+    /// Send a note on the next request only, after every cache breakpoint; never persisted.
+    AppendEphemeralAdvisory {
+        signal: String,
+        message: String,
+    },
     /// Append a `system` note and request another turn even when the model produced no tool calls.
     ContinueRun {
         signal: String,

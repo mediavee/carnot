@@ -808,22 +808,23 @@ async fn e2e_resumed_session_anchors_user_prompt_not_harness_text() {
         .expect("build2");
     agent2.compact_now().await.expect("compact_now");
 
-    let summary = agent2
-        .active_messages()
-        .await
-        .first()
-        .map(|m| m.text_concat())
-        .unwrap_or_default();
-    let anchor = summary
-        .split("[carnot:anchored-objective]")
-        .nth(1)
-        .and_then(|rest| rest.split("\n[carnot:").next())
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    assert_eq!(
-        anchor, "OBJECTIVE_ALPHA: fix the parser without touching tests",
-        "resumed anchor must be the user's prompt only; summary was:\n{summary}"
+    // The Turn-1 message stays verbatim at the head, so the summary points at it instead of
+    // re-anchoring a copy that could pick up harness text.
+    let active = agent2.active_messages().await;
+    let head = active[0].text_concat();
+    let summary = active[1].text_concat();
+    assert!(
+        summary.starts_with("[carnot:compaction "),
+        "summary follows the kept head; got:\n{summary}"
+    );
+    assert!(
+        head.contains("OBJECTIVE_ALPHA: fix the parser without touching tests"),
+        "kept head must carry the user's prompt; head was:\n{head}"
+    );
+    assert!(
+        !summary.contains("[carnot:anchored-objective]")
+            && summary.contains("the user's text in the first message above"),
+        "resumed summary must defer to the kept head; summary was:\n{summary}"
     );
     assert!(
         !summary.contains("[carnot:user-followups]"),
@@ -989,8 +990,14 @@ async fn e2e_cache_warm_semantic_compaction_preserves_full_goal_and_bash_cwd() {
     // Verify post-compaction context (reqs[4]) retains the FULL verbatim final constraint (>char 1200) AND semantic handoff!
     let post_compact_ctx = msgs_json(&reqs[4].messages);
     assert!(
-        post_compact_ctx.contains("[carnot:anchored-objective]"),
-        "missing anchored objective header"
+        reqs[4].messages[0]
+            .text_concat()
+            .contains("CRITICAL_FINAL_TOLERANCE=1e-12_OUTPUT=/app/result.json"),
+        "the Turn-1 message carrying the full goal must stay at the head"
+    );
+    assert!(
+        post_compact_ctx.contains("the user's text in the first message above"),
+        "the summary must point at the kept head instead of duplicating the goal"
     );
     assert!(
         post_compact_ctx.contains("CRITICAL_FINAL_TOLERANCE=1e-12_OUTPUT=/app/result.json"),
@@ -1342,20 +1349,28 @@ async fn e2e_official_rust_extensions_preserve_static_prefix_invariance() {
         "official extensions must not mutate the static system prompt"
     );
 
-    // On non-native providers with a small non-MCP extension set (<=6), tools (`WebFetch`,
-    // `WebSearch`, `LspQuery`) are promoted directly for 1-step calls without `ToolSearch` /
-    // `CallDeferredTool` overhead, while remaining deferred natively on Anthropic.
+    // On non-native providers, deferred schemas heavier than `DIRECT_PROMOTE_MAX_TOKENS` stay
+    // behind `ToolSearch` / `CallDeferredTool` instead of joining the eager prefix.
     let eager_names: Vec<&str> = ext_reqs[0]
         .tools
         .iter()
         .filter(|t| !t.defer_loading)
         .map(|t| t.name.as_str())
         .collect();
-    assert!(eager_names.contains(&"WebFetch"));
-    assert!(eager_names.contains(&"WebSearch"));
-    assert!(eager_names.contains(&"LspQuery"));
-    assert!(!eager_names.contains(&"ToolSearch"));
-    assert!(!eager_names.contains(&"CallDeferredTool"));
+    assert!(!eager_names.contains(&"WebFetch"), "eager: {eager_names:?}");
+    assert!(
+        !eager_names.contains(&"WebSearch"),
+        "eager: {eager_names:?}"
+    );
+    assert!(!eager_names.contains(&"LspQuery"), "eager: {eager_names:?}");
+    assert!(
+        eager_names.contains(&"ToolSearch"),
+        "eager: {eager_names:?}"
+    );
+    assert!(
+        eager_names.contains(&"CallDeferredTool"),
+        "eager: {eager_names:?}"
+    );
 
     // Now test `WebMode::Auto` with a native-web-capable provider AND server `PauseTurn` continuations:
     //   1. Native search & fetch flags are enabled on `ProviderRequest::native_web`
@@ -1860,8 +1875,7 @@ async fn e2e_subagent_fork_vs_fresh_and_cross_provider_registry_routing() {
             "Subagent",
             json!({
                 "task": "Verify what anchor we discussed",
-                "fork": true,
-                "effort": "low"
+                "fork": true
             }),
         )]),
         ScriptedTurn::text("Child saw fork!"),
@@ -1924,7 +1938,16 @@ async fn e2e_subagent_fork_vs_fresh_and_cross_provider_registry_routing() {
         reqs[0].static_system_prompt, reqs[2].static_system_prompt,
         "forked subagent must share byte-identical static prefix"
     );
-    assert_eq!(reqs[2].effort, carnot::ReasoningEffort::Low);
+    assert_eq!(
+        reqs[2].effort, reqs[1].effort,
+        "a fork keeps the parent's effort so the inherited prefix stays cached"
+    );
+    let inherited = reqs[2].messages.len() - 1;
+    assert_eq!(
+        reqs[2].checkpoint_index,
+        Some(inherited - 1),
+        "the fork's BP3 sits on the parent's last cached message"
+    );
 
     // 2. Fresh child (reqs[4]) MUST NOT see parent's anchor!
     let fresh_child_msgs = msgs_json(&reqs[4].messages);
@@ -4282,4 +4305,37 @@ async fn e2e_cassette_record_offline_replay_and_fork_at_turn_2() {
     assert_eq!(fork_report.live_tool_calls, 1);
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(feature = "ext-subagent")]
+#[tokio::test]
+async fn e2e_fork_with_another_model_is_rejected_before_a_cold_rewrite() {
+    let dir = std::env::temp_dir().join(format!("carnot-fork-guard-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    let faux = Arc::new(FauxProvider::new(vec![
+        ScriptedTurn::tool_calls(vec![(
+            "fg1",
+            "Subagent",
+            json!({"task": "check", "fork": true, "model": "some-other-model"}),
+        )]),
+        ScriptedTurn::text("parent done"),
+    ]));
+    let agent = CarnotBuilder::new(dir.clone())
+        .sandbox(false)
+        .persist_session(false)
+        .subagent(true)
+        .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
+        .build()
+        .expect("build");
+    let out = agent.prompt("fork on another model").await.expect("prompt");
+    assert_eq!(out.final_text, "parent done");
+
+    let reqs = faux.recorded_requests();
+    assert_eq!(reqs.len(), 2, "no child request may be sent");
+    let after = msgs_json(&reqs[1].messages);
+    assert!(
+        after.contains("must keep the parent's model"),
+        "expected the fork guard error: {after}"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

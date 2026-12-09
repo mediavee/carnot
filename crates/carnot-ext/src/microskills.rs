@@ -10,6 +10,7 @@
 use crate::{BoxFuture, Module};
 use carnot_core::{CarnotConfig, Result};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -434,8 +435,9 @@ fn collect_workspace_facts(
     load_context_files: bool,
     load_skills: bool,
 ) -> String {
+    // Worktree-invariant content first and `cwd`/`git_branch` last, so worktrees of one repo
+    // produce identical turn-1 text up to the final lines.
     let mut facts: Vec<String> = Vec::new();
-    facts.push(format!("cwd: {}", root.display()));
 
     let userland = if cfg!(target_os = "macos") {
         "macOS (BSD userland: `sed -i ''`, no GNU-only flags)"
@@ -480,24 +482,24 @@ fn collect_workspace_facts(
         facts.push("toolchain: go (`go test ./...`)".into());
     }
 
-    if let Some(branch) = fast_git_branch(root) {
-        facts.push(format!("git_branch: {branch}"));
-    }
-
-    let mut out = format!("[workspace-facts]\n{}", facts.join("\n"));
-    if let Some(files_map) = overview {
-        out.push_str("\nfiles:\n");
-        out.push_str(&files_map);
-    }
+    let mut sections: Vec<String> = Vec::new();
     if load_context_files && let Some(instr) = load_repo_instructions(root) {
-        out.push_str("\n\n");
-        out.push_str(&instr);
+        sections.push(instr);
     }
     if load_skills && let Some(skills) = load_agent_skills(root, extra_skills_dirs) {
-        out.push_str("\n\n");
-        out.push_str(&skills);
+        sections.push(skills);
     }
-    out
+    let mut workspace = format!("[workspace-facts]\n{}", facts.join("\n"));
+    if let Some(files_map) = overview {
+        workspace.push_str("\nfiles:\n");
+        workspace.push_str(files_map.trim_end());
+    }
+    let _ = write!(workspace, "\ncwd: {}", root.display());
+    if let Some(branch) = fast_git_branch(root) {
+        let _ = write!(workspace, "\ngit_branch: {branch}");
+    }
+    sections.push(workspace);
+    sections.join("\n\n")
 }
 
 impl Module for ExecMicroSkillsModule {
@@ -576,6 +578,28 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&extra_root);
+    }
+
+    #[test]
+    fn worktree_specific_facts_come_last() {
+        let base = std::env::temp_dir().join(format!("carnot-order-{}", uuid::Uuid::new_v4()));
+        let facts_for = |name: &str| {
+            let root = base.join(name);
+            fs::create_dir_all(root.join("src")).expect("mkdir");
+            fs::write(root.join("AGENTS.md"), "Run the tests.").expect("agents");
+            fs::write(root.join("src/lib.rs"), "").expect("src");
+            collect_workspace_facts(&root, &[], true, false)
+        };
+        let (a, b) = (facts_for("wt-a"), facts_for("wt-b"));
+        assert!(a.starts_with("[project-instructions:AGENTS.md]"), "{a}");
+        let cwd_at = a.find("\ncwd: ").expect("cwd line");
+        assert_eq!(
+            a[..cwd_at],
+            b[..cwd_at],
+            "worktrees share everything before `cwd`"
+        );
+        assert!(!a[cwd_at + 1..].contains("files:"), "{a}");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
