@@ -293,12 +293,16 @@ impl AnthropicProvider {
                 .map(|n| json!({"type": "text", "text": n}))
                 .collect();
             if !note_blocks.is_empty() {
-                let append_to_last_user = final_messages
-                    .last()
-                    .and_then(|m| m.get("role"))
-                    .and_then(Value::as_str)
-                    == Some("user");
-                if append_to_last_user
+                // A trailing `system` turn may only end the array or precede an assistant turn,
+                // so the notes join it instead of following it as a new user turn (HTTP 400).
+                let append_to_last = matches!(
+                    final_messages
+                        .last()
+                        .and_then(|m| m.get("role"))
+                        .and_then(Value::as_str),
+                    Some("user" | "system")
+                );
+                if append_to_last
                     && let Some(arr) = final_messages
                         .last_mut()
                         .and_then(|m| m.get_mut("content"))
