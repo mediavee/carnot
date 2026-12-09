@@ -54,6 +54,12 @@ impl Provider for ResilientProvider {
             .is_some_and(|p| p.effort_preserves_cache(model))
     }
 
+    fn max_output_affects_cache(&self, model: &str) -> bool {
+        self.providers
+            .first()
+            .is_some_and(|p| p.max_output_affects_cache(model))
+    }
+
     fn rolling_cache_ttl_ms(&self, model: &str, ttl: carnot_core::CacheTtl) -> u64 {
         self.providers.first().map_or(
             match ttl {

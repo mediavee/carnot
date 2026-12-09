@@ -8,6 +8,7 @@ use carnot_core::{
 use carnot_ext::prefix_guard::static_system_prompt;
 use carnot_tools::ToolRegistry;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -75,6 +76,32 @@ pub(crate) struct PrefixFingerprint {
     pub(crate) static_hash: String,
     pub(crate) msg_count: usize,
     pub(crate) msg_prefix_hash: String,
+    /// Request parameters the provider renders into the cached prefix (thinking budget inputs).
+    pub(crate) cached_params: String,
+    /// Tokens the provider reported cached (read + written) for this request; `0` until usage.
+    pub(crate) cached_prefix_tokens: u64,
+    /// Whether this request wrote explicit cache entries (breakpoint-based caching).
+    pub(crate) wrote_cache: bool,
+    pub(crate) request_start_ms: u64,
+}
+
+/// Request parameters that change the cached messages prefix when they change: the effort or
+/// output cap where they drive `thinking` settings. `cache_ttl` is left out on purpose: the TTL
+/// of a breakpoint is not part of the cached content, so switching it reuses the same entries.
+pub(crate) fn cached_request_params(
+    provider: &dyn carnot_ai::Provider,
+    model: &str,
+    effort: carnot_core::ReasoningEffort,
+    max_output_tokens: u32,
+) -> String {
+    let mut params = String::new();
+    if !provider.effort_preserves_cache(model) {
+        let _ = write!(params, "effort={effort:?};");
+    }
+    if provider.max_output_affects_cache(model) {
+        let _ = write!(params, "max_output_tokens={max_output_tokens};");
+    }
+    params
 }
 
 pub(crate) fn compute_wire_static_hash(

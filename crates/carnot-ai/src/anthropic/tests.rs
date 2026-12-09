@@ -714,3 +714,94 @@ fn wire_hook_relocates_static_prompt_and_preserves_4slot_cache_ladder() {
         "must respect Anthropic 4-breakpoint limit (got {cc_count})"
     );
 }
+
+fn cache_marks(body: &Value) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for (mi, m) in body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .enumerate()
+    {
+        for (bi, b) in m["content"].as_array().expect("content").iter().enumerate() {
+            if b.get("cache_control").is_some() {
+                out.push((mi, bi));
+            }
+        }
+    }
+    out
+}
+
+fn tool_turn(id: &str) -> [Message; 2] {
+    [
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: "Read".into(),
+                input: json!({"file_path": "a.rs"}),
+                invalid_json: None,
+                provider_meta: None,
+                origin: None,
+            }],
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                content: vec![ToolResultBlock::text("ok")],
+                is_error: false,
+            }],
+        },
+    ]
+}
+
+#[test]
+fn bp3_lands_on_the_previous_request_tail() {
+    let p = AnthropicProvider::new("test-key".into());
+    let mut messages = vec![Message::user_text("turn 1")];
+    for i in 0..3 {
+        messages.extend(tool_turn(&format!("tu_{i}")));
+    }
+    let mut req = server_call_request(messages);
+    // The previous request ended at message 4 (`tu_1` result); this one adds `tu_2`.
+    req.checkpoint_index = Some(4);
+    let body = p.build_body(&req);
+    assert_eq!(cache_marks(&body), vec![(0, 0), (4, 0), (6, 0)]);
+}
+
+#[test]
+fn bp3_marks_the_inherited_tail_inside_a_merged_fork_prompt() {
+    let p = AnthropicProvider::new("test-key".into());
+    let mut messages = vec![Message::user_text("turn 1")];
+    messages.extend(tool_turn("tu_parent"));
+    // Forked child: its prompt merges into the parent's last tool-result message.
+    messages.push(Message::user_text("child task"));
+    let mut req = server_call_request(messages);
+    req.checkpoint_index = Some(2);
+    let body = p.build_body(&req);
+    assert_eq!(body["messages"].as_array().map(Vec::len), Some(3));
+    assert_eq!(
+        cache_marks(&body),
+        vec![(0, 0), (2, 0), (2, 1)],
+        "BP3 on the parent's tail block, BP4 on the child prompt"
+    );
+}
+
+#[test]
+fn cache_diagnosis_previous_id_never_crosses_sessions() {
+    let mut p = AnthropicProvider::new("test-key".into());
+    p.cache_diagnosis = true;
+    p.last_message_id
+        .lock()
+        .expect("lock")
+        .insert("parent".into(), "msg_parent".into());
+    let mut req = server_call_request(vec![Message::user_text("hi")]);
+    req.session_id = "worker".into();
+    assert!(p.build_body(&req).get("diagnostics").is_none());
+    req.session_id = "parent".into();
+    assert_eq!(
+        p.build_body(&req)["diagnostics"]["previous_message_id"],
+        "msg_parent"
+    );
+}

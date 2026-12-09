@@ -38,7 +38,7 @@ impl Tool for SendMessageTool {
                     "interrupt": { "type": "boolean", "description": "Steer mid-turn instead of queuing" }
                 }
             }),
-            defer_loading: false,
+            defer_loading: true,
         }
     }
 

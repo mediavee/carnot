@@ -6,8 +6,8 @@ use crate::compaction::{
     clip_anchor_text, effective_proactive_trigger, execute_compaction, pin_followup,
 };
 use crate::context::{
-    PrefixFingerprint, compute_messages_prefix_hash, compute_wire_static_hash,
-    current_utc_date_ymd, is_repetition_dominated,
+    PrefixFingerprint, cached_request_params, compute_messages_prefix_hash,
+    compute_wire_static_hash, current_utc_date_ymd, is_repetition_dominated,
 };
 use crate::scheduler::EagerLaunch;
 use crate::{Agent, RunOutcome, add_cost_micros, tool_search};
@@ -254,7 +254,8 @@ impl Agent {
             }
         }
 
-        // Collect per-prompt module injections (`before_prompt`: durable vs ephemeral)
+        // Collect per-prompt module injections (`before_prompt`: durable vs ephemeral). Ephemeral
+        // notes ride on the next completed request only, then make room for per-step advisories.
         let mut ephemeral_notes: Vec<String> = Vec::new();
         let mut durable_notes: Vec<String> = Vec::new();
         if !continue_existing {
@@ -314,6 +315,9 @@ impl Agent {
         let mut consecutive_pause_turns: u8 = 0;
         let mut idle_turn_streak: u32 = 0;
         let mut empty_reply_retried = false;
+        // `(cached prefix tokens, request start)` of the previous request when this one should
+        // read at least that prefix back from the provider cache.
+        let mut cache_baseline: Option<(u64, u64)>;
 
         for _step in 0..self.config.max_turns {
             if cancel.is_cancelled() {
@@ -352,6 +356,20 @@ impl Agent {
                 }
             }
 
+            // BP3 slides to the previous request's tail: that request wrote a cache entry there,
+            // so the read point exists even when this turn appends more than 20 lookback positions.
+            let previous_tail = self
+                .last_prefix_state
+                .lock()
+                .await
+                .as_ref()
+                .filter(|p| p.provider == active_provider.name() && p.model == eff_cfg.model)
+                .and_then(|p| p.msg_count.checked_sub(1))
+                .or(*self.inherited_tail.lock().await);
+            let request_start_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+
             let (req, turn_num, ctx_est) = {
                 let s = self.session.lock().await;
                 let ctx_est = s.effective_context_tokens();
@@ -370,8 +388,10 @@ impl Agent {
                     tools: wire_tools,
                     prefix_hash: proj.prefix_hash,
                     session_id: proj.cache_key_id,
+                    checkpoint_index: previous_tail
+                        .filter(|&i| i < proj.messages.len())
+                        .or(proj.checkpoint_index),
                     messages: proj.messages,
-                    checkpoint_index: proj.checkpoint_index,
                     cache_ttl: eff_cfg.cache_ttl,
                     effort: turn_effort,
                     max_output_tokens: eff_cfg.max_output_tokens,
@@ -393,8 +413,15 @@ impl Agent {
                     &req.native_web,
                 );
                 let persisted_slice = &req.messages;
+                let cached_params = cached_request_params(
+                    active_provider.as_ref(),
+                    &req.model,
+                    req.effort,
+                    req.max_output_tokens,
+                );
                 let mut prev_guard = self.last_prefix_state.lock().await;
                 let mut detected_break: Option<(String, String, String)> = None;
+                cache_baseline = None;
                 if let Some(ref prev) = *prev_guard
                     && prev.provider == prov_name
                     && prev.model == req.model
@@ -404,6 +431,13 @@ impl Agent {
                             "static prefix (system/tools/native_web) mutated mid-session".into(),
                             prev.static_hash.clone(),
                             static_hash.clone(),
+                        ));
+                    } else if prev.cached_params != cached_params {
+                        detected_break = Some((
+                            "cached request parameters (thinking effort/budget) changed mid-session"
+                                .into(),
+                            prev.cached_params.clone(),
+                            cached_params.clone(),
                         ));
                     } else if persisted_slice.len() < prev.msg_count {
                         detected_break = Some((
@@ -428,6 +462,9 @@ impl Agent {
                                 reused_hash,
                             ));
                         }
+                    }
+                    if detected_break.is_none() && prev.wrote_cache {
+                        cache_baseline = Some((prev.cached_prefix_tokens, prev.request_start_ms));
                     }
                 } else {
                     self.events.push(AgentEvent::PrefixAudit {
@@ -459,9 +496,18 @@ impl Agent {
                     static_hash,
                     msg_count: persisted_slice.len(),
                     msg_prefix_hash: compute_messages_prefix_hash(persisted_slice),
+                    cached_params,
+                    cached_prefix_tokens: 0,
+                    wrote_cache: false,
+                    request_start_ms,
                 });
             }
 
+            let expected_uncached_tokens: u64 = req
+                .ephemeral_tail_notes
+                .iter()
+                .map(|n| carnot_core::estimate_text_tokens(n))
+                .sum();
             let message_id = reserved_message_id
                 .get_or_insert_with(carnot_session::new_entry_id)
                 .clone();
@@ -693,6 +739,17 @@ impl Agent {
                     "turn_usage"
                 );
             }
+            self.check_cache_integrity(
+                turn_num,
+                &usage,
+                cache_baseline,
+                request_start_ms,
+                expected_uncached_tokens,
+                active_provider.rolling_cache_ttl_ms(&eff_cfg.model, eff_cfg.cache_ttl),
+            )
+            .await;
+            ephemeral_notes.clear();
+            *self.inherited_tail.lock().await = None;
             {
                 let mut s = self.session.lock().await;
                 s.record_usage(turn_num, usage.clone())?;
@@ -870,6 +927,11 @@ impl Agent {
                             self.events
                                 .push(AgentEvent::ModuleAdvisory { signal, message });
                         }
+                        BoundaryAction::AppendEphemeralAdvisory { signal, message } => {
+                            ephemeral_notes.push(message.clone());
+                            self.events
+                                .push(AgentEvent::ModuleAdvisory { signal, message });
+                        }
                         BoundaryAction::ContinueRun { signal, message } => {
                             let note = if message.trim().is_empty() {
                                 "Continue working on the remaining tasks.".to_string()
@@ -1030,6 +1092,61 @@ impl Agent {
             metrics,
             halted_reason,
         })
+    }
+
+    /// Compares the provider-reported cache usage with what the previous request left cached
+    /// (arXiv:2612.11850 two-number check): a short read inside the TTL means the server lost or
+    /// never matched the previous entry; uncached input beyond the ephemeral notes means part of
+    /// the persisted conversation sat after the last breakpoint.
+    async fn check_cache_integrity(
+        &self,
+        turn: u64,
+        usage: &Usage,
+        baseline: Option<(u64, u64)>,
+        request_start_ms: u64,
+        expected_uncached_tokens: u64,
+        ttl_ms: u64,
+    ) {
+        let wrote_cache = usage.cache_write_5m_tokens + usage.cache_write_1h_tokens > 0;
+        let cached_prefix =
+            usage.cache_read_tokens + usage.cache_write_5m_tokens + usage.cache_write_1h_tokens;
+        if let Some(fp) = self.last_prefix_state.lock().await.as_mut() {
+            fp.cached_prefix_tokens = cached_prefix;
+            fp.wrote_cache = wrote_cache;
+        }
+        if let Some((expected, prev_start_ms)) = baseline
+            && request_start_ms.saturating_sub(prev_start_ms) < ttl_ms * 9 / 10
+            && expected.saturating_sub(usage.cache_read_tokens) > (expected / 20).max(512)
+        {
+            self.metrics.lock().await.server_cache_shortfalls += 1;
+            tracing::warn!(
+                target: "carnot::cache",
+                turn,
+                expected_cached = expected,
+                cache_read = usage.cache_read_tokens,
+                "server_cache_shortfall"
+            );
+            self.events.push(AgentEvent::CacheShortfallDetected {
+                turn,
+                expected_cached_tokens: expected,
+                cache_read_tokens: usage.cache_read_tokens,
+            });
+        }
+        if wrote_cache && usage.input_tokens > expected_uncached_tokens + 256 {
+            self.metrics.lock().await.uncached_tail_warnings += 1;
+            tracing::warn!(
+                target: "carnot::cache",
+                turn,
+                uncached_input = usage.input_tokens,
+                expected_uncached = expected_uncached_tokens,
+                "uncached_tail"
+            );
+            self.events.push(AgentEvent::UncachedTailDetected {
+                turn,
+                uncached_input_tokens: usage.input_tokens,
+                expected_uncached_tokens,
+            });
+        }
     }
 
     async fn compact_with_mode(

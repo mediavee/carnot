@@ -160,10 +160,11 @@ pub(crate) struct Cli {
     #[arg(long = "no-web")]
     pub(crate) no_web: bool,
 
-    /// Web extension mode: `auto` (prefer native provider search/fetch, fallback local), `native`, or `local`
+    /// Web extension mode: `auto` (prefer native provider search/fetch, fallback local), `native`, or `local`.
+    /// Defaults to `auto` with `--web` or `--allow-network`, else to deferred local tools.
     #[cfg(feature = "ext-web")]
-    #[arg(long = "web-mode", default_value = "auto")]
-    pub(crate) web_mode: carnot::WebMode,
+    #[arg(long = "web-mode")]
+    pub(crate) web_mode: Option<carnot::WebMode>,
 
     /// Restrict web search/fetch to specific hostname(s) (repeatable, e.g. `docs.rs`)
     #[cfg(feature = "ext-web")]
@@ -698,6 +699,17 @@ impl Cli {
     #[cfg(feature = "ext-web")]
     pub(crate) fn web_enabled(&self) -> bool {
         !self.no_web && (self.web || self.default_batteries())
+    }
+
+    /// Web enabled only by default batteries stays local and deferred: provider-native web
+    /// tools would add their schemas to every request's static prefix of an offline session.
+    #[cfg(feature = "ext-web")]
+    pub(crate) fn effective_web_mode(&self) -> carnot::WebMode {
+        self.web_mode.unwrap_or(if self.web || self.allow_network {
+            carnot::WebMode::Auto
+        } else {
+            carnot::WebMode::Local
+        })
     }
 
     #[cfg(feature = "ext-lsp")]

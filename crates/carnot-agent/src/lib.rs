@@ -111,6 +111,9 @@ pub struct Agent {
     /// Live runtime prefix-freeze fingerprint checked before every provider request (< 5 µs)
     /// to detect unexpected static-prefix or reused-history cache breaks immediately.
     last_prefix_state: Mutex<Option<PrefixFingerprint>>,
+    /// Last message inherited from a forked parent, where the parent's latest request wrote its
+    /// cache entry; BP3 targets it until this agent completes its own first request.
+    inherited_tail: Mutex<Option<usize>>,
     /// Provider-billed context tokens from the previous turn on the same unbroken prefix,
     /// used to compute `SessionMetrics::prefix_retention_rate()`.
     last_prompt_context_tokens: Mutex<Option<u64>>,
@@ -320,8 +323,9 @@ impl Agent {
             checkpoint_index,
             inherited_cache_key_id,
         )?;
-        let already_started = !session.active_messages().is_empty();
-        Ok(Self::from_session(
+        let inherited_tail = session.active_messages().len().checked_sub(1);
+        let already_started = inherited_tail.is_some();
+        let agent = Self::from_session(
             config,
             provider,
             tools,
@@ -329,7 +333,11 @@ impl Agent {
             session,
             already_started,
             question_broker,
-        ))
+        );
+        *agent.inherited_tail.try_lock().map_err(|_| {
+            carnot_core::CarnotError::Session("fresh agent state is locked".into())
+        })? = inherited_tail;
+        Ok(agent)
     }
 
     fn from_session(
@@ -408,6 +416,7 @@ impl Agent {
             goal_controller: std::sync::RwLock::new(None),
             deferred_server_descriptions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             last_prefix_state: Mutex::new(None),
+            inherited_tail: Mutex::new(None),
             last_prompt_context_tokens: Mutex::new(None),
             effect_locks: ToolEffectLocks::default(),
             active_segment: Mutex::new(SegmentTracker::default()),

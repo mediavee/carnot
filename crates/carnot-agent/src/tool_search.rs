@@ -20,18 +20,25 @@ use tokio_util::sync::CancellationToken;
 pub const TOOL_SEARCH_NAME: &str = "ToolSearch";
 pub const CALL_DEFERRED_TOOL_NAME: &str = "CallDeferredTool";
 
-/// Max number of non-MCP deferred tools promoted directly to eager tools on providers without
-/// native `defer_loading` (`OpenAI`, Gemini, local models).
+/// Max serialized size (estimated tokens) of all non-MCP deferred tool schemas promoted directly
+/// to eager tools on providers without native `defer_loading` (`OpenAI`, Gemini, local models).
 ///
 /// Rationale:
 ///   - Providers WITH native `defer_loading` (Anthropic) keep `defer_loading: true` on the wire
 ///     (0 static schema tokens + 1-step server tool search).
 ///   - Providers WITHOUT native `defer_loading` pay ~240 static tokens + 1 extra LLM round-trip
-///     for `ToolSearch` + `CallDeferredTool`, which costs MORE than exposing 1..=6 small built-in
-///     extension tools (`AskUser`, `MemorySave`, `MemorySearch`, `LspQuery`, ...) directly.
-///   - Whenever MCP tools (`mcp__*`) OR >6 deferred tools are present, the cache-invariant
-///     `ToolSearch` + `CallDeferredTool` fallback engages automatically.
-pub const DIRECT_PROMOTE_MAX_DEFERRED: usize = 6;
+///     for `ToolSearch` + `CallDeferredTool`; promoting is cheaper only while the deferred schemas
+///     themselves cost about that much. A tool count says nothing about schema size.
+///   - Whenever MCP tools (`mcp__*`) are present or the schemas exceed the budget, the
+///     cache-invariant `ToolSearch` + `CallDeferredTool` fallback engages automatically.
+pub const DIRECT_PROMOTE_MAX_TOKENS: u64 = 300;
+
+/// Estimated wire tokens of one tool schema (`name` + `description` + `input_schema`).
+fn schema_tokens(spec: &ToolSpec) -> u64 {
+    carnot_core::estimate_text_tokens(&spec.name)
+        + carnot_core::estimate_text_tokens(&spec.description)
+        + carnot_core::estimate_text_tokens(&spec.input_schema.to_string())
+}
 
 /// Returns `true` when non-MCP deferred tools should be promoted directly onto the wire instead
 /// of routing through the 2-step `ToolSearch` + `CallDeferredTool` indirection.
@@ -42,16 +49,18 @@ pub fn should_promote_deferred_directly(
     if supports_native_tool_search {
         return false;
     }
-    let mut deferred_count = 0usize;
+    let mut deferred_tokens = 0u64;
+    let mut any_deferred = false;
     for s in all_specs {
         if s.defer_loading {
             if s.name.starts_with("mcp__") {
                 return false;
             }
-            deferred_count += 1;
+            any_deferred = true;
+            deferred_tokens += schema_tokens(s);
         }
     }
-    deferred_count > 0 && deferred_count <= DIRECT_PROMOTE_MAX_DEFERRED
+    any_deferred && deferred_tokens <= DIRECT_PROMOTE_MAX_TOKENS
 }
 
 /// Filters tool specs for the currently active provider so live cross-provider model switches
@@ -529,6 +538,30 @@ mod tests {
         assert!(dir.contains("[available-deferred-tools]"));
         assert!(dir.contains("- Built-in: WebFetch, WebSearch"));
         assert!(dir.contains("- MCP `t3-code` (2 tools): T3 Code workspace & browser tools"));
+    }
+
+    #[test]
+    fn direct_promotion_follows_schema_size_not_tool_count() {
+        let spec = |name: &str, desc_len: usize| ToolSpec {
+            name: name.into(),
+            description: "d".repeat(desc_len),
+            input_schema: json!({"type": "object"}),
+            defer_loading: true,
+        };
+        let small: Vec<ToolSpec> = (0..8).map(|i| spec(&format!("T{i}"), 40)).collect();
+        assert!(
+            should_promote_deferred_directly(&small, false),
+            "8 tiny tools fit"
+        );
+        let big = vec![spec("Subagent", 4_000)];
+        assert!(
+            !should_promote_deferred_directly(&big, false),
+            "one large schema does not"
+        );
+        assert!(
+            !should_promote_deferred_directly(&small, true),
+            "native search keeps deferral"
+        );
     }
 
     #[test]

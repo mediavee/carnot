@@ -146,6 +146,12 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// True when `ProviderRequest::max_output_tokens` feeds a cached request parameter for
+    /// `model` (Anthropic `thinking.budget_tokens` is clamped below `max_tokens`).
+    fn max_output_affects_cache(&self, _model: &str) -> bool {
+        false
+    }
+
     /// Expected rolling prompt-cache lifetime in milliseconds for `model` under `ttl`.
     /// Used by `carnot-agent` to avoid cold-cache pruning while the provider's cache is still warm
     /// (e.g. `OpenAI` 24h extended retention in `Hybrid`/`Long` vs Anthropic 5m rolling tail in `Hybrid`).

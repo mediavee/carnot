@@ -180,6 +180,9 @@ impl SubagentTool {
         }
         child_cfg.cache_ttl = subagent_cache_ttl(parent_cache_ttl, fork, keep_alive);
         let live_provider_id = live_provider.name().to_string();
+        let parent_provider_id = live_provider_id.clone();
+        let parent_model = child_cfg.model.clone();
+        let parent_effort = child_cfg.effort;
 
         if let Some(eff_str) = input.get("effort").and_then(Value::as_str)
             && let Some(eff) = parse_effort(eff_str)
@@ -261,6 +264,36 @@ impl SubagentTool {
             }
             (live_provider, live_provider_id)
         };
+
+        // A fork only pays off when it reuses the parent's cached prefix; another model, provider,
+        // or a cache-busting effort would rewrite the whole inherited conversation cold.
+        if fork {
+            let reason = if !resolved_provider_id.eq_ignore_ascii_case(&parent_provider_id)
+                || child_cfg.model != parent_model
+            {
+                Some(format!(
+                    "`fork: true` must keep the parent's model `{parent_model}` (requested `{}` on `{resolved_provider_id}`)",
+                    child_cfg.model
+                ))
+            } else if child_cfg.effort != parent_effort
+                && !resolved_provider.effort_preserves_cache(&child_cfg.model)
+            {
+                Some(format!(
+                    "`fork: true` must keep the parent's effort `{parent_effort:?}` on `{}`, where effort changes the cached prefix",
+                    child_cfg.model
+                ))
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Err(CarnotError::Tool {
+                    tool: "Subagent".into(),
+                    message: format!(
+                        "{reason}: its cached conversation would be rewritten from scratch. Drop `fork` to start a fresh worker instead."
+                    ),
+                });
+            }
+        }
 
         Ok(ChildRuntimePlan {
             name,
@@ -461,7 +494,7 @@ impl Tool for SubagentTool {
                     "list": { "type": "boolean", "description": "Show fleet status and cost" }
                 }
             }),
-            defer_loading: false,
+            defer_loading: true,
         }
     }
 

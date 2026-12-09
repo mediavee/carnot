@@ -108,7 +108,7 @@ pub(crate) async fn build_agent_full(
     #[cfg(feature = "ext-web")]
     if cli.web_enabled() {
         b = b.web_config(carnot::WebConfig {
-            mode: cli.web_mode,
+            mode: cli.effective_web_mode(),
             allowed_domains: cli.web_allow_domains.clone(),
             blocked_domains: cli.web_block_domains.clone(),
             ..carnot::WebConfig::default()

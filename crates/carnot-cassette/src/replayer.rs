@@ -304,6 +304,12 @@ impl Provider for ReplayProvider {
             .is_some_and(|p| p.effort_preserves_cache(model))
     }
 
+    fn max_output_affects_cache(&self, model: &str) -> bool {
+        self.live_provider
+            .as_ref()
+            .is_some_and(|p| p.max_output_affects_cache(model))
+    }
+
     fn rolling_cache_ttl_ms(&self, model: &str, ttl: CacheTtl) -> u64 {
         self.live_provider.as_ref().map_or(
             match ttl {
