@@ -680,10 +680,7 @@ impl BashTool {
 
 impl Tool for BashTool {
     fn spec(&self) -> ToolSpec {
-        crate::canonical_tool_specs()
-            .into_iter()
-            .find(|s| s.name == "Bash")
-            .expect("Bash spec")
+        crate::canonical_tool_spec("Bash")
     }
 
     fn effects(&self, _input: &Value) -> ToolEffects {

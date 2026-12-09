@@ -1,6 +1,6 @@
 //! End-to-end integration tests verifying every Carnot architectural & security invariant:
 //!   1. Eager read-only execution + disk-coherent Read (unchanged stub, no CAS spill loop on Read)
-//!   2. Atomic Edit + silent Tier-0 tree-sitter syntax check + CRLF & mode 0755 preservation
+//!   2. Atomic Edit + silent Tier-0 syntax check + CRLF & mode 0755 preservation
 //!   3. Atomic 256-bit BLAKE3 CAS File Handle spill (>4 KiB Bash output)
 //!   4. Verified green-boundary Rewind-Receipt + Preserved-Thinking prefix preservation + read-tracker reset
 //!   5. Strict path confinement (`Read`/`Edit`/`Write` cannot escape workspace root)

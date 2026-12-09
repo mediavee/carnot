@@ -168,7 +168,7 @@ fn spec_for(
         usage_map: entry.usage_map.clone(),
         body_patch: entry.body_patch.clone(),
         subprocess: entry.subprocess.clone(),
-        catalog_models: catalog.models.clone(),
+        catalog_models: std::sync::Arc::clone(&catalog.models),
     }
 }
 
@@ -732,7 +732,7 @@ for line in sys.stdin:
             env: BTreeMap::new(),
             cancel_kill_timeout_ms: 500,
         }),
-        catalog_models: BTreeMap::new(),
+        catalog_models: std::sync::Arc::default(),
     };
     let provider = reg.build_from_spec(&spec).expect("build subprocess");
 
@@ -1094,7 +1094,7 @@ async fn conformance_oauth_reactive_401_refresh_and_query_params() {
         usage_map: crate::catalog::UsageMap::default(),
         body_patch: None,
         subprocess: None,
-        catalog_models: BTreeMap::new(),
+        catalog_models: std::sync::Arc::default(),
     };
 
     let p = OpenAiProvider::from_spec(spec);

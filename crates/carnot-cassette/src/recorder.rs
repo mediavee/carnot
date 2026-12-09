@@ -53,7 +53,7 @@ impl RecorderWriter {
     fn write_entry(&mut self, entry: &CassetteEntry) -> Result<()> {
         let line = serde_json::to_string(entry)?;
         writeln!(self.file, "{line}")?;
-        self.file.sync_data()?;
+        carnot_core::fast_fsync(&self.file)?;
         Ok(())
     }
 

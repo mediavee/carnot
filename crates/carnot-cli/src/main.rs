@@ -154,6 +154,13 @@ fn main() {
                     std::process::exit(1);
                 }
             },
+            Commands::Doctor => {
+                let code = run_doctor(&cli, &cwd);
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return;
+            }
             Commands::Replay {
                 cassette,
                 inspect: true,
@@ -175,7 +182,7 @@ fn main() {
         }
     }
 
-    // Use a single-threaded Tokio runtime for CLI/ACP/RPC/Doctor/MCP (zero extra pthread stacks or RSS),
+    // Use a single-threaded Tokio runtime for CLI/ACP/RPC/MCP (zero extra pthread stacks or RSS),
     // and a compact multi-threaded runtime for the multi-client HTTP server (`carnot serve`).
     let is_serve = matches!(cli.command, Some(Commands::Serve { .. }));
     let rt = if is_serve {
@@ -202,9 +209,6 @@ fn main() {
 async fn async_main(cli: Cli, cwd: PathBuf) -> i32 {
     if let Some(ref cmd) = cli.command {
         match cmd {
-            Commands::Doctor => {
-                return run_doctor(&cli, &cwd);
-            }
             Commands::Mcp { action } => {
                 if let Err(e) = run_mcp_cmd(&cli, &cwd, action).await {
                     eprintln!("mcp error: {e}");
@@ -375,6 +379,7 @@ async fn async_main(cli: Cli, cwd: PathBuf) -> i32 {
                 return exit_code;
             }
             Commands::AuditPrefix
+            | Commands::Doctor
             | Commands::Modules
             | Commands::Providers
             | Commands::Models { .. } => return 0,

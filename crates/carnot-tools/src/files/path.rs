@@ -273,7 +273,7 @@ pub(super) fn atomic_write_confined(
     let write_res = (|| -> std::io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(content.as_bytes())?;
-        f.sync_all()?;
+        carnot_core::fast_fsync(&f)?;
         if let Some(perms) = existing_perms {
             fs::set_permissions(&tmp, perms)?;
         }
@@ -288,7 +288,7 @@ pub(super) fn atomic_write_confined(
     Ok(())
 }
 
-/// Atomic byte write (`tmp + sync_all + rename`) preserving permissions (used by CAS undo).
+/// Atomic byte write (`tmp + fsync + rename`) preserving permissions (used by CAS undo).
 pub(crate) fn atomic_write_raw_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
@@ -296,7 +296,7 @@ pub(crate) fn atomic_write_raw_bytes(target: &Path, bytes: &[u8]) -> Result<()> 
     {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        carnot_core::fast_fsync(&f)?;
     }
     if let Some(p) = existing_perms {
         let _ = fs::set_permissions(&tmp, p);

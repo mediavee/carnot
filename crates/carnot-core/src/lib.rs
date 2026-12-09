@@ -343,7 +343,8 @@ pub struct ToolSpec {
 }
 
 /// Recursively canonicalizes a `serde_json::Value` by sorting all object keys lexicographically.
-/// Critical for byte-identical prefix-cache hashing when `serde_json`'s `preserve_order` is active.
+/// Carnot builds `serde_json` without `preserve_order`, but a crate embedding these libraries may
+/// enable it through feature unification; sorting here keeps prefix-cache hashing byte-identical.
 pub fn canonicalize_json(v: &serde_json::Value) -> serde_json::Value {
     match v {
         serde_json::Value::Object(map) => {
@@ -359,6 +360,22 @@ pub fn canonicalize_json(v: &serde_json::Value) -> serde_json::Value {
             serde_json::Value::Array(arr.iter().map(canonicalize_json).collect())
         }
         other => other.clone(),
+    }
+}
+
+/// Flushes `file`'s data to the storage device, without the full drive-cache barrier on Apple.
+///
+/// On Apple platforms `File::sync_data`/`sync_all` issue `F_FULLFSYNC`, which costs milliseconds per
+/// call. Plain `fsync(2)` survives a process or OS crash, but the drive may still hold the data in its
+/// volatile cache, so a power loss can lose the last writes. Elsewhere this is `File::sync_data`.
+pub fn fast_fsync(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        rustix::fs::fsync(file).map_err(std::io::Error::from)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        file.sync_data()
     }
 }
 

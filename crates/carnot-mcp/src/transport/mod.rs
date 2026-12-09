@@ -1241,15 +1241,17 @@ fn build_mcp_http_client(
     if let Ok(client) = make().build() {
         return Ok(client);
     }
-    let certs: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-        .iter()
-        .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
-        .collect();
-    make()
-        .tls_certs_only(certs)
-        .build()
-        .map_err(|e| CarnotError::Tool {
-            tool: format!("mcp:{server_name}"),
-            message: format!("HTTP client init failed: {e}"),
-        })
+    // Apple and Windows always have a system root store; minimal Linux images may not.
+    #[cfg(not(any(target_vendor = "apple", windows)))]
+    let make = || {
+        let certs: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
+            .collect();
+        make().tls_certs_only(certs)
+    };
+    make().build().map_err(|e| CarnotError::Tool {
+        tool: format!("mcp:{server_name}"),
+        message: format!("HTTP client init failed: {e}"),
+    })
 }

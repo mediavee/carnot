@@ -389,10 +389,7 @@ pub(super) enum HunkMatchMode {
 
 impl Tool for EditTool {
     fn spec(&self) -> ToolSpec {
-        crate::canonical_tool_specs()
-            .into_iter()
-            .find(|s| s.name == "Edit")
-            .expect("Edit spec")
+        crate::canonical_tool_spec("Edit")
     }
 
     fn effects(&self, input: &Value) -> ToolEffects {
@@ -651,7 +648,7 @@ impl Tool for EditTool {
                     });
                 }
 
-                // Silent Tier-0 tree-sitter ERROR-node delta: 0 extra bytes on clean edit!
+                // Silent Tier-0 syntax-error delta: 0 extra bytes on clean edit!
                 let mut reply = format!("Edited {raw_path} ({total_replacements} replacement(s)).");
                 for note in &fuzzy_notes {
                     reply.push('\n');

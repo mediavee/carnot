@@ -1,5 +1,5 @@
 //! The 5 Canonical Core Tools (`Bash`, `Read`, `Edit`, `Write`, `Grep`),
-//! tree-sitter Tier-0 silent syntax delta & structural outliner, disk-coherent read tracker,
+//! Tier-0 silent syntax delta & structural outliner, disk-coherent read tracker,
 //! and adaptive-yield sandboxed shell.
 
 pub mod bash;
@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use tokio_util::sync::CancellationToken;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -98,6 +98,8 @@ pub struct ToolRegistry {
     pub undo_stack: Arc<Mutex<Vec<UndoEntry>>>,
     cas: Option<Arc<CasStore>>,
     wrappers: Vec<Arc<dyn ToolWrapper>>,
+    /// Sorted, canonicalized `specs()`; reset by every `&mut self` method that changes the tools.
+    specs_cache: OnceLock<Vec<ToolSpec>>,
 }
 
 impl ToolRegistry {
@@ -130,6 +132,7 @@ impl ToolRegistry {
             undo_stack: Arc::clone(&undo_stack),
             cas: Some(Arc::clone(&cas)),
             wrappers: Vec::new(),
+            specs_cache: OnceLock::new(),
         };
 
         reg.register(Arc::new(
@@ -263,6 +266,7 @@ impl ToolRegistry {
             }
         }
         self.wrappers.push(wrapper);
+        self.specs_cache.take();
     }
 
     pub fn register(&mut self, mut tool: Arc<dyn Tool>) {
@@ -274,6 +278,7 @@ impl ToolRegistry {
             self.order.push(name.clone());
         }
         self.tools.insert(name, tool);
+        self.specs_cache.take();
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
@@ -294,6 +299,7 @@ impl ToolRegistry {
         if let Some(k) = key {
             self.tools.remove(&k);
             self.order.retain(|n| n != &k);
+            self.specs_cache.take();
             true
         } else {
             false
@@ -304,6 +310,10 @@ impl ToolRegistry {
     /// (`(defer_loading, name)`) with recursively sorted JSON schema keys so provider wire
     /// prefixes stay byte-identical regardless of module or async MCP registration order.
     pub fn specs(&self) -> Vec<ToolSpec> {
+        self.specs_cache.get_or_init(|| self.build_specs()).clone()
+    }
+
+    fn build_specs(&self) -> Vec<ToolSpec> {
         let mut out: Vec<ToolSpec> = self
             .order
             .iter()
@@ -357,6 +367,21 @@ impl ToolRegistry {
 
 /// Returns the canonical 5-tool schema set (compact, static, cache-invariant).
 pub fn canonical_tool_specs() -> Vec<ToolSpec> {
+    CANONICAL_TOOL_SPECS.clone()
+}
+
+/// Returns one canonical tool spec by name (panics on an unknown name: a programming error).
+pub(crate) fn canonical_tool_spec(name: &str) -> ToolSpec {
+    CANONICAL_TOOL_SPECS
+        .iter()
+        .find(|s| s.name == name)
+        .cloned()
+        .unwrap_or_else(|| unreachable!("no canonical tool spec named {name}"))
+}
+
+static CANONICAL_TOOL_SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(build_canonical_tool_specs);
+
+fn build_canonical_tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "Bash".into(),

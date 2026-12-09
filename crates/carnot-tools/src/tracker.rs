@@ -100,12 +100,19 @@ pub(crate) fn split_logical_lines(content: &str) -> Vec<&str> {
     }
 }
 
+/// Budget for the `last_slice` texts kept to diff re-reads; the oldest are dropped beyond it
+/// (their re-read then returns the full slice instead of a diff).
+const MAX_RAW_SLICE_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 struct LastSlice {
     range: (usize, usize),
     is_full_file: bool,
-    raw_content: String,
+    /// `None` once evicted to stay within [`MAX_RAW_SLICE_BYTES`].
+    raw_content: Option<String>,
     hash: [u8; 32],
+    /// Recording order, used to evict the oldest `raw_content` first.
+    seq: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +130,14 @@ pub struct TrackedFile {
 #[derive(Debug, Default)]
 pub struct ReadTracker {
     files: HashMap<PathBuf, TrackedFile>,
+    raw_bytes: usize,
+    next_seq: u64,
+}
+
+fn raw_len(file: Option<&TrackedFile>) -> usize {
+    file.and_then(|f| f.last_slice.as_ref())
+        .and_then(|s| s.raw_content.as_ref())
+        .map_or(0, String::len)
 }
 
 #[derive(Debug)]
@@ -251,11 +266,43 @@ impl ReadTracker {
 
     pub fn clear(&mut self) {
         self.files.clear();
+        self.raw_bytes = 0;
     }
 
     /// Invalidates one path (used when an eager Read is aborted or discarded, or on Undo).
     pub fn invalidate(&mut self, path: &Path) {
-        self.files.remove(&tracker_key(path));
+        let removed = self.files.remove(&tracker_key(path));
+        self.raw_bytes -= raw_len(removed.as_ref());
+    }
+
+    /// Drops the oldest `last_slice` texts until the total fits [`MAX_RAW_SLICE_BYTES`].
+    fn evict_raw_slices(&mut self) {
+        if self.raw_bytes <= MAX_RAW_SLICE_BYTES {
+            return;
+        }
+        let mut by_age: Vec<(u64, PathBuf)> = self
+            .files
+            .iter()
+            .filter_map(|(k, f)| {
+                let s = f.last_slice.as_ref()?;
+                s.raw_content.as_ref()?;
+                Some((s.seq, k.clone()))
+            })
+            .collect();
+        by_age.sort_unstable();
+        for (_, key) in by_age {
+            if self.raw_bytes <= MAX_RAW_SLICE_BYTES {
+                break;
+            }
+            if let Some(raw) = self
+                .files
+                .get_mut(&key)
+                .and_then(|f| f.last_slice.as_mut())
+                .and_then(|s| s.raw_content.take())
+            {
+                self.raw_bytes -= raw.len();
+            }
+        }
     }
 
     /// Records only the full-file `disk_hash` without touching `view` or `last_slice`.
@@ -353,7 +400,7 @@ impl ReadTracker {
     /// clears `view`/`last_slice` so stale pre-write line numbers can never match post-write text.
     pub fn record_write(&mut self, path: &Path, full_file_bytes: &[u8]) {
         let disk_hash = *blake3::hash(full_file_bytes).as_bytes();
-        self.files.insert(
+        let replaced = self.files.insert(
             tracker_key(path),
             TrackedFile {
                 disk_hash,
@@ -362,6 +409,7 @@ impl ReadTracker {
                 last_slice: None,
             },
         );
+        self.raw_bytes -= raw_len(replaced.as_ref());
     }
 
     /// Records a contiguous `Read` slice (full, partial, or diff-updated) into `disk_hash`,
@@ -376,15 +424,16 @@ impl ReadTracker {
     ) {
         let file_hash = *blake3::hash(full_file_bytes).as_bytes();
         let slice_hash = *blake3::hash(raw_slice.as_bytes()).as_bytes();
-        let entry = self
-            .files
-            .entry(tracker_key(path))
-            .or_insert_with(|| TrackedFile {
-                disk_hash: file_hash,
-                view_disk_hash: Some(file_hash),
-                view: BTreeMap::new(),
-                last_slice: None,
-            });
+        let key = tracker_key(path);
+        self.raw_bytes -= raw_len(self.files.get(&key));
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let entry = self.files.entry(key).or_insert_with(|| TrackedFile {
+            disk_hash: file_hash,
+            view_disk_hash: Some(file_hash),
+            view: BTreeMap::new(),
+            last_slice: None,
+        });
         entry.disk_hash = file_hash;
         if entry.view_disk_hash != Some(file_hash) {
             entry.view.clear();
@@ -402,9 +451,12 @@ impl ReadTracker {
         entry.last_slice = Some(LastSlice {
             range,
             is_full_file,
-            raw_content: raw_slice.to_string(),
+            raw_content: Some(raw_slice.to_string()),
             hash: slice_hash,
+            seq,
         });
+        self.raw_bytes += raw_slice.len();
+        self.evict_raw_slices();
     }
 
     /// Records one or more displayed spans from `Read(symbol=...)` into `disk_hash` and `view`.
@@ -501,8 +553,10 @@ impl ReadTracker {
             return ReadDelta::FullNeeded;
         }
 
-        let unified =
-            format_absolute_unified_diff(&prev.raw_content, current_raw, range.0, range.1);
+        let Some(prev_raw) = prev.raw_content.as_deref() else {
+            return ReadDelta::FullNeeded;
+        };
+        let unified = format_absolute_unified_diff(prev_raw, current_raw, range.0, range.1);
         if !unified.is_empty() && unified.len() + 64 < current_raw.len() {
             ReadDelta::UnifiedDiff(format!(
                 "[changed since previous read — unified diff for {} lines {}-{}]\n{unified}",
@@ -519,6 +573,44 @@ impl ReadTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_slice_budget_evicts_oldest_but_keeps_hash_stubs() {
+        let mut tracker = ReadTracker::new();
+        let big = "x".repeat(MAX_RAW_SLICE_BYTES / 3 + 1);
+        let paths: Vec<PathBuf> = (0..4).map(|i| PathBuf::from(format!("/ws/f{i}"))).collect();
+        for p in &paths {
+            tracker.record_slice(p, big.as_bytes(), &big, (1, 1), true);
+        }
+        assert!(
+            tracker.raw_bytes <= MAX_RAW_SLICE_BYTES,
+            "budget exceeded: {}",
+            tracker.raw_bytes
+        );
+        let oldest = tracker.files[&tracker_key(&paths[0])]
+            .last_slice
+            .as_ref()
+            .expect("slice");
+        assert!(oldest.raw_content.is_none(), "oldest raw text evicted");
+        assert!(
+            matches!(
+                tracker.check_reread(&paths[0], big.as_bytes(), &big, (1, 1), true),
+                ReadDelta::UnchangedStub(_)
+            ),
+            "unchanged re-read still stubs from the hash"
+        );
+        let changed = format!("{big}y");
+        assert!(
+            matches!(
+                tracker.check_reread(&paths[0], changed.as_bytes(), &changed, (1, 1), true),
+                ReadDelta::FullNeeded
+            ),
+            "evicted slice falls back to a full read"
+        );
+        tracker.invalidate(&paths[3]);
+        tracker.record_write(&paths[2], b"new");
+        assert_eq!(tracker.raw_bytes, 0, "accounting returns to zero");
+    }
 
     #[test]
     fn unchanged_and_same_second_edit_detected_by_blake3() {

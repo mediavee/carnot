@@ -66,10 +66,7 @@ impl GrepTool {
 
 impl Tool for GrepTool {
     fn spec(&self) -> ToolSpec {
-        crate::canonical_tool_specs()
-            .into_iter()
-            .find(|s| s.name == "Grep")
-            .expect("Grep spec")
+        crate::canonical_tool_spec("Grep")
     }
 
     fn effects(&self, _input: &Value) -> ToolEffects {
@@ -127,8 +124,11 @@ impl Tool for GrepTool {
                 });
 
             tokio::task::spawn_blocking(move || -> Result<ToolOutput> {
+                // Multi-line + CRLF so `^`/`$` keep their per-line meaning on a whole-file search.
                 let re = match RegexBuilder::new(&pattern)
                     .case_insensitive(case_insensitive)
+                    .multi_line(true)
+                    .crlf(true)
                     .size_limit(2 * 1024 * 1024)
                     .build()
                 {
@@ -166,6 +166,10 @@ impl Tool for GrepTool {
                     search_root_canon: &search_root_canon,
                     deny: &deny,
                     re: &re,
+                    // `\A`/`\z` anchor to each line in a per-line scan but to the file in a
+                    // whole-buffer one, so those patterns keep the per-line path.
+                    per_line: pattern.contains("\\A") || pattern.contains("\\z"),
+                    buf: Vec::new(),
                     ext_filter: ext_filter.as_deref(),
                     glob_filter: glob_filter.as_ref().map(|(m, h)| (m, *h)),
                     limit,
@@ -202,10 +206,7 @@ impl Tool for GrepTool {
                             {
                                 return false;
                             }
-                            deny_filter.is_empty()
-                                || !deny_filter
-                                    .check_path(&ws_filter, entry.path(), is_dir)
-                                    .unwrap_or(true)
+                            !is_denied(&deny_filter, &ws_filter, entry.path(), is_dir)
                         });
 
                     // Confine ignore rules strictly inside `ws_canon` (never load `~/.gitignore`
@@ -255,20 +256,14 @@ impl Tool for GrepTool {
                                 continue;
                             };
                             if !deny.is_empty()
-                                && (deny.check_path(&ws_canon, path, false).unwrap_or(true)
-                                    || deny
-                                        .check_path(&ws_canon, &resolved, resolved.is_dir())
-                                        .unwrap_or(true))
+                                && (is_denied(&deny, &ws_canon, path, false)
+                                    || is_denied(&deny, &ws_canon, &resolved, resolved.is_dir()))
                             {
                                 continue;
                             }
                             state.consider_file(&resolved, path);
                         } else if ft.is_file() {
-                            if !deny.is_empty()
-                                && deny.check_path(&ws_canon, path, false).unwrap_or(true)
-                            {
-                                continue;
-                            }
+                            // `filter_entry` already applied the deny policy to this path.
                             state.consider_file(path, path);
                         }
                     }
@@ -325,11 +320,28 @@ impl Tool for GrepTool {
     }
 }
 
+/// Deny check against an already-canonical workspace root (skips `check_path`'s per-call
+/// `canonicalize` of the root). Fails closed on policy errors.
+fn is_denied(deny: &WorkspaceDenyPolicy, ws_canon: &Path, path: &Path, is_dir: bool) -> bool {
+    if deny.is_empty() {
+        return false;
+    }
+    match path.strip_prefix(ws_canon) {
+        Ok(rel) => deny
+            .check_rel_str(&rel.to_string_lossy(), is_dir)
+            .unwrap_or(true),
+        Err(_) => deny.check_path(ws_canon, path, is_dir).unwrap_or(true),
+    }
+}
+
 struct SearchState<'a> {
     ws_canon: &'a Path,
     search_root_canon: &'a Path,
     deny: &'a WorkspaceDenyPolicy,
     re: &'a Regex,
+    per_line: bool,
+    /// Read buffer reused across files.
+    buf: Vec<u8>,
     ext_filter: Option<&'a str>,
     glob_filter: Option<(&'a GlobMatcher, bool)>,
     limit: usize,
@@ -386,14 +398,12 @@ impl SearchState<'_> {
         let effective_open = if self.deny.is_empty() {
             open_path.to_path_buf()
         } else {
+            // Re-resolve right before opening so a component swapped for a symlink since the
+            // walk cannot reach a denied file.
             let Ok(canon) = fs::canonicalize(open_path) else {
                 return;
             };
-            if self
-                .deny
-                .check_path(self.ws_canon, &canon, false)
-                .unwrap_or(true)
-            {
+            if is_denied(self.deny, self.ws_canon, &canon, false) {
                 return;
             }
             canon
@@ -406,47 +416,161 @@ impl SearchState<'_> {
         if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
             return;
         }
-        let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+        let mut bytes = std::mem::take(&mut self.buf);
+        bytes.clear();
         if file
             .take(MAX_FILE_BYTES + 1)
             .read_to_end(&mut bytes)
-            .is_err()
+            .is_ok()
+            && (bytes.len() as u64) <= MAX_FILE_BYTES
+            && !bytes[..bytes.len().min(4096)].contains(&0)
+            && let Ok(text) = std::str::from_utf8(&bytes)
         {
-            return;
-        }
-        if (bytes.len() as u64) > MAX_FILE_BYTES {
-            return;
-        }
-        if bytes[..bytes.len().min(4096)].contains(&0) {
-            return;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            return;
-        };
-        self.files_scanned += 1;
-        let rel = self.rel_path(display_path);
-
-        for (idx, line) in text.lines().enumerate() {
-            if self.re.is_match(line) {
-                if self.matches.len() >= self.limit {
-                    self.truncated = true;
-                    break;
-                }
-                let clipped: String = if line.chars().count() > MAX_LINE_CHARS {
-                    let s: String = line.chars().take(MAX_LINE_CHARS).collect();
-                    format!("{s}...")
-                } else {
-                    line.to_string()
-                };
-                self.matches.push(format!("{rel}:{}: {clipped}", idx + 1));
+            self.files_scanned += 1;
+            if self.per_line {
+                self.search_lines(text, display_path);
+            } else {
+                self.search_buffer(text, display_path);
             }
         }
+        self.buf = bytes;
+    }
+
+    fn search_lines(&mut self, text: &str, display_path: &Path) {
+        let mut rel: Option<String> = None;
+        for (idx, line) in text.lines().enumerate() {
+            if self.re.is_match(line) && !self.push_match(&mut rel, display_path, idx + 1, line) {
+                break;
+            }
+        }
+    }
+
+    /// Finds candidates with one regex pass over the whole file (literal/SIMD prefilters apply),
+    /// then confirms each candidate line on its own, which reproduces a per-line search: a match
+    /// spanning a newline only counts if its line matches by itself.
+    fn search_buffer(&mut self, text: &str, display_path: &Path) {
+        let bytes = text.as_bytes();
+        let mut rel: Option<String> = None;
+        let mut pos = 0usize;
+        let mut line_no = 1usize;
+        let mut counted_to = 0usize;
+        while pos <= text.len() {
+            let Some(m) = self.re.find_at(text, pos) else {
+                break;
+            };
+            let start = m.start();
+            // `str::lines` yields no empty line after a trailing newline (or for an empty file).
+            if start == text.len() && (text.is_empty() || text.ends_with('\n')) {
+                break;
+            }
+            let line_start = memchr::memrchr(b'\n', &bytes[..start]).map_or(0, |i| i + 1);
+            let line_end = memchr::memchr(b'\n', &bytes[start..]).map_or(text.len(), |i| start + i);
+            line_no += memchr::memchr_iter(b'\n', &bytes[counted_to..line_start]).count();
+            counted_to = line_start;
+            let mut line = &text[line_start..line_end];
+            if line_end < text.len() {
+                line = line.strip_suffix('\r').unwrap_or(line);
+            }
+            let within_line = m.end() <= line_start + line.len();
+            if (within_line || self.re.is_match(line))
+                && !self.push_match(&mut rel, display_path, line_no, line)
+            {
+                break;
+            }
+            pos = line_end + 1;
+        }
+    }
+
+    /// Records one matching line; returns `false` once `limit` is exceeded.
+    fn push_match(
+        &mut self,
+        rel: &mut Option<String>,
+        display_path: &Path,
+        line_no: usize,
+        line: &str,
+    ) -> bool {
+        if self.matches.len() >= self.limit {
+            self.truncated = true;
+            return false;
+        }
+        let rel = rel.get_or_insert_with(|| self.rel_path(display_path));
+        let clipped: String = if line.chars().count() > MAX_LINE_CHARS {
+            let s: String = line.chars().take(MAX_LINE_CHARS).collect();
+            format!("{s}...")
+        } else {
+            line.to_string()
+        };
+        self.matches.push(format!("{rel}:{line_no}: {clipped}"));
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_buffer_search_matches_per_line_search() {
+        let texts = [
+            "fn alpha() {}\nfn beta() {}\n",
+            "a\nb\n\nfoo  \r\nbar\r\nfoo",
+            "",
+            "\n\n",
+            "x\n  foo\nfoo\r",
+            "αβγ foo\nend",
+        ];
+        let patterns = [
+            "fn \\w+",
+            "^foo",
+            "foo$",
+            "^$",
+            "x*",
+            "\\s+foo",
+            "a\\nb",
+            "a\\s*b|b",
+            "[^a]$",
+            "o\\r",
+            "\\bfoo\\b",
+            "(?i)FOO",
+            "γ foo",
+        ];
+        let deny = WorkspaceDenyPolicy::default();
+        let root = Path::new("/ws");
+        for pattern in patterns {
+            let re = RegexBuilder::new(pattern)
+                .multi_line(true)
+                .crlf(true)
+                .build()
+                .expect("regex");
+            for text in texts {
+                let mut runs = [true, false].map(|per_line| {
+                    let mut state = SearchState {
+                        ws_canon: root,
+                        search_root_canon: root,
+                        deny: &deny,
+                        re: &re,
+                        per_line,
+                        buf: Vec::new(),
+                        ext_filter: None,
+                        glob_filter: None,
+                        limit: 1000,
+                        visited_files: 0,
+                        files_scanned: 0,
+                        matches: Vec::new(),
+                        truncated: false,
+                    };
+                    if per_line {
+                        state.search_lines(text, Path::new("/ws/f.txt"));
+                    } else {
+                        state.search_buffer(text, Path::new("/ws/f.txt"));
+                    }
+                    state.matches
+                });
+                let buffer = runs[1].split_off(0);
+                assert_eq!(runs[0], buffer, "pattern {pattern:?} on {text:?}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn grep_finds_matches_and_skips_git_dir() {

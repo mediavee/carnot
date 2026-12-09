@@ -107,7 +107,7 @@ impl CasStore {
             .map_or_else(|_| self.workspace_root.as_path(), |l| l.root.as_path())
     }
 
-    /// Stores raw bytes atomically (`tmp + sync_all + rename`) under their full 256-bit BLAKE3 key.
+    /// Stores raw bytes atomically (`tmp + rename`) under their full 256-bit BLAKE3 key.
     /// Supports both UTF-8 logs and arbitrary binary snapshots (used by atomic CAS Undo!).
     pub fn put_bytes(&self, bytes: &[u8]) -> Result<CasHandle> {
         let loc = self.resolve_location()?;
@@ -122,10 +122,15 @@ impl CasStore {
         let lines = bytes.iter().filter(|&&b| b == b'\n').count()
             + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
 
-        if path.exists()
-            && let Ok(existing) = fs::read(&path)
-            && blake3::hash(&existing).to_hex().as_str() == hash
+        // Blobs only appear through an atomic rename and every read re-verifies the digest (a
+        // corrupt blob is removed there), so a matching length is enough to dedup.
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.len() == bytes.len() as u64
         {
+            // Refresh mtime so the age-based GC never prunes a blob that is still being produced.
+            if let Ok(f) = fs::File::open(&path) {
+                let _ = f.set_modified(SystemTime::now());
+            }
             return Ok(CasHandle {
                 hash,
                 path,
@@ -142,12 +147,13 @@ impl CasStore {
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
+        // No fsync: a blob lost on power failure fails verification on read and is rewritten on the
+        // next put, so a disk barrier per spill buys nothing.
+        fs::write(&tmp, bytes)?;
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
         }
-        fs::rename(&tmp, &path)?;
 
         Ok(CasHandle {
             hash,
@@ -158,7 +164,7 @@ impl CasStore {
         })
     }
 
-    /// Stores UTF-8 text atomically (`tmp + sync_all + rename`) under its full 256-bit BLAKE3 key.
+    /// Stores UTF-8 text atomically (`tmp + rename`) under its full 256-bit BLAKE3 key.
     pub fn put_text(&self, text: &str) -> Result<CasHandle> {
         let mut h = self.put_bytes(text.as_bytes())?;
         h.lines = text.lines().count();
@@ -177,6 +183,8 @@ impl CasStore {
         let raw = fs::read(&path)?;
         let actual = blake3::hash(&raw).to_hex().to_string();
         if actual != hash {
+            // Drop the corrupt blob so the next `put_bytes` of this content rewrites it.
+            let _ = fs::remove_file(&path);
             return Err(CarnotError::Session(format!(
                 "CAS integrity mismatch for {hash}: got {actual}"
             )));
@@ -216,7 +224,11 @@ fn gc_dir_older_than(dir: &Path, max_age: Duration) -> Result<usize> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("log") {
+        // `.tmp` files are leftovers of writes interrupted before their rename.
+        if !matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("log" | "tmp")
+        ) {
             continue;
         }
         if let Ok(meta) = entry.metadata()

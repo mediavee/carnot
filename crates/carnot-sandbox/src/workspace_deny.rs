@@ -9,9 +9,11 @@
 //! - On case-insensitive filesystems (macOS, Windows), matching is ASCII case-insensitive.
 
 use globset::{GlobBuilder, GlobMatcher};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 /// Convenience opt-in preset blocking `.env` and `.env.*` secrets while keeping common templates readable.
 pub const DEFAULT_DENY_ENV_PATTERNS: &[&str] = &[
@@ -25,6 +27,39 @@ pub const DEFAULT_DENY_ENV_PATTERNS: &[&str] = &[
 
 const MAX_WALK_ENTRIES: usize = 50_000;
 const MAX_DISCOVERED_DENY_TARGETS: usize = 512;
+const MAX_CACHED_SCANS: usize = 16;
+/// A directory modified this recently may change again within the same mtime tick (2 s on FAT),
+/// so a scan that saw one is not reused.
+const RACY_MTIME_WINDOW: Duration = Duration::from_secs(2);
+
+/// Result of one workspace walk plus the directory mtimes that prove it is still current.
+#[derive(Debug)]
+struct TargetScan {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+    /// Every directory whose entries the walk depended on, with its mtime before listing it.
+    watched_dirs: Vec<(PathBuf, SystemTime)>,
+    reusable: bool,
+}
+
+impl TargetScan {
+    /// Adding, removing or renaming an entry bumps its parent directory's mtime, so unchanged
+    /// mtimes mean the walk would find the same entries.
+    fn is_current(&self) -> bool {
+        self.reusable
+            && self.watched_dirs.iter().all(|(dir, mtime)| {
+                fs::symlink_metadata(dir)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|m| m == *mtime)
+            })
+    }
+}
+
+type ScanKey = (PathBuf, Vec<String>);
+
+/// Process-wide cache so repeated sandboxed commands skip re-walking an unchanged workspace.
+static SCAN_CACHE: LazyLock<Mutex<HashMap<ScanKey, Arc<TargetScan>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone)]
 struct CompiledRule {
@@ -265,15 +300,64 @@ impl WorkspaceDenyPolicy {
 
     /// Walks `workspace_root` to discover existing denied regular files and directories
     /// for OS-level sandboxes (Seatbelt literals/subpaths and Linux `bwrap` bind masks).
+    ///
+    /// The walk is reused while no watched directory's mtime has changed.
     pub fn discover_targets(&self, workspace_root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-        let mut denied_files: Vec<PathBuf> = Vec::new();
-        let mut denied_dirs: Vec<PathBuf> = Vec::new();
         if self.rules.is_empty() || self.compile_error.is_some() {
-            return (denied_files, denied_dirs);
+            return (Vec::new(), Vec::new());
         }
-
         let ws_canon =
             fs::canonicalize(workspace_root).unwrap_or_else(|_| normalize_lexical(workspace_root));
+        let key: ScanKey = (
+            ws_canon.clone(),
+            self.rules.iter().map(|r| r.raw.clone()).collect(),
+        );
+        let cached = SCAN_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        if let Some(scan) = cached
+            && scan.is_current()
+        {
+            return (scan.files.clone(), scan.dirs.clone());
+        }
+        let scan = self.scan_targets(&ws_canon);
+        let out = (scan.files.clone(), scan.dirs.clone());
+        if scan.reusable {
+            let mut cache = SCAN_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+            if cache.len() >= MAX_CACHED_SCANS {
+                cache.clear();
+            }
+            cache.insert(key, Arc::new(scan));
+        }
+        out
+    }
+
+    fn scan_targets(&self, ws_canon: &Path) -> TargetScan {
+        let mut denied_files: Vec<PathBuf> = Vec::new();
+        let mut denied_dirs: Vec<PathBuf> = Vec::new();
+        let scan_start = SystemTime::now();
+        let mut watched_dirs: Vec<(PathBuf, SystemTime)> = Vec::new();
+        let mut reusable = true;
+        let mut watch = |dir: &Path, meta: Option<&fs::Metadata>, reusable: &mut bool| {
+            let mtime = match meta {
+                Some(m) => m.modified(),
+                None => fs::symlink_metadata(dir).and_then(|m| m.modified()),
+            };
+            match mtime {
+                Ok(m) => {
+                    if scan_start
+                        .duration_since(m)
+                        .map_or(true, |age| age < RACY_MTIME_WINDOW)
+                    {
+                        *reusable = false;
+                    }
+                    watched_dirs.push((dir.to_path_buf(), m));
+                }
+                Err(_) => *reusable = false,
+            }
+        };
         let mut seen_files: HashSet<PathBuf> = HashSet::new();
         let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
 
@@ -286,16 +370,19 @@ impl WorkspaceDenyPolicy {
             .iter()
             .any(|r| r.body.contains("node_modules") && !r.negated);
 
-        let mut stack: Vec<PathBuf> = vec![ws_canon.clone()];
+        watch(ws_canon, None, &mut reusable);
+        let mut stack: Vec<PathBuf> = vec![ws_canon.to_path_buf()];
         let mut visited = 0usize;
 
         while let Some(dir) = stack.pop() {
             if visited >= MAX_WALK_ENTRIES
                 || denied_files.len() + denied_dirs.len() >= MAX_DISCOVERED_DENY_TARGETS
             {
+                reusable = false;
                 break;
             }
             let Ok(rd) = fs::read_dir(&dir) else {
+                reusable = false;
                 continue;
             };
             let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
@@ -305,6 +392,7 @@ impl WorkspaceDenyPolicy {
                 if visited >= MAX_WALK_ENTRIES
                     || denied_files.len() + denied_dirs.len() >= MAX_DISCOVERED_DENY_TARGETS
                 {
+                    reusable = false;
                     break;
                 }
                 visited += 1;
@@ -322,10 +410,11 @@ impl WorkspaceDenyPolicy {
                 }
 
                 let Ok(meta) = fs::symlink_metadata(&entry) else {
+                    reusable = false;
                     continue;
                 };
                 let ft = meta.file_type();
-                let Ok(rel) = entry.strip_prefix(&ws_canon) else {
+                let Ok(rel) = entry.strip_prefix(ws_canon) else {
                     continue;
                 };
                 let rel_slash = path_to_forward_slash(rel);
@@ -336,6 +425,7 @@ impl WorkspaceDenyPolicy {
                             denied_dirs.push(entry);
                         }
                     } else {
+                        watch(&entry, Some(&meta), &mut reusable);
                         stack.push(entry);
                     }
                 } else if ft.is_file() {
@@ -347,9 +437,17 @@ impl WorkspaceDenyPolicy {
                 } else if ft.is_symlink() {
                     let link_denied = self.check_rel_str(&rel_slash, false).unwrap_or(false);
                     let canon_target = fs::canonicalize(&entry).ok();
+                    match canon_target.as_ref().and_then(|t| t.parent()) {
+                        // The target may sit in a directory the walk skips; watch it too.
+                        Some(parent) if parent.starts_with(ws_canon) => {
+                            watch(parent, None, &mut reusable);
+                        }
+                        Some(_) => {}
+                        None => reusable = false,
+                    }
                     let target_in_ws_denied = canon_target.as_ref().is_some_and(|t| {
-                        t.starts_with(&ws_canon)
-                            && self.check_path(&ws_canon, t, t.is_dir()).unwrap_or(false)
+                        t.starts_with(ws_canon)
+                            && self.check_path(ws_canon, t, t.is_dir()).unwrap_or(false)
                     });
                     if link_denied && seen_files.insert(entry.clone()) {
                         denied_files.push(entry);
@@ -367,7 +465,12 @@ impl WorkspaceDenyPolicy {
             }
         }
 
-        (denied_files, denied_dirs)
+        TargetScan {
+            files: denied_files,
+            dirs: denied_dirs,
+            watched_dirs,
+            reusable,
+        }
     }
 
     /// Generates Seatbelt `(require-all ...)` predicate clauses scoped to `ws_canon` so even
@@ -593,6 +696,48 @@ mod tests {
                 .check_rel_str("other/config/prod.us.json", false)
                 .expect("anchored")
         );
+    }
+
+    #[test]
+    fn target_scan_is_reused_until_a_directory_changes() {
+        let ws = std::env::temp_dir().join(format!("carnot-deny-cache-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(ws.join("sub")).expect("mkdir");
+        fs::write(ws.join(".env"), "A=1").expect("env");
+        // Age the directories past the racy window so the first scan is cacheable.
+        let old = SystemTime::now() - Duration::from_secs(60);
+        for dir in [ws.clone(), ws.join("sub")] {
+            fs::File::open(&dir)
+                .and_then(|f| f.set_modified(old))
+                .expect("age dir");
+        }
+        let policy = WorkspaceDenyPolicy::try_from_patterns(DEFAULT_DENY_ENV_PATTERNS).expect("p");
+        let ws_canon = fs::canonicalize(&ws).expect("canon");
+
+        let (files, _) = policy.discover_targets(&ws);
+        assert_eq!(files, vec![ws_canon.join(".env")], "first scan");
+        let key: ScanKey = (
+            ws_canon.clone(),
+            policy.rules.iter().map(|r| r.raw.clone()).collect(),
+        );
+        let cached = SCAN_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+            .expect("scan cached");
+        assert!(cached.is_current(), "unchanged workspace reuses the scan");
+
+        // A secret created later bumps its directory's mtime and forces a rescan.
+        fs::write(ws.join("sub/.env.local"), "B=2").expect("new env");
+        assert!(!cached.is_current(), "new file invalidates the scan");
+        let (mut files, _) = policy.discover_targets(&ws);
+        files.sort();
+        assert_eq!(
+            files,
+            vec![ws_canon.join(".env"), ws_canon.join("sub/.env.local")],
+            "rescan finds the new secret"
+        );
+        let _ = fs::remove_dir_all(&ws);
     }
 
     #[test]

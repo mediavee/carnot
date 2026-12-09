@@ -88,20 +88,21 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 ignore = "0.4"
+memchr = "2"
 portable-pty = "0.9"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
 regex = "1.13"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "http2", "gzip"] }
-rustix = { version = "1.1", default-features = false, features = ["process"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["preserve_order"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "process", "fs"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0"
 similar = "3.2"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "process", "io-util", "io-std", "net", "signal", "fs"] }
 tokio-util = "0.7"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tree-sitter = "0.27"
 tree-sitter-go = "0.25"
 tree-sitter-python = "0.25"
@@ -141,3 +142,19 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# Hot inner loops (regex search, JSON parsing, hashing) are worth speed over size.
+[profile.release.package.regex-automata]
+opt-level = 3
+
+[profile.release.package.aho-corasick]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.blake3]
+opt-level = 3

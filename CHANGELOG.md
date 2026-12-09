@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Performance & footprint
+- Shrink the macOS release binary from 11.7 MB to 7.2 MB: tree-sitter grammars become the opt-in `syntax` feature (`carnot-tools`, `carnot-cli`), replaced by default with a dependency-free lexical outliner and delimiter check (Rust, Python, TypeScript/JavaScript, Go, plus Markdown headings, top-level JSON keys and TOML tables); `serde_json` drops `preserve_order` (JSON objects are now emitted with sorted keys); the bundled `webpki-root-certs` fallback is only linked off Apple and Windows.
+- Start a session in a linked git worktree in ~8 ms instead of ~20 ms: the sandbox reads `.git`/`commondir` instead of spawning `git rev-parse`.
+- Cut an `Edit`/`Write` atomic write on macOS from ~4.9 ms to ~0.3 ms (`fsync` instead of `F_FULLFSYNC`; a power loss may lose the last write, an OS crash does not); CAS blobs skip the flush and dedup on length.
+- Run `Grep` 2–3× faster (one regex pass per file, reused read buffer, fewer `canonicalize` calls), reuse the walk of `deny_workspace_paths` targets while no directory changed, cache tool specs, cap `ReadTracker` diff texts at 8 MiB, and run `carnot doctor` without a Tokio runtime.
+
+### Fixes
+- Grant git write access in worktrees created with `git worktree add --relative-paths`: the sandbox resolved their relative back-pointer from the process directory and rejected them.
+
 ## [0.1.4] - 2026-12-01
 
 ### Features

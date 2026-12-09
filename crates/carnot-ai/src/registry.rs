@@ -136,7 +136,7 @@ impl ProviderRegistry {
         let mut seen = BTreeSet::new();
         let mut items: Vec<(u32, AvailableModel)> = Vec::new();
 
-        for (id, entry) in &self.catalog.models {
+        for (id, entry) in self.catalog.models.iter() {
             let Some(prov_id) = entry.provider.as_deref() else {
                 continue;
             };

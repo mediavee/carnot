@@ -841,30 +841,27 @@ fn resolve_verified_linked_git_dirs(canonical_ws: &Path) -> Vec<PathBuf> {
     if !dot_git.is_file() {
         return Vec::new();
     }
-    let Ok(out) = host_safe_git_command(canonical_ws)
-        .args(["rev-parse", "--git-dir", "--git-common-dir"])
-        .output()
-    else {
+    // Read the `gitdir:` pointer and `commondir` directly (what `git rev-parse --git-dir
+    // --git-common-dir` resolves) instead of spawning `git` on every policy build.
+    let Ok(pointer) = std::fs::read_to_string(&dot_git) else {
         return Vec::new();
     };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let txt = String::from_utf8_lossy(&out.stdout);
-    let mut lines = txt.lines();
-    let (Some(gd_raw), Some(cd_raw)) = (lines.next(), lines.next()) else {
+    let Some(gd_raw) = pointer.trim().strip_prefix("gitdir:") else {
         return Vec::new();
     };
-    let resolve = |raw: &str| {
+    let resolve = |base: &Path, raw: &str| {
         let p = PathBuf::from(raw.trim());
-        let abs = if p.is_absolute() {
-            p
-        } else {
-            canonical_ws.join(p)
-        };
+        let abs = if p.is_absolute() { p } else { base.join(p) };
         abs.canonicalize().ok()
     };
-    let (Some(gd), Some(cd)) = (resolve(gd_raw), resolve(cd_raw)) else {
+    let Some(gd) = resolve(canonical_ws, gd_raw) else {
+        return Vec::new();
+    };
+    let cd = match std::fs::read_to_string(gd.join("commondir")) {
+        Ok(raw) => resolve(&gd, &raw),
+        Err(_) => Some(gd.clone()),
+    };
+    let Some(cd) = cd else {
         return Vec::new();
     };
 
@@ -887,9 +884,9 @@ fn resolve_verified_linked_git_dirs(canonical_ws: &Path) -> Vec<PathBuf> {
     let Ok(back_ptr) = std::fs::read_to_string(gd.join("gitdir")) else {
         return Vec::new();
     };
-    let back_path = PathBuf::from(back_ptr.trim())
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from(back_ptr.trim()));
+    // `worktree.useRelativePaths` writes this pointer relative to `gd`.
+    let back_raw = gd.join(back_ptr.trim());
+    let back_path = back_raw.canonicalize().unwrap_or(back_raw);
     let expected_dot_git = dot_git.canonicalize().unwrap_or(dot_git);
     if back_path != expected_dot_git {
         return Vec::new();
@@ -974,6 +971,58 @@ mod tests {
         let cfg = std::fs::read_to_string(ws.join(".git/config")).expect("read config");
         assert!(!cfg.contains("fsmonitor"));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_real_linked_worktree_like_git_rev_parse() {
+        let base = std::env::temp_dir().join(format!("carnot-wt-ok-{}", uuid::Uuid::new_v4()));
+        let main = base.join("main");
+        std::fs::create_dir_all(&main).expect("main");
+        let git = |args: &[&str], dir: &Path| {
+            std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !git(&["init", "-q"], &main)
+            || !git(&["commit", "-q", "--allow-empty", "-m", "i"], &main)
+        {
+            return;
+        }
+        for (name, extra) in [("abs", None), ("rel", Some("--relative-paths"))] {
+            let wt = base.join(name);
+            let mut args = vec!["worktree", "add", "-q"];
+            args.extend(extra);
+            let wt_str = wt.to_string_lossy().to_string();
+            args.push(&wt_str);
+            if !git(&args, &main) {
+                // `--relative-paths` needs git >= 2.48.
+                continue;
+            }
+            let out = host_safe_git_command(&wt)
+                .args(["rev-parse", "--git-dir", "--git-common-dir"])
+                .output()
+                .expect("rev-parse");
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut lines = txt.lines().map(|l| {
+                let p = PathBuf::from(l);
+                let p = if p.is_absolute() { p } else { wt.join(p) };
+                p.canonicalize().expect("canon")
+            });
+            let (gd, cd) = (lines.next().expect("gd"), lines.next().expect("cd"));
+            let mut expected = vec![gd];
+            expected.extend(
+                ["objects", "refs", "logs"]
+                    .iter()
+                    .map(|s| cd.join(s))
+                    .filter(|p| p.exists()),
+            );
+            let policy = SandboxPolicy::for_workspace(wt, true, false);
+            assert_eq!(policy.frozen_git_write_dirs, expected, "{name} worktree");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

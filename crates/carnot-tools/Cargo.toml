@@ -11,7 +11,7 @@ description = "Core filesystem, search, and shell tools for Carnot"
 workspace = true
 
 [features]
-default = ["syntax"]
+default = []
 syntax = [
     "dep:tree-sitter",
     "dep:tree-sitter-go",
@@ -28,6 +28,7 @@ carnot-core.workspace = true
 carnot-sandbox.workspace = true
 globset.workspace = true
 ignore.workspace = true
+memchr.workspace = true
 portable-pty.workspace = true
 regex.workspace = true
 serde.workspace = true

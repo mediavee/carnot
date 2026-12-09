@@ -59,10 +59,7 @@ impl WriteTool {
 
 impl Tool for WriteTool {
     fn spec(&self) -> ToolSpec {
-        crate::canonical_tool_specs()
-            .into_iter()
-            .find(|s| s.name == "Write")
-            .expect("Write spec")
+        crate::canonical_tool_spec("Write")
     }
 
     fn effects(&self, input: &Value) -> ToolEffects {

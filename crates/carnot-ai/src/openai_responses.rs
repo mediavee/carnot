@@ -721,7 +721,7 @@ mod tests {
             usage_map: UsageMap::default(),
             body_patch: None,
             subprocess: None,
-            catalog_models: BTreeMap::new(),
+            catalog_models: std::sync::Arc::default(),
         }
     }
 

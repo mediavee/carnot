@@ -47,8 +47,9 @@ pub struct ProviderCatalog {
     pub schema_version: u32,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderEntry>,
+    /// Shared so each resolved provider spec references the catalog instead of copying it.
     #[serde(default)]
-    pub models: BTreeMap<String, ModelEntry>,
+    pub models: Arc<BTreeMap<String, ModelEntry>>,
     /// Pluggable dynamic auth sources registered explicitly by host code or extensions.
     #[serde(skip)]
     custom_auth: BTreeMap<String, Arc<dyn DynamicAuthSource>>,
@@ -645,7 +646,7 @@ pub struct ResolvedProviderSpec {
     pub usage_map: UsageMap,
     pub body_patch: Option<Value>,
     pub subprocess: Option<SubprocessProviderConfig>,
-    pub catalog_models: BTreeMap<String, ModelEntry>,
+    pub catalog_models: Arc<BTreeMap<String, ModelEntry>>,
 }
 
 fn is_model_prefix_match(model: &str, prefix: &str) -> bool {
@@ -909,8 +910,9 @@ impl ProviderCatalog {
             }
             self.providers.insert(k, v);
         }
-        for (k, mut v) in other.models {
-            if let Some(base) = self.models.get(&k) {
+        let models = Arc::make_mut(&mut self.models);
+        for (k, mut v) in Arc::unwrap_or_clone(other.models) {
+            if let Some(base) = models.get(&k) {
                 v.provider = v.provider.or_else(|| base.provider.clone());
                 v.label = v.label.or_else(|| base.label.clone());
                 v.order = v.order.or(base.order);
@@ -938,7 +940,7 @@ impl ProviderCatalog {
                     v.body_patch.clone_from(&base.body_patch);
                 }
             }
-            self.models.insert(k, v);
+            models.insert(k, v);
         }
     }
 
@@ -1134,7 +1136,7 @@ impl ProviderCatalog {
             usage_map,
             body_patch,
             subprocess: entry.subprocess.clone(),
-            catalog_models: self.models.clone(),
+            catalog_models: Arc::clone(&self.models),
         })
     }
 
@@ -1512,7 +1514,7 @@ mod tests {
                 }
             }
         }
-        for (model_id, m) in &cat.models {
+        for (model_id, m) in cat.models.iter() {
             if let Some(cw) = m.context_window {
                 assert!(
                     cw > 0,
