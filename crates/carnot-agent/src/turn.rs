@@ -1,6 +1,7 @@
 //! Core turn execution loop, provider streaming, retry/backoff, effect-scheduled tool waves,
 //! permission/hook gating, autonomous verification gates, and proactive compaction.
 
+use crate::compact_tool::compact_call_input;
 use crate::compaction::{
     CompactionMode, EMPTY_REPLY_NUDGE, MAX_ANCHORED_GOAL_CHARS, MAX_TOKENS_NUDGE, USER_STEER_TAG,
     clip_anchor_text, effective_proactive_trigger, execute_compaction, pin_followup,
@@ -11,6 +12,7 @@ use crate::context::{
     update_messages_prefix_hasher,
 };
 use crate::scheduler::EagerLaunch;
+use crate::segment::MeterReading;
 use crate::{Agent, RunOutcome, add_cost_micros, tool_search};
 use carnot_ai::{ProviderRequest, StreamEvent};
 use carnot_core::{
@@ -230,10 +232,11 @@ impl Agent {
         if self.config.modules.compaction {
             let live_model = self.current_model().await;
             let live_ttl = self.current_cache_ttl().await;
+            let routing_session_id = self.session.lock().await.session_id.clone();
             let ttl_ms = self
                 .current_provider()
                 .await
-                .rolling_cache_ttl_ms(&live_model, live_ttl);
+                .rolling_cache_ttl_ms_for_session(&routing_session_id, &live_model, live_ttl);
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64);
@@ -308,7 +311,51 @@ impl Agent {
             s.mark_checkpoint("user_turn")?;
         }
 
-        self.active_segment.lock().await.reset();
+        {
+            let mut seg = self.active_segment.lock().await;
+            seg.reset();
+            seg.sensors.begin_prompt();
+        }
+        // On a resumed session, emit the one-time `[carnot:meter ...]` note right before the
+        // first resumed LLM call so even a tool-free turn sees where the session stands.
+        {
+            let (eff_cfg, _) = self.effective_config_and_provider().await;
+            let due = eff_cfg.modules.sensors
+                && self
+                    .active_segment
+                    .lock()
+                    .await
+                    .sensors
+                    .is_resume_meter_due();
+            if due {
+                let spent = self.metrics.lock().await.total_usage.cost_usd;
+                let ctx_tokens = self.session.lock().await.effective_context_tokens();
+                let reading = MeterReading {
+                    turn: 0,
+                    max_turns: self.config.max_turns,
+                    context_tokens: ctx_tokens,
+                    context_window: eff_cfg.context_window,
+                    cost_usd: spent,
+                    max_cost_usd: self.cost_limit_usd(),
+                };
+                let sensor_notes = {
+                    let mut seg = self.active_segment.lock().await;
+                    seg.sensors.observe_meter(reading);
+                    seg.sensors.take_notes()
+                };
+                if !sensor_notes.is_empty() {
+                    let message = sensor_notes.join("\n");
+                    self.events.push(AgentEvent::ModuleAdvisory {
+                        signal: "sensors".into(),
+                        message: message.clone(),
+                    });
+                    self.session
+                        .lock()
+                        .await
+                        .push_message(Message::system_note(message))?;
+                }
+            }
+        }
         let mut final_text = String::new();
         let mut halted_reason: Option<String> = None;
         let mut settled_normally = false;
@@ -327,7 +374,7 @@ impl Agent {
         // one should read at least that prefix back from the provider cache.
         let mut cache_baseline: Option<(u64, u64, u64)>;
 
-        for _step in 0..self.config.max_turns {
+        for step in 0..self.config.max_turns {
             if cancel.is_cancelled() {
                 return Err(CarnotError::Cancelled);
             }
@@ -424,6 +471,18 @@ impl Agent {
                 };
                 (req, turn_num, ctx_est)
             };
+            let routing_session_id = req
+                .diagnosis_session_id
+                .clone()
+                .unwrap_or_else(|| req.session_id.clone());
+            // What a cache refresh re-sends while tools or workers run: this request, without
+            // the notes that sit after its last breakpoint. Capabilities are checked after
+            // `stream()` succeeds so a failover provider that supports keep-warm still qualifies.
+            let keep_warm_req = eff_cfg.keep_warm_cache.then(|| {
+                let mut r = req.clone();
+                r.ephemeral_tail_notes.clear();
+                r
+            });
 
             // Live runtime prefix-freeze verification (< 5 µs BLAKE3) over PERSISTED messages.
             // Ephemeral notes travel separately in `req.ephemeral_tail_notes` AFTER all provider
@@ -494,6 +553,7 @@ impl Agent {
                         prev.msg_prefix_hash = prev.msg_hasher.finalize().to_hex().to_string();
                         prev.cached_prefix_tokens = 0;
                         prev.wrote_cache = false;
+                        prev.keep_warm_request = None;
                         prev.request_start_ms = request_start_ms;
                         prev.rolling_ttl_ms =
                             active_provider.rolling_cache_ttl_ms(&req.model, req.cache_ttl);
@@ -575,6 +635,7 @@ impl Agent {
                         request_start_ms,
                         rolling_ttl_ms: active_provider
                             .rolling_cache_ttl_ms(&req.model, req.cache_ttl),
+                        keep_warm_request: None,
                     });
                 }
             }
@@ -824,6 +885,15 @@ impl Agent {
                 active_provider.uses_explicit_cache_breakpoints(&eff_cfg.model),
             )
             .await;
+            if let Some(fp) = self.last_prefix_state.lock().await.as_mut() {
+                fp.rolling_ttl_ms = active_provider.rolling_cache_ttl_ms_for_session(
+                    &routing_session_id,
+                    &eff_cfg.model,
+                    eff_cfg.cache_ttl,
+                );
+                fp.keep_warm_request = keep_warm_req
+                    .filter(|r| fp.cached_prefix_tokens > 0 && active_provider.can_keep_warm(r));
+            }
             ephemeral_notes.clear();
             *self.inherited_tail.lock().await = None;
             {
@@ -934,9 +1004,49 @@ impl Agent {
                     .collect();
 
             let had_tools = !tool_calls.is_empty();
-            if had_tools {
+            let has_opaque_server_call = assistant_msg.content.iter().any(|b| {
+                matches!(
+                    b,
+                    ContentBlock::Opaque { raw, .. }
+                        if matches!(
+                            raw.get("type").and_then(serde_json::Value::as_str),
+                            Some("server_tool_use" | "mcp_tool_use")
+                        )
+                )
+            });
+            // A `Compact` call alone in its turn (and still registered — not excluded via
+            // `excluded_tools`, nor sharing the turn with an Anthropic server tool call) is run
+            // by the loop itself because it rewrites the session.
+            let compact_registered = self.tools.get(crate::COMPACT_TOOL_NAME).is_some();
+            let sole_compact = eff_cfg.modules.compaction
+                && compact_registered
+                && !has_opaque_server_call
+                && matches!(
+                    tool_calls.as_slice(),
+                    [(_, name, input, None)]
+                        if compact_call_input(name, input).is_some()
+                            && (name == crate::COMPACT_TOOL_NAME
+                                || self.tools.get(crate::tool_search::CALL_DEFERRED_TOOL_NAME).is_some())
+                );
+            let mut compacted_by_model = false;
+            if sole_compact {
+                self.discard_eager_launches(eager_launches);
+                let (call_id, tool_name, raw_input, _) = &tool_calls[0];
+                compacted_by_model = self
+                    .execute_compact_call(call_id, tool_name, raw_input, &eff_cfg)
+                    .await?;
+                if compacted_by_model {
+                    last_compaction_turn = Some(turn_num);
+                }
+            } else if had_tools {
+                let (wrote, unknown_effects) = self.classify_turn_effects(&tool_calls);
                 self.execute_turn_tool_calls(turn_num, tool_calls, eager_launches, &cancel)
                     .await?;
+                self.active_segment
+                    .lock()
+                    .await
+                    .sensors
+                    .observe_turn(wrote, unknown_effects);
             } else {
                 self.discard_eager_launches(eager_launches);
             }
@@ -1058,10 +1168,35 @@ impl Agent {
             if had_tools {
                 // Flush any untrusted/internal system notes queued by `on_turn_boundary`
                 // (e.g. worker inbox messages) so the next LLM turn sees them immediately.
-                let notes: Vec<String> = {
+                let mut notes: Vec<String> = {
                     let mut q = self.pending_system_notes.lock().await;
                     std::mem::take(&mut *q)
                 };
+                // Sensor notes are persisted like any other message: a note removed later
+                // would change the prefix a signed thinking block was produced against.
+                if eff_cfg.modules.sensors && !compacted_by_model {
+                    let reading = MeterReading {
+                        turn: step + 1,
+                        max_turns: self.config.max_turns,
+                        context_tokens: self.session.lock().await.effective_context_tokens(),
+                        context_window: eff_cfg.context_window,
+                        cost_usd: spent,
+                        max_cost_usd: self.cost_limit_usd(),
+                    };
+                    let sensor_notes = {
+                        let mut seg = self.active_segment.lock().await;
+                        seg.sensors.observe_meter(reading);
+                        seg.sensors.take_notes()
+                    };
+                    if !sensor_notes.is_empty() {
+                        let message = sensor_notes.join("\n");
+                        self.events.push(AgentEvent::ModuleAdvisory {
+                            signal: "sensors".into(),
+                            message: message.clone(),
+                        });
+                        notes.push(message);
+                    }
+                }
                 if !notes.is_empty() {
                     self.session
                         .lock()
@@ -1130,7 +1265,10 @@ impl Agent {
 
                 // Check autonomous quality gates if configured
                 if !self.config.autonomous_gates.is_empty()
-                    && let Some(fail_msg) = self.run_autonomous_gates(&cancel).await?
+                    && let Some(fail_msg) = {
+                        let _keep_warm = self.spawn_keep_warm_guard().await;
+                        self.run_autonomous_gates(&cancel).await?
+                    }
                 {
                     self.session
                         .lock()
@@ -1139,13 +1277,36 @@ impl Agent {
                     continue;
                 }
 
+                // One nudge per prompt when the model stops on edits its last check does not
+                // cover; a second identical stop settles the run.
+                let state_note = if stop_reason == StopReason::EndTurn {
+                    self.active_segment.lock().await.sensors.take_state_note()
+                } else {
+                    None
+                };
+                if let Some(note) = state_note {
+                    idle_turn_streak = 0;
+                    self.session
+                        .lock()
+                        .await
+                        .push_message(Message::system_note(note.clone()))?;
+                    self.events.push(AgentEvent::ModuleAdvisory {
+                        signal: "sensors".into(),
+                        message: note,
+                    });
+                    continue;
+                }
+
                 // Deliver next queued post-turn follow-up prompt (FIFO) only after current turn settled
                 let next_followup = self.pending_follow_ups.lock().await.pop_front();
                 if let Some(followup) = next_followup {
                     pin_followup(&mut *self.user_instructions.lock().await, &followup);
-                    let mut s = self.session.lock().await;
-                    s.push_message(Message::user_text(followup))?;
-                    s.mark_checkpoint("user_followup")?;
+                    {
+                        let mut s = self.session.lock().await;
+                        s.push_message(Message::user_text(followup))?;
+                        s.mark_checkpoint("user_followup")?;
+                    }
+                    self.active_segment.lock().await.sensors.begin_prompt();
                     continue;
                 }
 
@@ -1252,9 +1413,43 @@ impl Agent {
             cancel,
         )
         .await?;
+        self.note_history_rewritten().await;
+        Ok(())
+    }
+
+    /// Forgets what was measured against the history a compaction just replaced.
+    pub(crate) async fn note_history_rewritten(&self) {
         *self.last_prefix_state.lock().await = None;
         *self.last_prompt_context_tokens.lock().await = None;
         *self.last_emitted_date.lock().await = Some(current_utc_date_ymd());
-        Ok(())
+        self.active_segment.lock().await.sensors.on_compaction();
+    }
+
+    /// The spend cap this agent runs under, if any (a subagent also has its own).
+    fn cost_limit_usd(&self) -> Option<f64> {
+        let own = (self.config.subagent_depth > 0).then_some(self.config.subagent_max_cost_usd);
+        match (self.config.max_cost_usd, own) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Whether a turn's tool calls declare a write, and whether any has effects the harness
+    /// cannot classify (`Bash`, mutating extensions).
+    fn classify_turn_effects(
+        &self,
+        tool_calls: &[(String, String, serde_json::Value, Option<String>)],
+    ) -> (bool, bool) {
+        let mut wrote = false;
+        let mut unknown = false;
+        for (_, name, input, _) in tool_calls {
+            let effects = self
+                .tools
+                .get(name)
+                .map_or_else(ToolEffects::serial, |t| t.effects(input));
+            wrote |= !effects.writes.is_empty();
+            unknown |= effects.serial_barrier;
+        }
+        (wrote, unknown)
     }
 }

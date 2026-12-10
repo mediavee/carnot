@@ -2,15 +2,16 @@
 //! post-tool hooks, segment-fact tracking, and autonomous verification gates.
 
 use crate::Agent;
-use crate::compaction::{USER_STEER_TAG, pin_followup};
+use crate::compact_tool::{CompactArgs, compact_call_input};
+use crate::compaction::{ModelCompaction, USER_STEER_TAG, execute_model_compaction, pin_followup};
 use crate::context::clip_utf8_preview;
 use crate::scheduler::{ActiveEager, EagerLaunch, ScheduledCall, partition_conflict_free_waves};
 use crate::segment::SegmentTracker;
 use carnot_core::{
-    AgentEvent, CarnotError, ContentBlock, Message, Result, Role, StopReason, ToolEffects,
-    ToolOutput,
+    AgentEvent, CarnotConfig, CarnotError, ContentBlock, Message, Result, Role, StopReason,
+    ToolEffects, ToolOutput, ToolResultBlock,
 };
-use carnot_ext::ToolGateDecision;
+use carnot_ext::{ToolBatchItem, ToolGateDecision};
 use std::collections::HashMap;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -119,6 +120,8 @@ impl Agent {
         mut eager_launches: HashMap<String, EagerLaunch>,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        // A long wave (builds, test suites, worker waits) sends no request: keep the cache warm.
+        let keep_warm = self.spawn_keep_warm_guard().await;
         let mut outputs: Vec<Option<(serde_json::Value, ToolOutput, u64)>> =
             vec![None; tool_calls.len()];
         let mut pending_calls: Vec<ScheduledCall> = Vec::new();
@@ -284,23 +287,45 @@ impl Agent {
             outputs[ae.orig_idx] = Some((ae.effective_input, out, dur));
         }
 
-        // Stage 3: Run `after_tool_result` hooks, emit `ToolEnd`, and build ordered `ToolResult`s.
-        let mut result_blocks = Vec::with_capacity(tool_calls.len());
+        drop(keep_warm);
+
+        // Stage 3: Run `after_tool_batch` once for the wave BEFORE per-call `after_tool_result`
+        // hooks so `PolicyGuard` redaction scrubs any batch-appended annotations (e.g. LSP
+        // diagnostics) before outputs reach the model or session journal.
+        let mut finished: Vec<(String, String, serde_json::Value, ToolOutput, u64)> =
+            Vec::with_capacity(tool_calls.len());
         for (idx, (call_id, tool_name, _, _)) in tool_calls.into_iter().enumerate() {
-            let (effective_input, mut out, dur_ms) = outputs[idx].take().unwrap_or_else(|| {
+            let (effective_input, out, dur_ms) = outputs[idx].take().unwrap_or_else(|| {
                 (
                     serde_json::Value::Null,
                     ToolOutput::err_text("missing tool output"),
                     0,
                 )
             });
-
+            finished.push((call_id, tool_name, effective_input, out, dur_ms));
+        }
+        // A cancelled turn only needs its results paired, not a wait for diagnostics.
+        if !cancel.is_cancelled() {
+            let mut batch: Vec<ToolBatchItem<'_>> = finished
+                .iter_mut()
+                .map(|(_, tool_name, input, out, _)| ToolBatchItem {
+                    tool_name,
+                    input,
+                    output: out,
+                })
+                .collect();
             for m in &self.modules {
-                let _ = m
-                    .after_tool_result(&tool_name, &effective_input, &mut out)
-                    .await;
+                let _ = m.after_tool_batch(&mut batch).await;
             }
+        }
+        for (_, tool_name, effective_input, out, _) in &mut finished {
+            for m in &self.modules {
+                let _ = m.after_tool_result(tool_name, effective_input, out).await;
+            }
+        }
 
+        let mut result_blocks = Vec::with_capacity(finished.len());
+        for (call_id, tool_name, effective_input, out, dur_ms) in finished {
             {
                 let mut seg = self.active_segment.lock().await;
                 self.record_segment_facts(&tool_name, &effective_input, &out, &mut seg)
@@ -350,6 +375,92 @@ impl Agent {
             return Err(CarnotError::Cancelled);
         }
         Ok(())
+    }
+
+    /// Runs a `Compact` call that is alone in its turn. Returns `true` when the history was
+    /// folded; a refused call is answered with the reason and the turn goes on as usual.
+    pub(crate) async fn execute_compact_call(
+        &self,
+        call_id: &str,
+        tool_name: &str,
+        raw_input: &serde_json::Value,
+        eff_cfg: &CarnotConfig,
+    ) -> Result<bool> {
+        let t0 = Instant::now();
+        self.events.push(AgentEvent::ToolStart {
+            call_id: call_id.to_string(),
+            tool: tool_name.to_string(),
+            eager: false,
+            input: raw_input.clone(),
+        });
+        let tool_result = |text: &str, is_error: bool| Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: call_id.to_string(),
+                content: vec![ToolResultBlock::text(text)],
+                is_error,
+            }],
+        };
+
+        let (effective_input, denied) = self.gate_tool_call(call_id, tool_name, raw_input).await;
+        let args = match denied {
+            Some(reason) => Err(format!("Denied: {reason}")),
+            None => CompactArgs::parse(
+                compact_call_input(tool_name, &effective_input).unwrap_or(&effective_input),
+            ),
+        };
+        let outcome = match args {
+            Err(msg) => ModelCompaction::Refused(msg),
+            Ok(args) => {
+                let seg_snap = self.active_segment.lock().await.clone();
+                execute_model_compaction(
+                    &args,
+                    eff_cfg,
+                    &self.tools,
+                    &self.modules,
+                    &self.session,
+                    &self.metrics,
+                    &self.events,
+                    &self.raw_user_goal,
+                    &self.user_instructions,
+                    &seg_snap,
+                    |text| tool_result(text, false),
+                )
+                .await?
+            }
+        };
+
+        let (applied, text) = match outcome {
+            ModelCompaction::Refused(msg) => {
+                self.session
+                    .lock()
+                    .await
+                    .push_message(tool_result(&msg, true))?;
+                (false, msg)
+            }
+            ModelCompaction::Applied {
+                tokens_before,
+                tokens_after,
+                snippet_files,
+            } => {
+                self.note_history_rewritten().await;
+                self.active_segment.lock().await.reset();
+                (
+                    true,
+                    format!(
+                        "Compacted: {tokens_before} -> {tokens_after} context tokens (no tail kept, {snippet_files} file snippet(s), no summarization call)."
+                    ),
+                )
+            }
+        };
+        self.events.push(AgentEvent::ToolEnd {
+            call_id: call_id.to_string(),
+            tool: tool_name.to_string(),
+            is_error: !applied,
+            duration_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+            output_preview: text,
+        });
+        Ok(applied)
     }
 
     pub(crate) async fn record_segment_facts(

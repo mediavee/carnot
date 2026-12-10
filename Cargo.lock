@@ -460,6 +460,7 @@ dependencies = [
  "carnot-ext",
  "carnot-sandbox",
  "carnot-tools",
+ "futures-util",
  "serde",
  "serde_json",
  "tokio",

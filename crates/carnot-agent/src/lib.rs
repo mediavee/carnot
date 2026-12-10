@@ -6,10 +6,14 @@
 //!   - Safe `StopReason` (`MaxTokens`, `Refusal`, `ContextWindowExceeded`) & malformed tool-JSON guards
 //!   - Module lifecycle orchestration and live session telemetry
 
+mod compact_tool;
 pub mod compaction;
 mod context;
 pub mod event_log;
+mod keep_warm;
 mod locks;
+#[cfg(test)]
+mod loop_tests;
 mod scheduler;
 mod segment;
 mod session_ops;
@@ -27,7 +31,9 @@ use crate::context::{
 use crate::locks::ToolEffectLocks;
 use crate::segment::SegmentTracker;
 
+pub use compact_tool::COMPACT_TOOL_NAME;
 pub use event_log::{EventLog, EventStream};
+pub use keep_warm::KeepWarmGuard;
 
 use carnot_ai::Provider;
 use carnot_core::{
@@ -46,6 +52,37 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
+
+/// Registers the tools every agent constructor adds on top of the caller's registry, in one
+/// order, so a parent and the children forked from it declare byte-identical tool lists.
+fn register_agent_tools(
+    config: &CarnotConfig,
+    tools: &mut ToolRegistry,
+    modules: &mut Vec<Arc<dyn Module>>,
+) -> SharedQuestionBroker {
+    let question_broker: SharedQuestionBroker = Arc::new(Mutex::new(None));
+    if config.enable_ask_user {
+        modules.push(Arc::new(AskUserModule::new(Arc::clone(&question_broker))));
+    }
+    for m in modules.iter() {
+        for t in m.tools() {
+            tools.register(t);
+        }
+    }
+    if config.modules.compaction {
+        tools.register(Arc::new(compact_tool::CompactTool));
+    }
+    apply_excluded_tools(tools, &config.excluded_tools);
+    // Always register universal `ToolSearch` + `CallDeferredTool` when deferred tools exist so
+    // live cross-provider model switching (Anthropic <-> OpenAI/Gemini/...) always works!
+    // `effective_tools_for_provider()` hides them on Anthropic's native tool-search requests.
+    let deferred = tools.deferred_tools();
+    if !deferred.is_empty() {
+        tools.register(Arc::new(tool_search::ToolSearchTool::new(&deferred)));
+        tools.register(Arc::new(tool_search::CallDeferredTool::new(&deferred)));
+    }
+    question_broker
+}
 
 pub(crate) fn add_cost_micros(counter: &AtomicU64, cost_usd: f64) {
     if cost_usd.is_finite() && cost_usd > 0.0 {
@@ -92,8 +129,10 @@ pub struct Agent {
     tools: Arc<ToolRegistry>,
     modules: Vec<Arc<dyn Module>>,
     session: Mutex<SessionStore>,
-    metrics: Mutex<SessionMetrics>,
+    metrics: Arc<Mutex<SessionMetrics>>,
     total_cost_micros: Arc<AtomicU64>,
+    /// Start of the last successful cache refresh (Unix ms), `0` before the first one.
+    keep_warm_last_ms: Arc<AtomicU64>,
     events: Arc<EventLog>,
     run_lock: Mutex<()>,
     cancel_current: Mutex<CancellationToken>,
@@ -134,24 +173,7 @@ impl Agent {
         mut modules: Vec<Arc<dyn Module>>,
         persist_session: bool,
     ) -> Result<Self> {
-        let question_broker: SharedQuestionBroker = Arc::new(Mutex::new(None));
-        if config.enable_ask_user {
-            modules.push(Arc::new(AskUserModule::new(Arc::clone(&question_broker))));
-        }
-        for m in &modules {
-            for t in m.tools() {
-                tools.register(t);
-            }
-        }
-        apply_excluded_tools(&mut tools, &config.excluded_tools);
-        // Always register universal `ToolSearch` + `CallDeferredTool` when deferred tools exist so
-        // live cross-provider model switching (Anthropic <-> OpenAI/Gemini/...) always works!
-        // `effective_tools_for_provider()` hides them on Anthropic's native tool-search requests.
-        let deferred = tools.deferred_tools();
-        if !deferred.is_empty() {
-            tools.register(Arc::new(tool_search::ToolSearchTool::new(&deferred)));
-            tools.register(Arc::new(tool_search::CallDeferredTool::new(&deferred)));
-        }
+        let question_broker = register_agent_tools(&config, &mut tools, &mut modules);
 
         let tool_specs = tool_search::effective_tools_for_provider(
             &tools.specs(),
@@ -191,25 +213,11 @@ impl Agent {
         mut tools: ToolRegistry,
         mut modules: Vec<Arc<dyn Module>>,
     ) -> Result<Self> {
-        let question_broker: SharedQuestionBroker = Arc::new(Mutex::new(None));
-        if config.enable_ask_user {
-            modules.push(Arc::new(AskUserModule::new(Arc::clone(&question_broker))));
-        }
-        for m in &modules {
-            for t in m.tools() {
-                tools.register(t);
-            }
-        }
-        apply_excluded_tools(&mut tools, &config.excluded_tools);
-        let deferred = tools.deferred_tools();
-        if !deferred.is_empty() {
-            tools.register(Arc::new(tool_search::ToolSearchTool::new(&deferred)));
-            tools.register(Arc::new(tool_search::CallDeferredTool::new(&deferred)));
-        }
+        let question_broker = register_agent_tools(&config, &mut tools, &mut modules);
         let mut session = SessionStore::load(session_path)?;
         let _ = session.repair_dangling_tool_uses()?;
         let already_started = !session.active_messages().is_empty();
-        Ok(Self::from_session(
+        let mut agent = Self::from_session(
             config,
             provider,
             tools,
@@ -217,7 +225,11 @@ impl Agent {
             session,
             already_started,
             question_broker,
-        ))
+        );
+        if already_started {
+            agent.active_segment.get_mut().sensors.mark_resumed();
+        }
+        Ok(agent)
     }
 
     /// Forks a saved JSONL v2 session from disk into a brand-new session (`carnot --resume <id> --fork`),
@@ -230,27 +242,13 @@ impl Agent {
         mut modules: Vec<Arc<dyn Module>>,
         persist_session: bool,
     ) -> Result<Self> {
-        let question_broker: SharedQuestionBroker = Arc::new(Mutex::new(None));
-        if config.enable_ask_user {
-            modules.push(Arc::new(AskUserModule::new(Arc::clone(&question_broker))));
-        }
-        for m in &modules {
-            for t in m.tools() {
-                tools.register(t);
-            }
-        }
-        apply_excluded_tools(&mut tools, &config.excluded_tools);
-        let deferred = tools.deferred_tools();
-        if !deferred.is_empty() {
-            tools.register(Arc::new(tool_search::ToolSearchTool::new(&deferred)));
-            tools.register(Arc::new(tool_search::CallDeferredTool::new(&deferred)));
-        }
+        let question_broker = register_agent_tools(&config, &mut tools, &mut modules);
         let original = SessionStore::load_readonly(session_path)?;
         let session_dir = persist_session.then_some(config.session_dir.as_path());
         let mut forked = original.fork(session_dir)?;
         let _ = forked.repair_dangling_tool_uses()?;
         let already_started = !forked.active_messages().is_empty();
-        Ok(Self::from_session(
+        let mut agent = Self::from_session(
             config,
             provider,
             tools,
@@ -258,7 +256,11 @@ impl Agent {
             forked,
             already_started,
             question_broker,
-        ))
+        );
+        if already_started {
+            agent.active_segment.get_mut().sensors.mark_resumed();
+        }
+        Ok(agent)
     }
 
     /// Creates a new `Agent` initialized from a parent conversation snapshot (zero-copy `Arc<Message>`
@@ -300,21 +302,7 @@ impl Agent {
         checkpoint_index: Option<usize>,
         inherited_cache_key_id: Option<String>,
     ) -> Result<Self> {
-        let question_broker: SharedQuestionBroker = Arc::new(Mutex::new(None));
-        if config.enable_ask_user {
-            modules.push(Arc::new(AskUserModule::new(Arc::clone(&question_broker))));
-        }
-        for m in &modules {
-            for t in m.tools() {
-                tools.register(t);
-            }
-        }
-        apply_excluded_tools(&mut tools, &config.excluded_tools);
-        let deferred = tools.deferred_tools();
-        if !deferred.is_empty() {
-            tools.register(Arc::new(tool_search::ToolSearchTool::new(&deferred)));
-            tools.register(Arc::new(tool_search::CallDeferredTool::new(&deferred)));
-        }
+        let question_broker = register_agent_tools(&config, &mut tools, &mut modules);
         let tool_specs = tool_search::effective_tools_for_provider(
             &tools.specs(),
             provider.supports_native_tool_search(),
@@ -433,6 +421,8 @@ impl Agent {
         };
 
         let initial_date = last_date_tag_in_messages(session.active_messages());
+        let mut segment = SegmentTracker::default();
+        segment.sensors.set_enabled(config.modules.sensors);
         if turn1_already_injected {
             tools.rehydrate_read_tracker(
                 &config.workspace_root,
@@ -447,8 +437,9 @@ impl Agent {
             tools: Arc::new(tools),
             modules,
             session: Mutex::new(session),
-            metrics: Mutex::new(SessionMetrics::default()),
+            metrics: Arc::new(Mutex::new(SessionMetrics::default())),
             total_cost_micros: Arc::new(AtomicU64::new(0)),
+            keep_warm_last_ms: Arc::new(AtomicU64::new(0)),
             events,
             run_lock: Mutex::new(()),
             cancel_current: Mutex::new(CancellationToken::new()),
@@ -467,7 +458,7 @@ impl Agent {
             inherited_tail: Mutex::new(None),
             last_prompt_context_tokens: Mutex::new(None),
             effect_locks: ToolEffectLocks::default(),
-            active_segment: Mutex::new(SegmentTracker::default()),
+            active_segment: Mutex::new(segment),
             last_emitted_date: Mutex::new(initial_date),
         }
     }

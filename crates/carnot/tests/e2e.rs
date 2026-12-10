@@ -4086,7 +4086,10 @@ async fn e2e_goal_deterministic_and_independent_verifier_loop_preserves_prefix_i
     let wreqs = worker_faux.recorded_requests();
     assert_eq!(wreqs.len(), 6);
     assert!(msgs_json(&wreqs[0].messages).contains("[carnot:goal]"));
-    assert!(msgs_json(&wreqs[1].messages).contains("Deterministic verification command failed"));
+    assert!(
+        msgs_json(&wreqs[1].messages)
+            .contains("Deterministic verification: 1 of 1 command(s) failed")
+    );
     assert!(msgs_json(&wreqs[4].messages).contains("Also create marker.txt"));
 
     // Acyclic drop check.
@@ -4334,9 +4337,106 @@ async fn e2e_fork_with_another_model_is_rejected_before_a_cold_rewrite() {
     assert_eq!(reqs.len(), 2, "no child request may be sent");
     let after = msgs_json(&reqs[1].messages);
     assert!(
-        after.contains("must keep the parent's model"),
+        after.contains("must match the parent's prefix parameters (provider, model, effort)")
+            && after.contains("model `some-other-model`"),
         "expected the fork guard error: {after}"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "ext-subagent")]
+#[tokio::test]
+async fn e2e_subagent_role_sets_fresh_effort_and_fork_rejects_an_effort_override() {
+    use carnot::ReasoningEffort::{High, Low, Max};
+    let dir = std::env::temp_dir().join(format!("carnot-sub-role-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(dir.join("AGENTS.md"), "Project rule: keep answers short.\n").expect("agents");
+    let faux = Arc::new(FauxProvider::new(vec![
+        // 1. Fork asking for another effort: refused before any child request.
+        ScriptedTurn::tool_calls(vec![(
+            "f1",
+            "Subagent",
+            json!({"task": "check", "fork": true, "effort": "low"}),
+        )]),
+        // 2. Fork with a role but no effort: the role never changes a fork's effort.
+        ScriptedTurn::tool_calls(vec![(
+            "f2",
+            "Subagent",
+            json!({"task": "check as a fork", "fork": true, "role": "explore"}),
+        )]),
+        ScriptedTurn::text("fork report"),
+        // 3. Fresh explorer: low effort, and its own workspace facts.
+        ScriptedTurn::tool_calls(vec![(
+            "s1",
+            "Subagent",
+            json!({"task": "map the repository", "role": "explore"}),
+        )]),
+        ScriptedTurn::text("explorer report"),
+        // 4. Fresh worker with an explicit effort: the explicit value wins over the role.
+        ScriptedTurn::tool_calls(vec![(
+            "s2",
+            "Subagent",
+            json!({"task": "review the diff", "role": "review", "effort": "max"}),
+        )]),
+        ScriptedTurn::text("review report"),
+        // 5. Fresh implementer: inherits the parent's effort.
+        ScriptedTurn::tool_calls(vec![(
+            "s3",
+            "Subagent",
+            json!({"task": "apply the fix", "role": "implement"}),
+        )]),
+        ScriptedTurn::text("implementer report"),
+        ScriptedTurn::text("parent done"),
+    ]));
+    let agent = CarnotBuilder::new(dir.clone())
+        .sandbox(false)
+        .persist_session(false)
+        .subagent(true)
+        .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
+        .build()
+        .expect("build");
+    let out = agent.prompt("delegate").await.expect("prompt");
+    assert_eq!(out.final_text, "parent done");
+
+    let reqs = faux.recorded_requests();
+    assert_eq!(reqs.len(), 10, "the refused fork sends no child request");
+    let refused = msgs_json(&reqs[1].messages);
+    assert!(
+        refused.contains("must match the parent's prefix parameters (provider, model, effort)")
+            && refused.contains("effort `Low` (parent: `High`)"),
+        "expected the fork effort guard: {refused}"
+    );
+
+    // reqs[2] is the accepted fork: parent effort, parent conversation, no second fact block.
+    assert_eq!(reqs[2].effort, High);
+    assert_eq!(reqs[2].prefix_hash, reqs[0].prefix_hash);
+    let fork_ctx = msgs_json(&reqs[2].messages);
+    assert_eq!(fork_ctx.matches("[workspace-facts]").count(), 1);
+
+    // reqs[4], [6], [8] are the fresh workers.
+    let fresh = |idx: usize| msgs_json(&reqs[idx].messages[..1]);
+    assert_eq!(reqs[4].effort, Low, "explore defaults to low effort");
+    assert_eq!(reqs[6].effort, Max, "an explicit effort wins over the role");
+    assert_eq!(
+        reqs[8].effort, High,
+        "implement inherits the parent's effort"
+    );
+    for idx in [4, 6, 8] {
+        let first = fresh(idx);
+        assert!(
+            first.contains("[workspace-facts]")
+                && first.contains("Project rule: keep answers short."),
+            "a fresh worker must start with workspace facts and project instructions: {first}"
+        );
+        assert!(
+            !first.contains("delegate"),
+            "a fresh worker does not inherit the conversation"
+        );
+    }
+    // The parent's own requests never changed effort.
+    for idx in [0, 1, 3, 5, 7, 9] {
+        assert_eq!(reqs[idx].effort, High);
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

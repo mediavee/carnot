@@ -91,6 +91,8 @@ pub(crate) struct PrefixFingerprint {
     pub(crate) request_start_ms: u64,
     /// Rolling cache TTL in milliseconds that applied to this request's written cache entry.
     pub(crate) rolling_ttl_ms: u64,
+    /// The request as sent, once its reply showed a cached prefix: what a cache refresh re-sends.
+    pub(crate) keep_warm_request: Option<carnot_ai::ProviderRequest>,
 }
 
 /// Request parameters that change the cached messages prefix when they change: the effort or

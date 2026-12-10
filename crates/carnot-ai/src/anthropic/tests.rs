@@ -338,11 +338,255 @@ fn exhaustive_cache_control_invariants_never_violate_anthropic_rules() {
 }
 
 #[test]
-fn effort_preserves_cache_follows_catalog_thinking_mode() {
+fn effort_never_preserves_cache_because_it_is_rendered_into_the_prompt() {
     let p = AnthropicProvider::new("test-key".into());
-    assert!(p.effort_preserves_cache("claude-opus-5-5"));
-    assert!(p.effort_preserves_cache("claude-sonnet-5-5"));
-    assert!(!p.effort_preserves_cache("unknown-budget-model"));
+    for model in [
+        "claude-fable-5-2",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-4-5",
+        "unknown-budget-model",
+    ] {
+        assert!(
+            !p.effort_preserves_cache(model),
+            "a mid-session effort change must count as a cache break on {model}"
+        );
+    }
+    // The effort does reach the request, so two efforts are two different prompts.
+    let mut req = warm_request("claude-opus-5-5");
+    let high = p.build_body(&req);
+    req.effort = ReasoningEffort::Low;
+    let low = p.build_body(&req);
+    assert_eq!(high["output_config"]["effort"], "high");
+    assert_eq!(low["output_config"]["effort"], "low");
+}
+
+fn warm_request(model: &str) -> ProviderRequest {
+    let [call, result] = tool_turn("t1");
+    ProviderRequest {
+        model: model.into(),
+        static_system_prompt: "STATIC SYSTEM PROMPT".into(),
+        tools: vec![ToolSpec {
+            name: "Read".into(),
+            description: "Read file".into(),
+            input_schema: json!({"type": "object"}),
+            defer_loading: false,
+        }],
+        prefix_hash: "abc".into(),
+        session_id: "sess-warm".into(),
+        messages: vec![
+            Arc::new(Message::user_text("turn 1 task")),
+            Arc::new(call),
+            Arc::new(result),
+        ],
+        checkpoint_index: Some(0),
+        cache_ttl: CacheTtl::Hybrid,
+        effort: ReasoningEffort::High,
+        max_output_tokens: 32_768,
+        skip_tail_cache_write: false,
+        native_web: carnot_core::NativeWebConfig::default(),
+        ephemeral_tail_notes: Vec::new(),
+        diagnosis_session_id: None,
+    }
+}
+
+#[test]
+fn keep_warm_body_is_the_live_request_asking_for_no_output() {
+    let p = AnthropicProvider::new("test-key".into());
+    let req = warm_request("claude-fable-5-2");
+    let live = p.build_body(&req);
+    let warm = p.keep_warm_body(&req).expect("adaptive-thinking model");
+
+    assert_eq!(warm["max_tokens"], 0);
+    assert_eq!(warm["stream"], false);
+    assert!(warm.get("stop_sequences").is_none());
+    // Everything rendered into the prompt, breakpoints included, is byte-identical.
+    for key in [
+        "model",
+        "system",
+        "tools",
+        "messages",
+        "thinking",
+        "output_config",
+    ] {
+        assert_eq!(
+            serde_json::to_string(&warm[key]).expect("json"),
+            serde_json::to_string(&live[key]).expect("json"),
+            "`{key}` must match the request being refreshed"
+        );
+    }
+    assert_eq!(cache_marks(&warm), cache_marks(&live));
+    assert!(
+        !cache_marks(&warm).is_empty(),
+        "the refresh must read at the breakpoints"
+    );
+
+    // Extended thinking rejects a zero-token budget: no refresh on budget-thinking models.
+    assert!(p.max_output_affects_cache("claude-haiku-4-5"));
+    assert!(
+        p.keep_warm_body(&warm_request("claude-haiku-4-5"))
+            .is_none()
+    );
+}
+
+type RawRequests = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// A local HTTP/1.1 server answering each request with the next `(status, body)`; `None`
+/// holds the connection open without answering.
+async fn spawn_json_mock(responses: Vec<Option<(u16, String)>>) -> (String, RawRequests) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let captured: RawRequests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&captured);
+    tokio::spawn(async move {
+        let mut queue = std::collections::VecDeque::from(responses);
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            while let Ok(n) = stream.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                if buf.len() >= head_end + 4 + len {
+                    break;
+                }
+            }
+            sink.lock()
+                .expect("captured")
+                .push(String::from_utf8_lossy(&buf).into_owned());
+            match queue.pop_front().flatten() {
+                Some((status, body)) => {
+                    let raw = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                }
+                None => {
+                    tokio::spawn(async move {
+                        let _keep_open = stream;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    });
+                }
+            }
+        }
+    });
+    (base_url, captured)
+}
+
+#[tokio::test]
+async fn keep_warm_bills_one_cache_read_and_touches_no_stream_state() {
+    let refreshed = json!({
+        "id": "msg_refresh",
+        "type": "message",
+        "role": "assistant",
+        "content": [],
+        "stop_reason": "max_tokens",
+        "usage": {
+            "input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 40_000,
+            "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+            "output_tokens": 0
+        }
+    })
+    .to_string();
+    let (base_url, captured) = spawn_json_mock(vec![
+        Some((200, refreshed)),
+        Some((
+            529,
+            r#"{"type":"error","error":{"type":"overloaded_error"}}"#.into(),
+        )),
+    ])
+    .await;
+    let p =
+        AnthropicProvider::with_base_url("test-key".into(), base_url).with_cache_diagnosis(true);
+    p.last_message_id
+        .lock()
+        .expect("ids")
+        .insert("sess-warm".into(), "msg_previous_turn".into());
+    let req = warm_request("claude-fable-5-2");
+
+    let usage = p
+        .keep_warm(&req, CancellationToken::new())
+        .await
+        .expect("refresh")
+        .expect("usage");
+    assert_eq!(usage.cache_read_tokens, 40_000);
+    assert_eq!(usage.output_tokens, 0);
+    assert_eq!(usage.cache_write_5m_tokens + usage.cache_write_1h_tokens, 0);
+    // 40K tokens read at $8/MTok x 0.025.
+    assert!(
+        (usage.cost_usd - 0.008).abs() < 1e-9,
+        "cost {}",
+        usage.cost_usd
+    );
+
+    let raw = captured.lock().expect("captured")[0].clone();
+    assert!(raw.starts_with("POST /v1/messages "), "{raw}");
+    assert!(raw.to_ascii_lowercase().contains("x-api-key: test-key"));
+    let body: Value =
+        serde_json::from_str(raw.split_once("\r\n\r\n").expect("body").1).expect("json body");
+    assert_eq!(body["max_tokens"], 0);
+    assert_eq!(body["stream"], false);
+    assert!(body.get("diagnostics").is_none());
+    assert_eq!(
+        p.last_message_id
+            .lock()
+            .expect("ids")
+            .get("sess-warm")
+            .map(String::as_str),
+        Some("msg_previous_turn"),
+        "a refresh must not replace the reply id cache diagnosis compares against"
+    );
+
+    // A provider error is returned, never swallowed as a successful refresh.
+    let err = p
+        .keep_warm(&req, CancellationToken::new())
+        .await
+        .expect_err("overloaded");
+    assert!(err.to_string().contains("529"), "{err}");
+
+    // Budget-thinking models send nothing at all.
+    let skipped = p
+        .keep_warm(&warm_request("claude-haiku-4-5"), CancellationToken::new())
+        .await
+        .expect("skip");
+    assert_eq!(skipped, None);
+    assert_eq!(captured.lock().expect("captured").len(), 2);
+}
+
+#[tokio::test]
+async fn keep_warm_stops_as_soon_as_it_is_cancelled() {
+    let (base_url, captured) = spawn_json_mock(vec![None]).await;
+    let p = AnthropicProvider::with_base_url("test-key".into(), base_url);
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        stop.cancel();
+    });
+    let started = std::time::Instant::now();
+    let res = p.keep_warm(&warm_request("claude-fable-5-2"), cancel).await;
+    assert!(matches!(res, Err(CarnotError::Cancelled)), "got {res:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "cancellation must not wait for the 15 s timeout"
+    );
+    assert_eq!(captured.lock().expect("captured").len(), 1);
 }
 
 #[test]

@@ -160,33 +160,7 @@ pub(super) async fn handle_sse_frame(
                 );
             }
             if let Some(u) = v.pointer("/message/usage") {
-                state.usage.input_tokens +=
-                    u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                state.usage.cache_read_tokens += u
-                    .get("cache_read_input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let cw_5m = u
-                    .pointer("/cache_creation/ephemeral_5m_input_tokens")
-                    .and_then(Value::as_u64);
-                let cw_1h = u
-                    .pointer("/cache_creation/ephemeral_1h_input_tokens")
-                    .and_then(Value::as_u64);
-                if cw_5m.is_some() || cw_1h.is_some() {
-                    state.usage.cache_write_5m_tokens += cw_5m.unwrap_or(0);
-                    state.usage.cache_write_1h_tokens += cw_1h.unwrap_or(0);
-                } else {
-                    let cw = u
-                        .get("cache_creation_input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    match default_ttl.conversation_tier() {
-                        CacheTtl::Short | CacheTtl::Hybrid => {
-                            state.usage.cache_write_5m_tokens += cw;
-                        }
-                        CacheTtl::Long => state.usage.cache_write_1h_tokens += cw,
-                    }
-                }
+                add_prompt_usage(&mut state.usage, u, default_ttl);
             }
         }
         Some("content_block_start") => {
@@ -320,4 +294,33 @@ pub(super) async fn handle_sse_frame(
         _ => {}
     }
     None
+}
+
+/// Adds the prompt-side counters of an Anthropic `usage` object (uncached input, cache reads,
+/// cache writes split by TTL) to `usage`.
+pub(super) fn add_prompt_usage(usage: &mut Usage, u: &Value, default_ttl: CacheTtl) {
+    usage.input_tokens += u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    usage.cache_read_tokens += u
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cw_5m = u
+        .pointer("/cache_creation/ephemeral_5m_input_tokens")
+        .and_then(Value::as_u64);
+    let cw_1h = u
+        .pointer("/cache_creation/ephemeral_1h_input_tokens")
+        .and_then(Value::as_u64);
+    if cw_5m.is_some() || cw_1h.is_some() {
+        usage.cache_write_5m_tokens += cw_5m.unwrap_or(0);
+        usage.cache_write_1h_tokens += cw_1h.unwrap_or(0);
+    } else {
+        let cw = u
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        match default_ttl.conversation_tier() {
+            CacheTtl::Short | CacheTtl::Hybrid => usage.cache_write_5m_tokens += cw,
+            CacheTtl::Long => usage.cache_write_1h_tokens += cw,
+        }
+    }
 }

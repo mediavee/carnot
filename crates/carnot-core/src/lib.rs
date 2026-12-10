@@ -854,6 +854,14 @@ impl ModelPricing {
         mult / self.cache_read_mult
     }
 
+    /// Cost of writing one token to the cache relative to reading it back, at the tier `ttl`
+    /// applies to conversation turns. `None` when the tier has no usable read price.
+    #[must_use]
+    pub fn write_read_ratio(&self, ttl: CacheTtl) -> Option<f64> {
+        let ratio = self.breakeven_turns(ttl);
+        (ratio.is_finite() && ratio > 0.0).then_some(ratio)
+    }
+
     #[inline]
     pub fn cache_lifecycle_usd(&self, tokens: u64, remaining_turns: f64, ttl: CacheTtl) -> f64 {
         self.write_usd(tokens, ttl) + self.read_usd(tokens) * remaining_turns
@@ -1033,6 +1041,12 @@ pub struct SessionMetrics {
     /// Turns billed for uncached input beyond the ephemeral notes sent after the last breakpoint.
     #[serde(default)]
     pub uncached_tail_warnings: u64,
+    /// Zero-output cache refresh requests sent while the session waited on tools or workers.
+    #[serde(default)]
+    pub keep_warm_pings: u64,
+    /// Cost of those refresh requests, already included in `total_usage.cost_usd`.
+    #[serde(default)]
+    pub keep_warm_cost_usd: f64,
 }
 
 impl SessionMetrics {
@@ -1289,6 +1303,10 @@ pub struct ModuleSwitches {
     pub compaction: bool,
     #[serde(default)]
     pub subagent: bool,
+    /// Sparse one-line factual notes (`[carnot:meter]`, `[carnot:revisit]`, `[carnot:stall]`,
+    /// `[carnot:explore]`, `[carnot:state]`) appended to the persisted conversation.
+    #[serde(default = "default_true")]
+    pub sensors: bool,
 }
 
 impl ModuleSwitches {
@@ -1305,6 +1323,7 @@ impl ModuleSwitches {
                 sandbox_network: false,
                 compaction: true,
                 subagent: false,
+                sensors: false,
             },
             Profile::Standard | Profile::Carnot => Self {
                 cas_handles: true,
@@ -1317,6 +1336,7 @@ impl ModuleSwitches {
                 sandbox_network: false,
                 compaction: true,
                 subagent: false,
+                sensors: true,
             },
         }
     }
@@ -1482,6 +1502,13 @@ pub struct CarnotConfig {
     /// Load workspace/extra `SKILL.md` directories in Turn-1 micro-skills (default `true`).
     #[serde(default = "default_true")]
     pub load_skills: bool,
+    /// Refresh a warm short-TTL prompt cache with zero-output requests while a long tool wave or
+    /// a subagent fleet wait keeps the session from sending its next request (default `true`).
+    #[serde(default = "default_true")]
+    pub keep_warm_cache: bool,
+    /// Replaces the refresh interval derived from the cache TTL (tests and embedders).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_warm_interval_override_ms: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -1559,6 +1586,8 @@ impl CarnotConfig {
             excluded_tools: Vec::new(),
             load_context_files: true,
             load_skills: true,
+            keep_warm_cache: true,
+            keep_warm_interval_override_ms: None,
         }
     }
 }

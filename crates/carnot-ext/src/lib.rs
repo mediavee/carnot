@@ -126,6 +126,14 @@ pub struct PromptInjection {
     pub ephemeral: bool,
 }
 
+/// One finished call of a tool wave, handed to `Module::after_tool_batch`.
+#[derive(Debug)]
+pub struct ToolBatchItem<'a> {
+    pub tool_name: &'a str,
+    pub input: &'a Value,
+    pub output: &'a mut ToolOutput,
+}
+
 /// First-class in-process Rust module interface.
 ///
 /// Every built-in Carnot capability implements this exact trait, so external Rust embedders
@@ -182,6 +190,17 @@ pub trait Module: Send + Sync + std::fmt::Debug {
         _tool_name: &'a str,
         _input: &'a Value,
         _output: &'a mut ToolOutput,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Observation hook run once per tool wave, BEFORE `after_tool_result` runs on each call so
+    /// policy/redaction hooks scrub any batch-appended annotations (such as LSP diagnostics):
+    /// work whose cost does not depend on the number of calls (one wait for diagnostics after N
+    /// parallel edits) belongs here.
+    fn after_tool_batch<'a, 'b: 'a>(
+        &'a self,
+        _items: &'a mut [ToolBatchItem<'b>],
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Ok(()) })
     }

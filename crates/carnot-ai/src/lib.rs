@@ -148,8 +148,8 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
     }
 
     /// True when changing `ProviderRequest::effort` preserves the provider's prompt cache for
-    /// `model` (e.g. Anthropic `output_config.effort` on adaptive/native models vs legacy
-    /// `thinking.budget_tokens` models where changing budget invalidates message caches).
+    /// `model` (false on Anthropic, where top-level `output_config.effort` and `thinking`
+    /// parameters are rendered into the prompt and invalidate cached message blocks).
     fn effort_preserves_cache(&self, _model: &str) -> bool {
         false
     }
@@ -183,11 +183,40 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
         }
     }
 
+    /// Session-scoped variant of [`Self::rolling_cache_ttl_ms`] so failover wrappers can report
+    /// the TTL of the provider that actually served `session_id`'s last stream.
+    fn rolling_cache_ttl_ms_for_session(
+        &self,
+        _session_id: &str,
+        model: &str,
+        ttl: CacheTtl,
+    ) -> u64 {
+        self.rolling_cache_ttl_ms(model, ttl)
+    }
+
     fn stream(
         &self,
         request: ProviderRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<mpsc::Receiver<StreamEvent>>>;
+
+    /// True when `keep_warm` can issue a cache refresh for `request` without being rejected by
+    /// the provider (e.g., false for requests with incompatible `thinking.type: "enabled"`,
+    /// structured outputs, or forced `tool_choice`).
+    fn can_keep_warm(&self, _request: &ProviderRequest) -> bool {
+        false
+    }
+
+    /// Re-sends `request` so the provider restarts the lifetime of the cache entries it reads,
+    /// without generating a reply. Returns the billed usage, or `None` when the provider or
+    /// model has no such request. Provider-side state kept for `stream` is left untouched.
+    fn keep_warm(
+        &self,
+        _request: &ProviderRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Option<Usage>>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Sends a JSON POST request applying static `query_params`, provider headers, live auth

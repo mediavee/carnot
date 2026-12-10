@@ -15,7 +15,8 @@
 //!     `git apply --check --binary` from `repo_root`, and advances `base_sha` after every land.
 //!   - **Zero-CPU reactive coordination for multi-hour runs**: `wait` supports `any`/`all` over
 //!     multiple workers via `tokio::sync::Notify`, and `on_turn_boundary` wakes reactively on
-//!     worker completion, worker messages, user `steer`, or 240s cache-safe heartbeats (each
+//!     worker completion, worker messages, user `steer`, or a heartbeat (240s, or 30 min while
+//!     the coordinator's cache clock refreshes its prompt cache with zero-output requests; each
 //!     wakeup resets `idle_turn_streak` while workers are live; `max_turns` and `max_cost_usd`
 //!     bound total runtime) — delivering worker updates strictly as untrusted `Message::system_note`.
 //!   - **Acyclic ownership & unified budget**: coordinator owns `Arc<Fleet>`, workers hold
@@ -48,6 +49,18 @@ use std::time::Duration;
 
 /// 4-minute heartbeat stays strictly under typical 5-minute provider prompt-cache TTLs.
 const HEARTBEAT_SECS: u64 = 240;
+/// With the coordinator's cache clock running, a full coordinator turn is no longer what keeps
+/// its cache warm: it only checks on the fleet, as rarely as the longest `wait` timeout.
+const KEEP_WARM_HEARTBEAT_SECS: u64 = 1_800;
+
+/// How long the coordinator sleeps on a silent fleet before taking a turn to look at it.
+pub(crate) fn fleet_heartbeat(keep_warm_active: bool) -> Duration {
+    Duration::from_secs(if keep_warm_active {
+        KEEP_WARM_HEARTBEAT_SECS
+    } else {
+        HEARTBEAT_SECS
+    })
+}
 
 /// Acyclic fleet reference: coordinator owns `Strong(Arc<Fleet>)`, workers hold `Weak(Weak<Fleet>)`
 /// so dropping the coordinator `Agent` deterministically drops `Fleet` and cleans up all worktrees.
@@ -282,7 +295,7 @@ impl Module for SubagentModule {
             }
             let mut lines = vec![
                 "[available-subagent-models]".to_string(),
-                "`Subagent` supports `name`, `keep_alive`, `fork`, `isolated_worktree`, `land`, `provider`, `model`, `effort`; use `SendMessage` to follow up with named workers. Configured providers & models:".to_string(),
+                "`Subagent` supports `name`, `keep_alive`, `fork`, `role`, `isolated_worktree`, `land`, `provider`, `model`, `effort`; use `SendMessage` to follow up with named workers. Configured providers & models:".to_string(),
             ];
             for (prov, ids) in by_provider {
                 lines.push(format!("- {prov}: {}", ids.join(", ")));
@@ -414,7 +427,7 @@ impl Module for SubagentModule {
                     return Ok(BoundaryAction::Continue);
                 }
                 // Wait reactively (0% CPU) until any worker finishes/fails/messages, user steers,
-                // 240s cache-safe heartbeat fires, or user cancels!
+                // the heartbeat fires, or user cancels!
                 let cancel = parent.current_cancel_token().await;
                 let steer_notify = parent.steer_notify();
                 let fleet_notified = fleet.notify.notified();
@@ -428,6 +441,22 @@ impl Module for SubagentModule {
                     && fleet.has_running_workers()
                     && !parent.has_pending_steers().await
                 {
+                    // Zero-output cache refreshes replace the heartbeat turn as the keep-alive;
+                    // if the clock stops early (error, zero-cache-read, or ping cap), wake up
+                    // immediately instead of sleeping for 30 minutes without cache protection.
+                    let keep_warm = parent.spawn_keep_warm_guard().await;
+                    let heartbeat = fleet_heartbeat(
+                        keep_warm
+                            .as_ref()
+                            .is_some_and(carnot_agent::KeepWarmGuard::is_active),
+                    );
+                    let keep_warm_stopped = async {
+                        if let Some(ref guard) = keep_warm {
+                            guard.wait_stopped().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    };
                     tokio::select! {
                         () = cancel.cancelled() => {
                             return Ok(BoundaryAction::Continue);
@@ -436,8 +465,10 @@ impl Module for SubagentModule {
                             return Ok(BoundaryAction::Continue);
                         }
                         () = &mut fleet_notified => {}
-                        () = tokio::time::sleep(Duration::from_secs(HEARTBEAT_SECS)) => {}
+                        () = keep_warm_stopped => {}
+                        () = tokio::time::sleep(heartbeat) => {}
                     }
+                    drop(keep_warm);
                     if cancel.is_cancelled() || parent.has_pending_steers().await {
                         return Ok(BoundaryAction::Continue);
                     }
@@ -500,6 +531,58 @@ pub(crate) fn subagent_cache_ttl(parent_ttl: CacheTtl, fork: bool, keep_alive: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fleet_heartbeat_backs_off_while_the_cache_clock_runs() {
+        assert_eq!(fleet_heartbeat(false), Duration::from_secs(240));
+        assert_eq!(fleet_heartbeat(true), Duration::from_secs(1_800));
+    }
+
+    #[test]
+    fn role_sets_a_fresh_workers_default_effort() {
+        use crate::subagent_tool::role_default_effort;
+        use carnot_core::ReasoningEffort;
+        assert_eq!(role_default_effort("explore"), Some(ReasoningEffort::Low));
+        assert_eq!(role_default_effort("Research"), Some(ReasoningEffort::Low));
+        assert_eq!(role_default_effort("review"), Some(ReasoningEffort::Medium));
+        assert_eq!(role_default_effort("implement"), None);
+        assert_eq!(role_default_effort("unknown"), None);
+    }
+
+    #[test]
+    fn fork_must_match_parent_provider_model_and_effort() {
+        use crate::subagent_tool::fork_prefix_mismatch;
+        use carnot_core::ReasoningEffort::{High, Low};
+        let parent = ("anthropic", "claude-fable-5-2", High);
+        assert_eq!(fork_prefix_mismatch(parent, parent, false), None);
+        assert_eq!(
+            fork_prefix_mismatch(parent, ("Anthropic", "claude-fable-5-2", High), false),
+            None,
+            "provider ids compare case-insensitively"
+        );
+
+        let model = fork_prefix_mismatch(parent, ("anthropic", "claude-opus-5-5", High), false)
+            .expect("model mismatch");
+        assert!(model.contains("model `claude-opus-5-5`"), "{model}");
+        assert!(
+            model.contains("must match the parent's prefix parameters"),
+            "{model}"
+        );
+
+        let provider =
+            fork_prefix_mismatch(parent, ("openrouter", "claude-fable-5-2", High), false)
+                .expect("provider mismatch");
+        assert!(provider.contains("provider `openrouter`"), "{provider}");
+
+        let effort = fork_prefix_mismatch(parent, ("anthropic", "claude-fable-5-2", Low), false)
+            .expect("effort mismatch");
+        assert!(effort.contains("effort `Low` (parent: `High`)"), "{effort}");
+        assert_eq!(
+            fork_prefix_mismatch(parent, ("anthropic", "claude-fable-5-2", Low), true),
+            None,
+            "an effort change is accepted only where the provider keeps its cache across it"
+        );
+    }
 
     #[test]
     fn subagent_cache_ttl_policy_matches_worker_lifecycle() {
