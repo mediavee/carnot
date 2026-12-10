@@ -19,6 +19,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const LEASES_SUBDIR: &str = ".leases";
+const MAX_OWNER_FILE_BYTES: u64 = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LeaseOwner {
@@ -93,10 +94,12 @@ impl SessionLease {
         loop {
             match file.try_lock() {
                 Ok(()) => {
-                    // Never truncate or overwrite a pre-existing file whose content is not empty
-                    // or a valid `LeaseOwner` record (defense-in-depth against path redirection).
+                    // Never truncate or overwrite a pre-existing file whose entire content is not
+                    // empty or a valid bounded `LeaseOwner` record (defense-in-depth).
                     let existing_len = file.metadata().map_or(u64::MAX, |m| m.len());
-                    if existing_len > 0 && read_owner_from_file(&mut file).is_none() {
+                    if existing_len > MAX_OWNER_FILE_BYTES
+                        || (existing_len > 0 && read_owner_from_file(&mut file).is_none())
+                    {
                         return Err(CarnotError::Session(format!(
                             "refusing to overwrite unexpected content in session lock `{}`",
                             lock_path.display()
@@ -165,9 +168,12 @@ fn read_owner_from_file(file: &mut File) -> Option<LeaseOwner> {
     file.seek(SeekFrom::Start(0)).ok()?;
     let mut buf = Vec::with_capacity(256);
     std::io::Read::by_ref(file)
-        .take(4096)
+        .take(MAX_OWNER_FILE_BYTES + 1)
         .read_to_end(&mut buf)
         .ok()?;
+    if buf.len() as u64 > MAX_OWNER_FILE_BYTES {
+        return None;
+    }
     serde_json::from_slice::<LeaseOwner>(&buf).ok()
 }
 
