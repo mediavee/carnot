@@ -374,6 +374,14 @@ impl WorkerHandle {
     }
 }
 
+#[derive(Debug, Default)]
+struct CoordinatorInboxState {
+    pending: VecDeque<InboxMessage>,
+    /// Per-sender redacted inbox archive (cap `MAX_INBOX_MESSAGES` senders and entries, held under
+    /// the same mutex as `pending` so eviction can never race concurrent producers).
+    archived: BTreeMap<String, VecDeque<String>>,
+}
+
 /// Shared fleet registry owned by the coordinator's `SubagentModule`.
 #[derive(Debug)]
 pub struct Fleet {
@@ -381,10 +389,7 @@ pub struct Fleet {
     counter: AtomicU64,
     claim_owner_seq: AtomicU64,
     epoch: AtomicU64,
-    coordinator_inbox: Mutex<VecDeque<InboxMessage>>,
-    /// Per-sender redacted inbox archive (cap `MAX_INBOX_MESSAGES` per sender, matching
-    /// `coordinator_inbox`, so every preview advertised in a digest is pullable via `Subagent`).
-    archived_inbox: Mutex<BTreeMap<String, VecDeque<String>>>,
+    coordinator_inbox: Mutex<CoordinatorInboxState>,
     claims: Mutex<BTreeMap<String, ResourceClaim>>,
     pub notify: Arc<Notify>,
     pub budget: Arc<FleetBudget>,
@@ -402,8 +407,7 @@ impl Fleet {
             counter: AtomicU64::new(0),
             claim_owner_seq: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
-            coordinator_inbox: Mutex::new(VecDeque::new()),
-            archived_inbox: Mutex::new(BTreeMap::new()),
+            coordinator_inbox: Mutex::new(CoordinatorInboxState::default()),
             claims: Mutex::new(BTreeMap::new()),
             notify: Arc::new(Notify::new()),
             budget: Arc::new(FleetBudget::new(fleet_max_cost_usd)),
@@ -420,9 +424,10 @@ impl Fleet {
 
     /// Returns archived (secret-redacted) messages previously sent by `sender` to coordinator.
     pub fn recent_inbox_for(&self, sender: &str) -> Vec<String> {
-        self.archived_inbox
+        self.coordinator_inbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .archived
             .get(sender)
             .map(|q| q.iter().cloned().collect())
             .unwrap_or_default()
@@ -678,39 +683,36 @@ impl Fleet {
         // Redact secrets once at ingress so inline push, digest previews, and on-demand pulls
         // all enforce identical secret hygiene.
         let safe_message = carnot_cas::redact_secrets(message);
-        let active_senders: std::collections::HashSet<String> = {
-            let mut q = self
+        {
+            let mut inbox = self
                 .coordinator_inbox
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if q.len() >= MAX_INBOX_MESSAGES {
-                q.pop_front();
+            if inbox.pending.len() >= MAX_INBOX_MESSAGES {
+                inbox.pending.pop_front();
             }
-            q.push_back(InboxMessage {
+            inbox.pending.push_back(InboxMessage {
                 from: from.clone(),
                 message: safe_message.clone(),
             });
-            q.iter().map(|m| m.from.clone()).collect()
-        };
-        {
-            let mut archive = self
-                .archived_inbox
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Match `coordinator_inbox` capacity (`MAX_INBOX_MESSAGES`) and never evict a sender
-            // that still has a message queued in `coordinator_inbox`, so every digest preview is
-            // guaranteed pullable via `Subagent{"job":"<name>"}`.
-            while !archive.contains_key(&from) && archive.len() >= MAX_INBOX_MESSAGES {
-                let Some(evict) = archive
+            let active_senders: std::collections::HashSet<String> =
+                inbox.pending.iter().map(|m| m.from.clone()).collect();
+            // Match `pending` capacity (`MAX_INBOX_MESSAGES`) and never evict a sender that still
+            // has a message queued in `pending`, under the same lock so concurrent producers
+            // cannot observe a stale snapshot.
+            while !inbox.archived.contains_key(&from) && inbox.archived.len() >= MAX_INBOX_MESSAGES
+            {
+                let Some(evict) = inbox
+                    .archived
                     .keys()
                     .find(|k| !active_senders.contains(k.as_str()))
                     .cloned()
                 else {
                     break;
                 };
-                archive.remove(&evict);
+                inbox.archived.remove(&evict);
             }
-            let hist = archive.entry(from).or_default();
+            let hist = inbox.archived.entry(from).or_default();
             if hist.len() >= MAX_INBOX_MESSAGES {
                 hist.pop_front();
             }
@@ -724,6 +726,7 @@ impl Fleet {
             .coordinator_inbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending
             .is_empty()
     }
 
@@ -741,11 +744,11 @@ impl Fleet {
     /// Drains only pending worker -> coordinator `SendMessage` inbox items without touching
     /// worker reports or evicting workers (safe during active tool turns).
     pub fn drain_coordinator_inbox(&self) -> Vec<InboxMessage> {
-        let mut q = self
+        let mut inbox = self
             .coordinator_inbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        q.drain(..).collect()
+        inbox.pending.drain(..).collect()
     }
 
     /// Drains all pending worker->coordinator messages AND newly completed unread worker reports,
@@ -1441,6 +1444,33 @@ mod tests {
                 pulled,
                 vec![format!("hello-{i}")],
                 "sender-{i:02} must not be evicted while queued in coordinator_inbox"
+            );
+        }
+
+        // 8 concurrent producers hammering >MAX_INBOX_MESSAGES distinct senders: every message
+        // still queued in `pending` MUST be present in `archived` with zero TOCTOU loss.
+        let conc_fleet = Arc::new(Fleet::new(None));
+        let mut threads = Vec::new();
+        for t in 0..8usize {
+            let f = Arc::clone(&conc_fleet);
+            threads.push(std::thread::spawn(move || {
+                for j in 0..24usize {
+                    let sender = format!("t{t}-s{j:02}");
+                    f.push_coordinator_message(sender.clone(), &format!("msg-{sender}"));
+                }
+            }));
+        }
+        for th in threads {
+            th.join().expect("producer thread");
+        }
+        let queued = conc_fleet.drain_coordinator_inbox();
+        assert_eq!(queued.len(), MAX_INBOX_MESSAGES);
+        for item in &queued {
+            let pulled = conc_fleet.recent_inbox_for(&item.from);
+            assert!(
+                pulled.contains(&item.message),
+                "queued message from `{}` missing from archive under concurrent push: {pulled:?}",
+                item.from
             );
         }
     }

@@ -368,16 +368,25 @@ impl Provider for OpenAiResponsesProvider {
                 extra_headers.push((sticky_hdr.clone(), val));
             }
 
-            let resp = match crate::send_authorized_json_post(
-                &self.client,
-                &self.spec,
-                &raw_url,
-                &extra_headers,
-                &body,
-                HTTP_HEADERS_TIMEOUT,
-            )
-            .await
-            {
+            if cancel.is_cancelled() {
+                if let Some(ref turn_id) = sticky_turn {
+                    self.clear_sticky_turn(turn_id);
+                }
+                return Err(carnot_core::CarnotError::Cancelled);
+            }
+
+            let resp = match tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(carnot_core::CarnotError::Cancelled),
+                res = crate::send_authorized_json_post(
+                    &self.client,
+                    &self.spec,
+                    &raw_url,
+                    &extra_headers,
+                    &body,
+                    HTTP_HEADERS_TIMEOUT,
+                ) => res,
+            } {
                 Ok(r) => r,
                 Err(e) => {
                     if let Some(ref turn_id) = sticky_turn {
@@ -386,6 +395,13 @@ impl Provider for OpenAiResponsesProvider {
                     return Err(e);
                 }
             };
+
+            if cancel.is_cancelled() {
+                if let Some(ref turn_id) = sticky_turn {
+                    self.clear_sticky_turn(turn_id);
+                }
+                return Err(carnot_core::CarnotError::Cancelled);
+            }
 
             if !resp.status().is_success() {
                 if let Some(ref turn_id) = sticky_turn {
@@ -412,7 +428,8 @@ impl Provider for OpenAiResponsesProvider {
             tokio::spawn(async move {
                 let mut sink = ResponsesSink::default();
                 let sse_ok = drive_sse(resp, &cancel, &tx, SseUnit::Event, &mut sink).await;
-                let completed = sse_ok && sink.saw_completed;
+                let cancelled = cancel.is_cancelled();
+                let completed = sse_ok && sink.saw_completed && !cancelled;
                 if let Some((turn_id, maybe_val)) = pending_sticky {
                     if completed {
                         if let Some(val) = maybe_val {
@@ -423,7 +440,11 @@ impl Provider for OpenAiResponsesProvider {
                     }
                 }
                 if sse_ok {
-                    sink.finish(&tx, &origin, pricing).await;
+                    if cancelled {
+                        send_error(&tx, "cancelled", false).await;
+                    } else {
+                        sink.finish(&tx, &origin, pricing).await;
+                    }
                 }
             });
 
@@ -671,6 +692,8 @@ mod tests {
             cache_diagnosis_beta: None,
             native_tool_search: false,
             compat,
+            base_compat: None,
+            model_routes: Vec::new(),
             usage_map: UsageMap::default(),
             body_patch: None,
             subprocess: None,
@@ -1044,5 +1067,79 @@ mod tests {
             recorded[6].1, None,
             "truncated SSE stream must clear sticky turn state before retry"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelling_before_sse_read_never_commits_sticky_turn_state() {
+        use crate::test_support::{collect_stream, stream_request};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen_sticky: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_sticky);
+
+        let srv = tokio::spawn(async move {
+            let sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n";
+            for step in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.expect("read");
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let sticky = req_str.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("x-codex-turn-state")
+                        .then(|| v.trim().to_string())
+                });
+                seen_srv.lock().expect("lock").push(sticky);
+                let sticky_out = if step == 0 {
+                    "x-codex-turn-state: cancelled-shard-token\r\n"
+                } else {
+                    ""
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{sticky_out}Content-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let mut spec = make_responses_spec(&format!("http://{addr}/v1"));
+        spec.compat.sticky_response_header = Some("x-codex-turn-state".into());
+        let provider = OpenAiResponsesProvider::from_spec(spec);
+
+        let mut req = stream_request("gpt-6.2-sol", "prefix-cancel");
+        req.session_id = "sess-cancel".into();
+        req.sticky_turn_id = Some("turn-cancel".into());
+
+        // Cancel right after stream() returns headers, BEFORE reading the ready SSE body.
+        let cancel = CancellationToken::new();
+        let mut rx = provider
+            .stream(req.clone(), cancel.clone())
+            .await
+            .expect("stream headers");
+        cancel.cancel();
+        let mut saw_done = false;
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, StreamEvent::Done { .. }) {
+                saw_done = true;
+            }
+        }
+        assert!(!saw_done, "cancelled SSE stream must never emit Done");
+
+        // Follow-up request in the same turn must NOT echo the cancelled stream's sticky token.
+        let _ = collect_stream(
+            provider
+                .stream(req, CancellationToken::new())
+                .await
+                .expect("step 1"),
+        )
+        .await;
+        srv.await.expect("server");
+
+        let recorded = seen_sticky.lock().expect("lock").clone();
+        assert_eq!(recorded, vec![None, None]);
     }
 }

@@ -146,18 +146,25 @@ impl ProviderEntry {
 
     /// Returns the most specific `ModelRouteRule` matching `model` (longest matching prefix wins).
     pub fn match_model_route(&self, model: &str) -> Option<&ModelRouteRule> {
-        let mut best: Option<(usize, &ModelRouteRule)> = None;
-        for rule in &self.model_routes {
-            for prefix in &rule.prefixes {
-                if is_route_prefix_match(model, prefix)
-                    && best.is_none_or(|(len, _)| prefix.len() > len)
-                {
-                    best = Some((prefix.len(), rule));
-                }
+        match_model_route_in(&self.model_routes, model)
+    }
+}
+
+fn match_model_route_in<'a>(
+    routes: &'a [ModelRouteRule],
+    model: &str,
+) -> Option<&'a ModelRouteRule> {
+    let mut best: Option<(usize, &ModelRouteRule)> = None;
+    for rule in routes {
+        for prefix in &rule.prefixes {
+            if is_route_prefix_match(model, prefix)
+                && best.is_none_or(|(len, _)| prefix.len() > len)
+            {
+                best = Some((prefix.len(), rule));
             }
         }
-        best.map(|(_, rule)| rule)
     }
+    best.map(|(_, rule)| rule)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -609,6 +616,11 @@ pub struct ResolvedProviderSpec {
     pub cache_diagnosis_beta: Option<String>,
     pub native_tool_search: bool,
     pub compat: CompatFlags,
+    /// Unrouted provider-level compat flags used together with `model_routes` when
+    /// [`Self::effective_compat`] is queried for a different model on the same instance.
+    pub base_compat: Option<CompatFlags>,
+    /// Provider-level model routing rules (longest matching prefix wins) re-evaluated per model.
+    pub model_routes: Vec<ModelRouteRule>,
     pub usage_map: UsageMap,
     pub body_patch: Option<Value>,
     pub subprocess: Option<SubprocessProviderConfig>,
@@ -670,6 +682,8 @@ impl ResolvedProviderSpec {
             cache_diagnosis_beta: None,
             native_tool_search: false,
             compat: CompatFlags::default(),
+            base_compat: None,
+            model_routes: Vec::new(),
             usage_map: UsageMap::default(),
             body_patch: None,
             subprocess: None,
@@ -694,6 +708,8 @@ impl ResolvedProviderSpec {
             spec.headers.clone_from(&entry.headers);
             spec.query_params.clone_from(&entry.query_params);
             spec.compat.clone_from(&entry.compat);
+            spec.base_compat = Some(entry.compat.clone());
+            spec.model_routes.clone_from(&entry.model_routes);
             spec.usage_map.clone_from(&entry.usage_map);
             spec.body_patch.clone_from(&entry.body_patch);
         }
@@ -712,12 +728,21 @@ impl ResolvedProviderSpec {
     }
 
     pub fn effective_compat(&self, model: &str) -> CompatFlags {
+        let routed = if self.model_routes.is_empty() {
+            self.compat.clone()
+        } else {
+            let base = self.base_compat.as_ref().unwrap_or(&self.compat);
+            match match_model_route_in(&self.model_routes, model).and_then(|r| r.compat.as_ref()) {
+                Some(rc) => base.merge_override(rc),
+                None => base.clone(),
+            }
+        };
         match self
             .model_entry(model)
             .and_then(|m| m.compat_override.as_ref())
         {
-            Some(ov) => self.compat.merge_override(ov),
-            None => self.compat.clone(),
+            Some(ov) => routed.merge_override(ov),
+            None => routed,
         }
     }
 
@@ -1148,6 +1173,8 @@ impl ProviderCatalog {
             cache_diagnosis_beta: entry.cache_diagnosis_beta.clone(),
             native_tool_search,
             compat,
+            base_compat: Some(entry.compat.clone()),
+            model_routes: entry.model_routes.clone(),
             usage_map,
             body_patch,
             subprocess: entry.subprocess.clone(),

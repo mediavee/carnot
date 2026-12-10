@@ -88,6 +88,8 @@ fn spec_for(
         cache_diagnosis_beta: entry.cache_diagnosis_beta.clone(),
         native_tool_search: entry.native_tool_search.unwrap_or(false),
         compat: entry.compat.clone(),
+        base_compat: Some(entry.compat.clone()),
+        model_routes: entry.model_routes.clone(),
         usage_map: entry.usage_map.clone(),
         body_patch: entry.body_patch.clone(),
         subprocess: entry.subprocess.clone(),
@@ -614,6 +616,8 @@ for line in sys.stdin:
         cache_diagnosis_beta: None,
         native_tool_search: false,
         compat: crate::catalog::CompatFlags::default(),
+        base_compat: None,
+        model_routes: Vec::new(),
         usage_map: crate::catalog::UsageMap::default(),
         body_patch: None,
         subprocess: Some(SubprocessProviderConfig {
@@ -858,6 +862,8 @@ async fn conformance_oauth_reactive_401_refresh_and_query_params() {
         cache_diagnosis_beta: None,
         native_tool_search: false,
         compat: crate::catalog::CompatFlags::default(),
+        base_compat: None,
+        model_routes: Vec::new(),
         usage_map: crate::catalog::UsageMap::default(),
         body_patch: None,
         subprocess: None,
@@ -1302,17 +1308,33 @@ async fn conformance_grok_4_7_responses_sticky_conv_header_and_muse_meta_respons
         86_410_000,
         "OpenAI 24h prompt_cache_retention must not be cold-pruned after 5m"
     );
-    let oai_57: Arc<dyn Provider> =
-        Arc::new(OpenAiResponsesProvider::from_spec(resolve_spec_no_env(
-            &catalog,
-            "openai-responses",
-            "gpt-5.7",
-            Some("http://127.0.0.1:9"),
-        )));
+    // Reusing the SAME default-resolved provider instance for a non-whitelisted model (`gpt-5.7`)
+    // must dynamically re-evaluate `model_routes` and NOT leak `gpt-5.4`'s 24h retention or TTL.
     assert_eq!(
-        oai_57.rolling_cache_ttl_ms("gpt-5.7", CacheTtl::Hybrid),
+        oai_resilient.rolling_cache_ttl_ms("gpt-5.7", CacheTtl::Hybrid),
         310_000,
-        "models without prompt_cache_retention must use the default rolling TTL"
+        "reused openai-responses instance must not leak gpt-5.4 24h TTL to gpt-5.7"
+    );
+    let reused_oai = OpenAiResponsesProvider::from_spec(resolve_spec_no_env(
+        &catalog,
+        "openai-responses",
+        "gpt-5.4",
+        Some("http://127.0.0.1:9"),
+    ));
+    let body_54 = reused_oai.build_body(&sample_request("gpt-5.4", vec![Message::user_text("hi")]));
+    assert_eq!(body_54["prompt_cache_retention"], "24h");
+    let body_57 = reused_oai.build_body(&sample_request("gpt-5.7", vec![Message::user_text("hi")]));
+    assert!(
+        body_57.get("prompt_cache_retention").is_none(),
+        "reused openai-responses instance must omit prompt_cache_retention on gpt-5.7: {body_57}"
+    );
+    let body_62 = reused_oai.build_body(&sample_request(
+        "gpt-6.2-sol",
+        vec![Message::user_text("hi")],
+    ));
+    assert!(
+        body_62.get("prompt_cache_retention").is_none(),
+        "reused openai-responses instance must omit prompt_cache_retention on gpt-6.2-sol: {body_62}"
     );
 }
 

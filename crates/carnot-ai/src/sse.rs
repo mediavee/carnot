@@ -122,7 +122,12 @@ pub(crate) async fn drive_sse<S: SseSink>(
     let mut stream = resp.bytes_stream();
     let mut decoder = SseDecoder::new();
     loop {
+        if cancel.is_cancelled() {
+            send_error(tx, "cancelled", false).await;
+            return false;
+        }
         let next_chunk = tokio::select! {
+            biased;
             () = cancel.cancelled() => {
                 send_error(tx, "cancelled", false).await;
                 return false;
@@ -154,6 +159,10 @@ pub(crate) async fn drive_sse<S: SseSink>(
         };
         match flow {
             Flow::Abort => return false,
+            Flow::Stop | Flow::Continue if cancel.is_cancelled() => {
+                send_error(tx, "cancelled", false).await;
+                return false;
+            }
             Flow::Stop => return true,
             Flow::Continue if eof => return true,
             Flow::Continue => {}

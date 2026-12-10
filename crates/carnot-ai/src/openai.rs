@@ -803,6 +803,8 @@ mod tests {
             cache_diagnosis_beta: None,
             native_tool_search: false,
             compat: entry.compat.clone(),
+            base_compat: Some(entry.compat.clone()),
+            model_routes: entry.model_routes.clone(),
             usage_map: entry.usage_map.clone(),
             body_patch: entry.body_patch.clone(),
             subprocess: None,

@@ -774,6 +774,8 @@ mod tests {
             cache_diagnosis_beta: None,
             native_tool_search: false,
             compat: CompatFlags::default(),
+            base_compat: None,
+            model_routes: Vec::new(),
             usage_map: UsageMap::default(),
             body_patch: None,
             subprocess: None,
