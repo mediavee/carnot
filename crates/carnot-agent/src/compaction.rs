@@ -866,7 +866,8 @@ pub(crate) async fn execute_compaction(
     // Tier 0: Gather sacred verbatim user objective & follow-up instructions
     let captured_goal = raw_user_goal.lock().await.clone();
     let followups = user_instructions.lock().await.clone();
-    let module_state_notes = collect_module_state_notes(modules, config.redact_cas_secrets).await;
+    let module_state_notes =
+        collect_module_state_notes(modules, tools, config.redact_cas_secrets).await;
     let targets = snippet_targets(tools, &config.workspace_root, &[]);
     let snippets = collect_snippets(
         &targets,
@@ -949,27 +950,38 @@ enum HandoffSource<'a> {
 
 const MAX_MODULE_STATE_NOTE_CHARS: usize = 2_048;
 
+fn sanitize_state_note(raw: &str, redact_secrets: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let safe = if redact_secrets {
+        carnot_cas::redact_secrets_cow(trimmed)
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    };
+    // Clip first, then flatten ALL newlines (including any clip marker) so a note stays strictly
+    // a single bullet line and can never spoof `[carnot:verified-workspace-state]` headers.
+    let clipped = clip_anchor_text(&safe, MAX_MODULE_STATE_NOTE_CHARS).replace(['\r', '\n'], " ");
+    Some(neutralize_harness_markers(&clipped))
+}
+
 async fn collect_module_state_notes(
     modules: &[Arc<dyn Module>],
+    tools: &ToolRegistry,
     redact_secrets: bool,
 ) -> Vec<String> {
     let mut notes = Vec::new();
+    if let Some(raw_jobs) = tools.job_registry.active_jobs_summary()
+        && let Some(safe) = sanitize_state_note(&raw_jobs, redact_secrets)
+    {
+        notes.push(safe);
+    }
     for m in modules {
-        if let Ok(Some(raw)) = m.compaction_state_note().await {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let safe = if redact_secrets {
-                carnot_cas::redact_secrets_cow(trimmed)
-            } else {
-                std::borrow::Cow::Borrowed(trimmed)
-            };
-            // Clip first, then flatten ALL newlines (including any clip marker) so a module note
-            // stays strictly a single bullet line and can never spoof `[carnot:verified-workspace-state]` headers.
-            let clipped =
-                clip_anchor_text(&safe, MAX_MODULE_STATE_NOTE_CHARS).replace(['\r', '\n'], " ");
-            notes.push(neutralize_harness_markers(&clipped));
+        if let Ok(Some(raw)) = m.compaction_state_note().await
+            && let Some(safe) = sanitize_state_note(&raw, redact_secrets)
+        {
+            notes.push(safe);
         }
     }
     notes
@@ -1279,7 +1291,8 @@ pub(crate) async fn execute_model_compaction(
     let git_facts = collect_git_facts(config.workspace_root.clone()).await;
     let captured_goal = raw_user_goal.lock().await.clone();
     let followups = user_instructions.lock().await.clone();
-    let module_state_notes = collect_module_state_notes(modules, config.redact_cas_secrets).await;
+    let module_state_notes =
+        collect_module_state_notes(modules, tools, config.redact_cas_secrets).await;
     let header = if args.keep_files.is_empty() {
         EDIT_SNIPPETS_HEADER
     } else {

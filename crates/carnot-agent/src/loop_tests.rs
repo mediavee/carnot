@@ -1438,3 +1438,114 @@ async fn reactive_bash_wakeup_batches_yielded_jobs_and_suppresses_consumed_ones(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn reactive_bash_wakeup_emits_progress_checkin_before_completion() {
+    let (dir, mut cfg) = workspace("bash-wake-running");
+    cfg.bash_yield_ms = 40;
+    cfg.bash_wake_wait_ms = 120;
+    cfg.bash_wake_batch_ms = 20;
+    cfg.max_turns = 8;
+
+    let (faux, agent) = faux_agent(
+        cfg,
+        vec![
+            ScriptedTurn::tool_calls(vec![(
+                "b1",
+                "Bash",
+                json!({"command": "echo phase1; sleep 0.35; echo phase2"}),
+            )]),
+            ScriptedTurn::text("waiting after launch"),
+            ScriptedTurn::text("waiting after progress checkin"),
+            ScriptedTurn::text("waiting one more cycle"),
+            ScriptedTurn::text("build finished"),
+        ],
+    );
+    let out = agent.prompt("run long build").await.expect("run");
+    let reqs = faux.recorded_requests();
+    assert!(
+        reqs.len() >= 4,
+        "expected progress checkin turn before completion, got {} requests",
+        reqs.len()
+    );
+    let last_msgs = &reqs.last().expect("last request").messages;
+    assert!(
+        !system_notes(last_msgs)
+            .iter()
+            .any(|n| n.contains("<harness_notice kind=\"bash-")),
+        "bash-running and bash-done notices must stay in Role::User"
+    );
+    let user_texts: Vec<String> = last_msgs
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| m.text_concat())
+        .collect();
+    assert!(
+        user_texts.iter().any(|t| {
+            t.contains("<harness_notice kind=\"bash-running\" untrusted=\"true\"")
+                && t.contains("still running")
+        }),
+        "expected bash-running progress checkin notice: {user_texts:?}"
+    );
+    assert!(
+        user_texts.iter().any(|t| {
+            t.contains("<harness_notice kind=\"bash-done\" untrusted=\"true\"")
+                && t.contains("phase2")
+        }),
+        "expected eventual bash-done notice with phase2: {user_texts:?}"
+    );
+    let (_goal, followups) = hydrate_anchors_from_session(last_msgs);
+    assert!(
+        followups.is_empty(),
+        "bash-running/bash-done notices must never hydrate as Tier-0 follow-ups: {followups:?}"
+    );
+    assert!(out.halted_reason.is_none(), "{:?}", out.halted_reason);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn compact_preserves_active_background_bash_jobs_in_workspace_state() {
+    let (dir, mut cfg) = workspace("compact-bg-job");
+    cfg.bash_yield_ms = 40;
+    let secret = "sk-ant-api03-1234567890abcdefghij1234567890";
+    let (faux, agent) = faux_agent(
+        cfg,
+        vec![
+            ScriptedTurn::tool_calls(vec![(
+                "b1",
+                "Bash",
+                json!({"command": format!("sleep 3 # {secret}"), "detached": true}),
+            )]),
+            ScriptedTurn::tool_calls(vec![(
+                "c1",
+                "Compact",
+                json!({
+                    "handoff": "started detached background service",
+                    "next_step": "verify service status",
+                    "force": true,
+                }),
+            )]),
+            ScriptedTurn::text("continued with job intact"),
+        ],
+    );
+
+    let out = agent
+        .prompt("start service and compact")
+        .await
+        .expect("run");
+    assert_eq!(out.final_text, "continued with job intact");
+    assert_eq!(out.metrics.compactions_applied, 1);
+    let summary = faux.recorded_requests()[2].messages[0].text_concat();
+    assert!(
+        summary.contains("[carnot:verified-workspace-state]")
+            && summary.contains("Active background Bash jobs: job-1 (detached,"),
+        "compaction footer must preserve active background job id and mode:\n{summary}"
+    );
+    assert!(
+        !summary.contains(secret),
+        "secrets in background job commands must be redacted in compaction footer:\n{summary}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

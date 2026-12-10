@@ -38,7 +38,7 @@ mod orphan_journal;
 #[cfg(test)]
 mod tests;
 
-pub use jobs::{CompletedBashJob, JobRegistry};
+pub use jobs::{CompletedBashJob, JobRegistry, RunningBashJob};
 
 /// Reaps any orphaned `Bash` child process groups left behind by a `SIGKILL`-terminated Carnot
 /// parent (PID-recycling-safe: requires both dead parent AND matching child start-time id).
@@ -247,10 +247,51 @@ impl BashTool {
             body.push_str(part);
             body.push('\n');
         }
+        let safe_cmd = if self.redact_cas_secrets {
+            carnot_cas::redact_secrets_cow(&done.command)
+        } else {
+            std::borrow::Cow::Borrowed(done.command.as_str())
+        };
         let _ = write!(
             body,
-            "[{} finished exit={} in {:.2}s: `{}`]",
-            done.job_id, done.exit_code, done.elapsed_s, done.command
+            "[{} finished exit={} in {:.2}s: `{safe_cmd}`]",
+            done.job_id, done.exit_code, done.elapsed_s
+        );
+        Ok(body)
+    }
+
+    /// Formats a still-running yielded background job for a periodic progress check-in wake-up,
+    /// preserving CAS spilling and secret redaction on any new unread output delta.
+    pub fn format_running_job(&self, job: &RunningBashJob) -> Result<String> {
+        let mut body = String::new();
+        if !job.delta_raw.is_empty() {
+            let FormattedBashOutput { text, .. } =
+                self.format_output(&job.command, &job.delta_raw, false)?;
+            if !text.is_empty() {
+                body.push_str(&text);
+                body.push('\n');
+            }
+        }
+        let safe_cmd = if self.redact_cas_secrets {
+            carnot_cas::redact_secrets_cow(&job.command)
+        } else {
+            std::borrow::Cow::Borrowed(job.command.as_str())
+        };
+        let hint = if job.is_pty {
+            format!(
+                "still running; stop calling tools to keep waiting, call Bash{{\"job\":\"{}\"}} to inspect, {{\"job\":\"{}\",\"stdin\":\"...\"}} to send input, or {{\"job\":\"{}\",\"kill\":true}} to stop",
+                job.job_id, job.job_id, job.job_id
+            )
+        } else {
+            format!(
+                "still running; stop calling tools to keep waiting, call Bash{{\"job\":\"{}\"}} to inspect, or {{\"job\":\"{}\",\"kill\":true}} to stop",
+                job.job_id, job.job_id
+            )
+        };
+        let _ = write!(
+            body,
+            "[{} still running after {:.1}s: `{safe_cmd}` — {hint}]",
+            job.job_id, job.elapsed_s
         );
         Ok(body)
     }

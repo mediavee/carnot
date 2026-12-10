@@ -623,6 +623,41 @@ impl ReadTracker {
         self.evict_raw_slices();
     }
 
+    /// Records a `Read` slice that contained at least one truncated line: anchors `disk_hash`,
+    /// clears stale cached slices or views from older file versions, and seeds only the lines
+    /// shown in full so line-range `Edit` can never clobber unseen characters past truncation.
+    pub fn record_partial_read(
+        &mut self,
+        path: &Path,
+        full_file_bytes: &[u8],
+        untruncated_lines: &[(usize, &str)],
+    ) {
+        let file_hash = *blake3::hash(full_file_bytes).as_bytes();
+        let key = tracker_key(path);
+        self.raw_bytes -= raw_len(self.files.get(&key));
+        let seq = self.bump_seq();
+        let entry = self
+            .files
+            .entry(key)
+            .or_insert_with(|| TrackedFile::new(path, file_hash, Some(file_hash)));
+        entry.disk_hash = file_hash;
+        entry.write_anchored = true;
+        entry.last_stub.set(None);
+        entry.last_slice = None;
+        if entry.view_disk_hash != Some(file_hash) {
+            entry.view.clear();
+            entry.view_disk_hash = Some(file_hash);
+        }
+        for &(ln, line) in untruncated_lines {
+            if ln >= 1 {
+                entry.view.insert(ln, viewed_line(line));
+            }
+        }
+        if !untruncated_lines.is_empty() {
+            entry.last_view_seq = seq;
+        }
+    }
+
     /// Records one or more displayed spans (`Read(symbol=...)`, diagnostic windows, failed-`Edit`
     /// windows) into `disk_hash` and `view`.
     pub fn record_viewed_spans(

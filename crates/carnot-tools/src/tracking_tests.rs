@@ -512,3 +512,88 @@ async fn bash_delta_keys_by_cwd_skips_markers_and_handles_yielded_jobs() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn read_truncating_long_lines_blocks_line_range_edit_but_allows_untruncated_and_old_string() {
+    let dir = workspace("read-trunc-edit");
+    let long_line = format!("prefix_token {} suffix_token", "a".repeat(2_500));
+    let original = format!("short_header = 1\n{long_line}\nshort_footer = 3\n");
+    fs::write(dir.join("minified.txt"), &original).expect("write");
+    let reg = registry(&dir, &[]);
+
+    let read = call(&reg, "Read", json!({"file_path": "minified.txt"})).await;
+    assert!(!read.is_error, "{}", read.text_only());
+    assert!(
+        read.text_only().contains(" [... line truncated;"),
+        "expected truncation marker: {}",
+        read.text_only()
+    );
+
+    // Line-range Edit on truncated L2 must be rejected so unseen text past col 2000 is never lost.
+    let blocked = line_edit(&reg, "minified.txt", 2, "clobbered").await;
+    assert!(
+        blocked.is_error,
+        "line-range edit on truncated line must fail: {}",
+        blocked.text_only()
+    );
+    assert!(
+        blocked.text_only().contains("exceeds 2000 chars")
+            && blocked.text_only().contains("old_string"),
+        "expected clear truncation diagnostic: {}",
+        blocked.text_only()
+    );
+    assert!(
+        fs::read_to_string(dir.join("minified.txt"))
+            .expect("disk")
+            .contains("suffix_token")
+    );
+
+    // Untruncated line L1 remains directly editable by line range.
+    let ok_short = line_edit(&reg, "minified.txt", 1, "short_header = 2").await;
+    assert!(
+        !ok_short.is_error,
+        "untruncated sibling line must remain line-editable: {}",
+        ok_short.text_only()
+    );
+
+    // Substring Edit on L2 preserves the unseen suffix past column 2000.
+    let ok_sub = call(
+        &reg,
+        "Edit",
+        json!({
+            "file_path": "minified.txt",
+            "old_string": "prefix_token",
+            "new_string": "updated_prefix",
+        }),
+    )
+    .await;
+    assert!(!ok_sub.is_error, "{}", ok_sub.text_only());
+    let after = fs::read_to_string(dir.join("minified.txt")).expect("after");
+    assert!(after.starts_with("short_header = 2\nupdated_prefix "));
+    assert!(
+        after.contains("suffix_token\nshort_footer = 3\n"),
+        "unseen tail of long line must remain intact"
+    );
+
+    // File transitioning from short 1-line to long 1-line clears stale viewed state on Read.
+    fs::write(dir.join("single.txt"), "short\n").expect("write single");
+    assert!(
+        !call(&reg, "Read", json!({"file_path": "single.txt"}))
+            .await
+            .is_error
+    );
+    fs::write(dir.join("single.txt"), format!("{}\n", "z".repeat(2_500))).expect("rewrite single");
+    assert!(
+        !call(&reg, "Read", json!({"file_path": "single.txt"}))
+            .await
+            .is_error
+    );
+    let blocked_single = line_edit(&reg, "single.txt", 1, "wiped").await;
+    assert!(
+        blocked_single.is_error && blocked_single.text_only().contains("exceeds 2000 chars"),
+        "stale view from prior short version must be cleared: {}",
+        blocked_single.text_only()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

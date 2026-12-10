@@ -239,6 +239,17 @@ pub struct CompletedBashJob {
     pub combined_raw: String,
 }
 
+/// Snapshot of a still-running yielded background `Bash` job emitted on a progress check-in
+/// when `bash_wake_wait_ms` elapses before exit.
+#[derive(Debug, Clone)]
+pub struct RunningBashJob {
+    pub job_id: String,
+    pub command: String,
+    pub is_pty: bool,
+    pub elapsed_s: f64,
+    pub delta_raw: String,
+}
+
 impl std::fmt::Debug for BackgroundJob {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BackgroundJob")
@@ -502,6 +513,114 @@ impl JobRegistry {
                 }
             })
             .collect()
+    }
+
+    /// Snapshots all still-running, non-detached, unconsumed background jobs in deterministic
+    /// `job-N` order, draining any new unread output delta (while appending it to `yielded_raw`
+    /// so final completion diagnostics remain complete).
+    pub fn snapshot_pending_wake_jobs(&self) -> Vec<RunningBashJob> {
+        let mut active: Vec<(String, Arc<BackgroundJob>)> = {
+            let map = self
+                .jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.iter()
+                .filter_map(|(id, j)| {
+                    if !j.detached && !j.is_consumed() && j.exit_rx.borrow().is_none() {
+                        Some((id.clone(), Arc::clone(j)))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        active.sort_by_key(|(id, _)| {
+            id.strip_prefix("job-")
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(u64::MAX)
+        });
+        active
+            .into_iter()
+            .filter_map(|(job_id, job)| {
+                if job.exit_rx.borrow().is_some() || job.is_consumed() {
+                    return None;
+                }
+                let delta_raw = {
+                    let mut out_guard = job
+                        .output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let delta = out_guard.take_delta();
+                    job.append_yielded_raw(&delta);
+                    delta
+                };
+                Some(RunningBashJob {
+                    job_id,
+                    command: job.command.clone(),
+                    is_pty: job.is_pty,
+                    elapsed_s: job.started.elapsed().as_secs_f64(),
+                    delta_raw,
+                })
+            })
+            .collect()
+    }
+
+    /// Compact summary of all still-running background `Bash` jobs (yielded and detached) for
+    /// compaction's ground-truth workspace footer. Returns `None` when no jobs are live.
+    pub fn active_jobs_summary(&self) -> Option<String> {
+        let mut running: Vec<(String, bool, bool, u64, String)> = {
+            let map = self
+                .jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.iter()
+                .filter_map(|(id, j)| {
+                    if !j.is_consumed() && j.exit_rx.borrow().is_none() {
+                        Some((
+                            id.clone(),
+                            j.detached,
+                            j.is_pty,
+                            j.started.elapsed().as_secs(),
+                            j.command.clone(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if running.is_empty() {
+            return None;
+        }
+        running.sort_by_key(|(id, ..)| {
+            id.strip_prefix("job-")
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(u64::MAX)
+        });
+        let total = running.len();
+        let parts: Vec<String> = running
+            .into_iter()
+            .take(8)
+            .map(|(id, detached, is_pty, secs, cmd)| {
+                let kind = match (detached, is_pty) {
+                    (true, true) => "detached-pty",
+                    (true, false) => "detached",
+                    (false, true) => "pty",
+                    (false, false) => "running",
+                };
+                let one_line: String = cmd.replace(['\r', '\n'], " ").chars().take(120).collect();
+                format!("{id} ({kind}, {secs}s): `{one_line}`")
+            })
+            .collect();
+        let more = if total > 8 {
+            format!(" (+{} more)", total - 8)
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "Active background Bash jobs: {}{more}",
+            parts.join("; ")
+        ))
     }
 
     pub(super) fn insert(&self, job: Arc<BackgroundJob>) -> String {

@@ -330,6 +330,23 @@ impl ToolRegistry {
         }
     }
 
+    /// Formats a still-running yielded `Bash` job for a periodic progress check-in wake-up.
+    pub fn format_running_bash_job(&self, job: &bash::RunningBashJob) -> Result<String> {
+        if let Some(ref bash) = self.bash_tool {
+            bash.format_running_job(job)
+        } else {
+            let prefix = if job.delta_raw.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", job.delta_raw)
+            };
+            Ok(format!(
+                "{prefix}[{} still running after {:.1}s: `{}` — stop calling tools to keep waiting or call Bash{{\"job\":\"{}\",\"kill\":true}} to stop]",
+                job.job_id, job.elapsed_s, job.command, job.job_id
+            ))
+        }
+    }
+
     /// Returns all registered tool specifications in deterministic canonical order
     /// (`(defer_loading, name)`) with recursively sorted JSON schema keys so provider wire
     /// prefixes stay byte-identical regardless of module or async MCP registration order.
