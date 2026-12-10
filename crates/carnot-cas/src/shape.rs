@@ -462,11 +462,14 @@ fn rustc_block_signature(block: &DiagBlock<'_>) -> Option<String> {
     {
         let _ = write!(sig, "\n@{file}");
     }
+    let mut in_note_continuation = false;
     for line in block.lines.iter().skip(1) {
         let t = line.trim();
         if t.starts_with('=') || t.starts_with("note:") || t.starts_with("help:") {
+            in_note_continuation = true;
             let _ = write!(sig, "\n{}", normalize_volatile_tokens(t));
         } else if let Some((_, after)) = t.split_once('|') {
+            in_note_continuation = false;
             let a = after.trim();
             if a.starts_with('^') || a.starts_with('-') {
                 let label = a.trim_start_matches(['^', '-']).trim();
@@ -474,6 +477,13 @@ fn rustc_block_signature(block: &DiagBlock<'_>) -> Option<String> {
                     let _ = write!(sig, "\n^{}", normalize_volatile_tokens(label));
                 }
             }
+        } else if in_note_continuation
+            && !t.is_empty()
+            && (line.starts_with(' ') || line.starts_with('\t'))
+        {
+            let _ = write!(sig, "\n{}", normalize_volatile_tokens(t));
+        } else {
+            in_note_continuation = false;
         }
     }
     Some(sig)
@@ -563,6 +573,12 @@ fn compress_cargo(cleaned: &str) -> Option<(String, &'static str)> {
             continue;
         }
         if in_diag_block {
+            let is_cargo_status = trim.starts_with("Finished ")
+                || trim.starts_with("Running ")
+                || trim.starts_with("Doc-tests ")
+                || trim.starts_with("running ");
+            let is_indented_cont =
+                !is_cargo_status && (line.starts_with(' ') || line.starts_with('\t'));
             if trim.starts_with("-->")
                 || trim.starts_with('|')
                 || trim.starts_with('=')
@@ -570,6 +586,7 @@ fn compress_cargo(cleaned: &str) -> Option<(String, &'static str)> {
                 || trim.starts_with("help:")
                 || trim.starts_with("note:")
                 || trim.starts_with("For more information")
+                || is_indented_cont
                 || trim.is_empty()
             {
                 if let Some(b) = blocks.last_mut() {
@@ -1467,6 +1484,39 @@ mod tests {
             "distinct note kept: {out}"
         );
         assert!(!out.contains("repeated diagnostics grouped"), "{out}");
+
+        // Distinct multiline `= note:` continuation lines (e.g. `found fn item`) must neither
+        // be dropped nor collapsed together.
+        let multiline = concat!(
+            "   Compiling app v0.1.0\n",
+            "   Compiling dep1 v0.1.0\n",
+            "   Compiling dep2 v0.1.0\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/a.rs:10:9\n",
+            "   |\n",
+            "10 |     take(foo);\n",
+            "   |          ^^^ expected fn pointer, found fn item\n",
+            "   |\n",
+            "   = note: expected fn pointer `fn(u32)`\n",
+            "                 found fn item `fn(u32) {foo}`\n",
+            "\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/a.rs:20:9\n",
+            "   |\n",
+            "20 |     take(bar);\n",
+            "   |          ^^^ expected fn pointer, found fn item\n",
+            "   |\n",
+            "   = note: expected fn pointer `fn(u32)`\n",
+            "                 found fn item `fn(u32) {bar}`\n",
+            "\n",
+        );
+        let (ml_out, _) = compress_cargo(&clean_terminal_noise(multiline)).expect("compressed");
+        assert!(
+            ml_out.contains("found fn item `fn(u32) {foo}`")
+                && ml_out.contains("found fn item `fn(u32) {bar}`"),
+            "multiline continuation notes preserved and kept distinct: {ml_out}"
+        );
+        assert!(!ml_out.contains("repeated diagnostics grouped"), "{ml_out}");
     }
 
     #[test]

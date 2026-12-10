@@ -273,24 +273,40 @@ pub fn read_confined_utf8_bounded(
 fn open_confined_nofollow(ws_canon: &Path, _path: &Path, rel: &Path) -> Option<fs::File> {
     use rustix::fs::{Mode, OFlags, open, openat};
 
-    let mut comps = Vec::new();
-    for c in rel.components() {
+    let mut ws_comps = Vec::new();
+    let mut saw_root = false;
+    for c in ws_canon.components() {
         match c {
-            Component::Normal(seg) => comps.push(seg),
+            Component::RootDir => saw_root = true,
+            Component::Normal(seg) => ws_comps.push(seg),
             _ => return None,
         }
     }
-    let (leaf, parents) = comps.split_last()?;
+    if !saw_root {
+        return None;
+    }
+
+    let mut rel_comps = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(seg) => rel_comps.push(seg),
+            _ => return None,
+        }
+    }
+    let (leaf, rel_parents) = rel_comps.split_last()?;
+
+    // Walk from `/` with `O_NOFOLLOW` on every component of both the canonical workspace root and
+    // the workspace-relative path so no ancestor symlink swap can redirect the open.
     let mut dir_fd = open(
-        ws_canon,
+        Path::new("/"),
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .ok()?;
-    for parent in parents {
+    for seg in ws_comps.into_iter().chain(rel_parents.iter().copied()) {
         dir_fd = openat(
             &dir_fd,
-            *parent,
+            seg,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
@@ -307,16 +323,71 @@ fn open_confined_nofollow(ws_canon: &Path, _path: &Path, rel: &Path) -> Option<f
     Some(fs::File::from(fd))
 }
 
-#[cfg(not(unix))]
-fn open_confined_nofollow(_ws_canon: &Path, path: &Path, rel: &Path) -> Option<fs::File> {
-    if rel.components().any(|c| !matches!(c, Component::Normal(_))) || rel.as_os_str().is_empty() {
+#[cfg(windows)]
+fn open_confined_nofollow(ws_canon: &Path, path: &Path, rel: &Path) -> Option<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let mut comps = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(seg) => comps.push(seg),
+            _ => return None,
+        }
+    }
+    let (leaf, parents) = comps.split_last()?;
+    let mut cur = ws_canon.to_path_buf();
+    for parent in parents {
+        cur.push(parent);
+        let m = fs::symlink_metadata(&cur).ok()?;
+        if !m.file_type().is_dir() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+    }
+    cur.push(leaf);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&cur)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return None;
     }
-    let sym = fs::symlink_metadata(path).ok()?;
-    if !sym.file_type().is_file() {
+    if fs::canonicalize(&cur).ok().as_deref() != Some(path) {
         return None;
     }
-    fs::File::open(path).ok()
+    Some(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_confined_nofollow(ws_canon: &Path, path: &Path, rel: &Path) -> Option<fs::File> {
+    let mut comps = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(seg) => comps.push(seg),
+            _ => return None,
+        }
+    }
+    let (leaf, parents) = comps.split_last()?;
+    let mut cur = ws_canon.to_path_buf();
+    for parent in parents {
+        cur.push(parent);
+        if !fs::symlink_metadata(&cur).ok()?.file_type().is_dir() {
+            return None;
+        }
+    }
+    cur.push(leaf);
+    if !fs::symlink_metadata(&cur).ok()?.file_type().is_file() {
+        return None;
+    }
+    let file = fs::File::open(&cur).ok()?;
+    if fs::canonicalize(&cur).ok().as_deref() != Some(path) {
+        return None;
+    }
+    Some(file)
 }
 
 /// Symlink-safe, permission-preserving atomic write with temp cleanup on failure.

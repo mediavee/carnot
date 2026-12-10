@@ -305,14 +305,25 @@ impl BackgroundJob {
             .yielded_raw
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        buf.push_str(chunk);
-        if buf.len() > MAX_YIELDED_FOLLOWUP_BYTES {
-            let mut drop_n = buf.len() - MAX_YIELDED_FOLLOWUP_BYTES;
+        if chunk.len() >= MAX_YIELDED_FOLLOWUP_BYTES {
+            let mut start = chunk.len() - MAX_YIELDED_FOLLOWUP_BYTES;
+            while start < chunk.len() && !chunk.is_char_boundary(start) {
+                start += 1;
+            }
+            buf.clear();
+            buf.shrink_to(MAX_YIELDED_FOLLOWUP_BYTES);
+            buf.push_str(&chunk[start..]);
+            return;
+        }
+        let overflow = (buf.len() + chunk.len()).saturating_sub(MAX_YIELDED_FOLLOWUP_BYTES);
+        if overflow > 0 {
+            let mut drop_n = overflow;
             while drop_n < buf.len() && !buf.is_char_boundary(drop_n) {
                 drop_n += 1;
             }
             buf.drain(..drop_n);
         }
+        buf.push_str(chunk);
     }
 
     pub(super) fn take_combined_raw(&self, final_chunk: &str) -> String {

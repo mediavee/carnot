@@ -477,5 +477,38 @@ async fn bash_delta_keys_by_cwd_skips_markers_and_handles_yielded_jobs() {
         "yielded job rerun must report delta: {}",
         out2.text_only()
     );
+
+    // 5. Denied file in `cwd` must NEVER fall back to a same-named file at `workspace_root`.
+    fs::write(dir.join("dup.rs"), "pub fn root_dup() -> usize { 1 }\n").expect("write root dup");
+    fs::write(dir.join("a/dup.rs"), "pub fn secret_sub() -> usize { 2 }\n").expect("write sub dup");
+    let reg_deny = registry(&dir, &["a/dup.rs"]);
+    let sub_err = call(
+        &reg_deny,
+        "Bash",
+        json!({"command": "printf 'dup.rs:1: error: fail\\n'; exit 1", "cwd": "a"}),
+    )
+    .await;
+    assert!(
+        !sub_err.text_only().contains("root_dup") && !sub_err.text_only().contains("secret_sub"),
+        "denied subdir file must not alias root file: {}",
+        sub_err.text_only()
+    );
+
+    // 6. Failure signatures sharing a >256-byte prefix stay distinct via full BLAKE3 hashing.
+    let pad = "x".repeat(300);
+    let long_file = dir.join("long.txt");
+    let long_cmd = "cat long.txt; exit 1";
+    fs::write(&long_file, format!("error: {pad}_alpha\n")).expect("write long1");
+    let _ = call(&reg, "Bash", json!({"command": long_cmd})).await;
+    fs::write(&long_file, format!("error: {pad}_beta\n")).expect("write long2");
+    let long_rerun = call(&reg, "Bash", json!({"command": long_cmd})).await;
+    assert!(
+        long_rerun
+            .text_only()
+            .starts_with("[carnot:delta fixed 1 · new 1 · still 0]"),
+        "long errors sharing >256B prefix must remain distinct: {}",
+        long_rerun.text_only()
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

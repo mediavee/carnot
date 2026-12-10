@@ -9,8 +9,8 @@
 - `Grep` collects up to 4×`limit` matches, ranks them (recently edited files, recently read files, definition lines, source trees before test/doc trees), groups the kept ones by file (`path:` then `  L12: text`) and accepts `context` (0–3 lines); shown lines can be edited by line number without a `Read`.
 - `Read` accepts `fresh: true` (skipping stubs and auto-outline); a range already shown for the same file version returns a one-line stub, and repeating the same call returns the full text (bare `Read` keeps the 800-line auto-outline threshold).
 - `Edit` and `Write` report `post_hash`; a rejected `Edit` records the numbered window it shows, so the retry needs no `Read`.
-- The `ReadTracker` survives `--resume`, `session/load`, cold-pruning and compaction: views are rebuilt from the `Read` results still in context (lines checked against the file on disk), file hashes are kept for `Edit`/`Write` conflict checks, and the compaction footer shows the current text around the latest edits of up to five files.
-- `Bash` waits 120 s before yielding a job (was 60 s); the default hard timeout stays 60 min; collecting a job waits up to 10 min by default and 30 min at most (was 2 min).
+- The `ReadTracker` survives compaction and session resume: compaction keeps full-file hashes for `Edit`/`Write` conflict checks and shows current text around the latest edits of up to five files in the footer, while `--resume`, `session/load` and cold-pruning rebuild line views from surviving `Read` results (lines checked against disk) for targeted line-range `Edit` without unlocking blind `Write`.
+- `Bash` waits 120 s before yielding a job (was 60 s); the default hard timeout stays 60 min; collecting a job waits up to `min(yield_ms, 10 min)` by default (120 s with default config) and up to 30 min with an explicit `timeout` (was 2 min).
 
 ### Performance & footprint
 - Cargo output compression applies from three collapsed lines (was eight), drops empty test suites and groups repeated identical rustc diagnostics per file as `header (×N; first at path:line)` after the first occurrence.

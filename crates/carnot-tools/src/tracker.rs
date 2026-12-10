@@ -131,24 +131,41 @@ impl Clone for StubCell {
 }
 
 impl StubCell {
-    fn get(&self) -> Option<(usize, usize)> {
-        let packed = self.0.load(Ordering::Relaxed);
-        if packed == 0 {
-            None
-        } else {
-            Some(((packed >> 32) as usize, (packed & 0xFFFF_FFFF) as usize))
+    fn pack(range: (usize, usize)) -> u64 {
+        if range.0 < 1 {
+            return 0;
+        }
+        match (u32::try_from(range.0), u32::try_from(range.1)) {
+            (Ok(s32), Ok(e32)) => (u64::from(s32) << 32) | u64::from(e32),
+            _ => 0,
         }
     }
 
     fn set(&self, range: Option<(usize, usize)>) {
-        let packed = match range {
-            Some((s, e)) if s >= 1 => match (u32::try_from(s), u32::try_from(e)) {
-                (Ok(s32), Ok(e32)) => (u64::from(s32) << 32) | u64::from(e32),
-                _ => 0,
-            },
-            _ => 0,
-        };
-        self.0.store(packed, Ordering::Relaxed);
+        let packed = range.map_or(0, Self::pack);
+        self.0.store(packed, Ordering::Release);
+    }
+
+    /// Atomically toggles `range`: returns `true` (and clears the slot) if the previous stub was
+    /// already `range` so the caller escapes to full text; otherwise records `range` and returns
+    /// `false` so the caller emits a stub.
+    fn record_or_escape(&self, range: (usize, usize)) -> bool {
+        let packed = Self::pack(range);
+        if packed == 0 {
+            self.0.store(0, Ordering::Release);
+            return false;
+        }
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            let next = if cur == packed { 0 } else { packed };
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(prev) => return prev == packed,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 }
 
@@ -794,11 +811,9 @@ impl ReadTracker {
             is_full_file,
         );
         if matches!(delta, ReadDelta::UnchangedStub(_)) {
-            if entry.last_stub.get() == Some(range) {
-                entry.last_stub.set(None);
+            if entry.last_stub.record_or_escape(range) {
                 return ReadDelta::FullNeeded;
             }
-            entry.last_stub.set(Some(range));
         } else {
             entry.last_stub.set(None);
         }

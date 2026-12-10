@@ -144,8 +144,9 @@ pub(super) fn diagnostic_context(
     (!block.is_empty()).then(|| block.trim_end().to_string())
 }
 
-/// Resolves a reported path (relative to `exec_dir`, then to the workspace) to a confined,
-/// allowed, regular UTF-8 text file via a single non-following descriptor read.
+/// Resolves a reported path (relative to `exec_dir`, falling back to `workspace_root` ONLY when
+/// the path does not exist under `exec_dir`) to a confined, allowed, regular UTF-8 text file via
+/// a single non-following descriptor read.
 fn load_site(
     workspace_root: &Path,
     exec_dir: &Path,
@@ -156,43 +157,41 @@ fn load_site(
     if raw_path.is_absolute() {
         return read_confined_utf8_bounded(workspace_root, deny, raw, MAX_SOURCE_BYTES);
     }
-    for candidate in [exec_dir.join(raw_path), workspace_root.join(raw_path)] {
-        let Some(candidate_str) = candidate.to_str() else {
-            continue;
-        };
-        if let Some(loaded) =
-            read_confined_utf8_bounded(workspace_root, deny, candidate_str, MAX_SOURCE_BYTES)
-        {
-            return Some(loaded);
-        }
+    let in_exec = exec_dir.join(raw_path);
+    if let Some(in_exec_str) = in_exec.to_str()
+        && let Some(loaded) =
+            read_confined_utf8_bounded(workspace_root, deny, in_exec_str, MAX_SOURCE_BYTES)
+    {
+        return Some(loaded);
     }
-    None
+    // If an entry already exists under `exec_dir` (even if denied, symlinked out, or oversized),
+    // do not fall back to a different file of the same relative path under `workspace_root`.
+    match fs::symlink_metadata(&in_exec) {
+        Ok(_) => return None,
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return None,
+        Err(_) => {}
+    }
+    let in_ws = workspace_root.join(raw_path);
+    let in_ws_str = in_ws.to_str()?;
+    read_confined_utf8_bounded(workspace_root, deny, in_ws_str, MAX_SOURCE_BYTES)
 }
 
-/// Failure signatures of the latest failing run of recent commands (bounded ring).
+type FailureKey = (PathBuf, String);
+type FailureDigestSet = BTreeSet<[u8; 32]>;
+
+/// Failure signature digests of the latest failing run of recent commands (bounded ring).
 #[derive(Debug, Default)]
 pub(super) struct FailureMemory {
-    entries: VecDeque<((PathBuf, String), BTreeSet<String>)>,
+    entries: VecDeque<(FailureKey, FailureDigestSet)>,
 }
 
 const FAILURE_MEMORY_COMMANDS: usize = 16;
-const MAX_SIGS_PER_COMMAND: usize = 64;
-const MAX_SIG_BYTES: usize = 256;
+const MAX_SIGS_PER_COMMAND: usize = 256;
 
-fn bound_signatures(sigs: BTreeSet<String>) -> BTreeSet<String> {
+fn hash_signatures(sigs: BTreeSet<String>) -> BTreeSet<[u8; 32]> {
     sigs.into_iter()
         .take(MAX_SIGS_PER_COMMAND)
-        .map(|s| {
-            if s.len() <= MAX_SIG_BYTES {
-                s
-            } else {
-                let mut end = MAX_SIG_BYTES;
-                while end > 0 && !s.is_char_boundary(end) {
-                    end -= 1;
-                }
-                s[..end].to_string()
-            }
-        })
+        .map(|s| *blake3::hash(s.as_bytes()).as_bytes())
         .collect()
 }
 
@@ -219,7 +218,7 @@ impl FailureMemory {
                 .filter(|p| !p.is_empty())
                 .map(|p| format!("[carnot:delta all {} previous failures fixed]", p.len()));
         }
-        let current = bound_signatures(carnot_cas::failure_signatures(output));
+        let current = hash_signatures(carnot_cas::failure_signatures(output));
         let line = previous
             .filter(|p| !p.is_empty() || !current.is_empty())
             .map(|p| {
