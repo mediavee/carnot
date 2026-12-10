@@ -951,23 +951,20 @@ impl Agent {
                 && self.config.modules.compaction
                 && consecutive_emergency_compactions < 1
             {
+                self.discard_eager_launches(eager_launches);
                 {
                     let mut m = self.metrics.lock().await;
                     m.total_usage.add_assign(&usage);
                     add_cost_micros(&self.total_cost_micros, usage.cost_usd);
                 }
-                self.session
-                    .lock()
-                    .await
-                    .record_usage(turn_num, usage.clone())?;
                 self.events.push(AgentEvent::UsageRecorded {
                     turn: turn_num,
-                    usage,
+                    usage: usage.clone(),
                     rate_limits,
                 });
+                self.session.lock().await.record_usage(turn_num, usage)?;
                 consecutive_emergency_compactions += 1;
                 last_compaction_turn = Some(turn_num);
-                self.discard_eager_launches(eager_launches);
                 self.compact_with_mode(CompactionMode::EmergencyOverflow, cancel.clone())
                     .await?;
                 self.active_segment.lock().await.reset();
