@@ -414,12 +414,8 @@ fn bounded_line_snippet(line: &str, col_1based: usize, max_chars: usize) -> Stri
 
 /// Computes 1-based `(line, col_chars)` for a byte offset in `src`.
 fn byte_offset_to_line_col(src: &str, byte_offset: usize) -> (usize, usize) {
-    let clamped = byte_offset.min(src.len());
-    let mut safe = clamped;
-    while safe > 0 && !src.is_char_boundary(safe) {
-        safe -= 1;
-    }
-    let prefix = &src[..safe];
+    let prefix = carnot_core::clip_utf8(src, byte_offset);
+    let safe = prefix.len();
     let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
     let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
     let col = src[line_start..safe].chars().count() + 1;

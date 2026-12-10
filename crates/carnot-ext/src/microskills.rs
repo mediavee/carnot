@@ -51,17 +51,6 @@ fn has_binary_on_path(path_dirs: &[PathBuf], bin: &str) -> bool {
     path_dirs.iter().any(|dir| dir.join(bin).is_file())
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 fn read_confined_markdown(root: &Path, path: &Path) -> Option<String> {
     // Reject symlinks escaping workspace root (e.g. `.carnot/skills/a.md -> ~/.aws/credentials`).
     let meta = fs::symlink_metadata(path).ok()?;
@@ -88,7 +77,7 @@ fn load_global_instructions(max_bytes: usize) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let slice = truncate_utf8(trimmed, max_bytes);
+    let slice = carnot_core::clip_utf8(trimmed, max_bytes);
     let suffix = if slice.len() < trimmed.len() {
         "\n[... truncated at global 2 KiB budget ...]"
     } else {
@@ -118,7 +107,7 @@ fn load_repo_instructions(root: &Path) -> Option<String> {
         if let Some(txt) = read_confined_markdown(root, &p) {
             let trimmed = txt.trim();
             if !trimmed.is_empty() {
-                let slice = truncate_utf8(trimmed, budget);
+                let slice = carnot_core::clip_utf8(trimmed, budget);
                 let suffix = if slice.len() < trimmed.len() {
                     "\n[... truncated at 8 KiB budget ...]"
                 } else {
@@ -149,7 +138,7 @@ fn load_repo_instructions(root: &Path) -> Option<String> {
             if let Some(txt) = read_confined_markdown(root, &sf) {
                 let trimmed = txt.trim();
                 if !trimmed.is_empty() {
-                    let slice = truncate_utf8(trimmed, budget);
+                    let slice = carnot_core::clip_utf8(trimmed, budget);
                     let name = sf
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -168,39 +157,16 @@ fn load_repo_instructions(root: &Path) -> Option<String> {
     }
 }
 
-/// Parses optional YAML frontmatter (`name`, `description`) from an Agent Skills `SKILL.md`.
+/// `name` and `description` of an Agent Skills `SKILL.md`: its frontmatter, with the first line
+/// of prose standing in for a missing description.
 fn parse_skill_frontmatter(raw: &str) -> (Option<String>, Option<String>) {
-    let mut name: Option<String> = None;
-    let mut desc: Option<String> = None;
-    let normalized = raw.replace("\r\n", "\n");
-    let trimmed = normalized.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("---")
-        && let Some(end) = rest.find("\n---")
-    {
-        for line in rest[..end].lines() {
-            let l = line.trim();
-            if let Some(v) = l.strip_prefix("name:") {
-                let s = v.trim().trim_matches('"').trim_matches('\'').trim();
-                if !s.is_empty() {
-                    name = Some(s.to_string());
-                }
-            } else if let Some(v) = l.strip_prefix("description:") {
-                let s = v.trim().trim_matches('"').trim_matches('\'').trim();
-                if !s.is_empty() {
-                    desc = Some(s.to_string());
-                }
-            }
-        }
-    }
-    if desc.is_none() {
-        for line in trimmed.lines() {
-            let l = line.trim();
-            if !l.is_empty() && !l.starts_with("---") && !l.starts_with('#') {
-                desc = Some(truncate_utf8(l, 160).to_string());
-                break;
-            }
-        }
-    }
+    let (name, desc) = carnot_core::parse_frontmatter(raw);
+    let desc = desc.or_else(|| {
+        raw.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("---") && !l.starts_with('#'))
+            .map(|l| carnot_core::clip_utf8(l, 160).to_string())
+    });
     (name, desc)
 }
 
@@ -265,7 +231,11 @@ pub fn discover_agent_skills(root: &Path, extra_dirs: &[PathBuf]) -> Vec<(String
                 .unwrap_or(&skill_md)
                 .display()
                 .to_string();
-            found.push((name, disp_path, truncate_utf8(&desc, 180).to_string()));
+            found.push((
+                name,
+                disp_path,
+                carnot_core::clip_utf8(&desc, 180).to_string(),
+            ));
             if found.len() >= 32 {
                 break;
             }

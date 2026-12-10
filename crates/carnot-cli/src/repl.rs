@@ -10,6 +10,7 @@
 //!   - Live slash commands: `/help`, `/model`, `/effort`, `/thinking`, `/approve`, `/tools`,
 //!     `/compact`, `/undo`, `/cost`, `/session`, `/exit`
 
+use carnot::display::{clip_one_line, fmt_tokens, shorten_path, summarize_tool_call};
 use carnot::{
     Agent, AgentEvent, PermissionBroker, ProviderRegistry, ReasoningEffort, ToolGateDecision,
     UserQuestion, UserQuestionAnswer, UserQuestionBroker,
@@ -17,7 +18,6 @@ use carnot::{
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 
@@ -67,176 +67,6 @@ fn spawn_stdin_reader() -> SharedStdinRx {
         }
     });
     Arc::new(Mutex::new(rx))
-}
-
-pub(crate) fn shorten_path(p: &Path) -> String {
-    let full = p.display().to_string();
-    if let Some(home) = std::env::var_os("HOME") {
-        let h = PathBuf::from(home).display().to_string();
-        if let Some(rest) = full.strip_prefix(&h) {
-            return format!("~{rest}");
-        }
-    }
-    full
-}
-
-pub(crate) fn clip_one_line(s: &str, max_chars: usize) -> String {
-    let first = s
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    let count = first.chars().count();
-    if count <= max_chars {
-        first.to_string()
-    } else {
-        let head: String = first.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{head}…")
-    }
-}
-
-pub(crate) fn summarize_tool_call(tool: &str, input: &Value) -> String {
-    let (effective_tool, effective_input) = if tool == "CallDeferredTool" {
-        let inner_name = input
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("CallDeferredTool");
-        let inner_args = input.get("arguments").unwrap_or(input);
-        (inner_name, inner_args)
-    } else {
-        (tool, input)
-    };
-
-    let detail = match effective_tool {
-        "Read" | "Edit" | "Write" => effective_input
-            .get("file_path")
-            .or_else(|| effective_input.get("path"))
-            .and_then(Value::as_str)
-            .map(|s| clip_one_line(s, 72)),
-        "Bash" => effective_input
-            .get("command")
-            .and_then(Value::as_str)
-            .map(|s| clip_one_line(s, 72)),
-        "CodeMode" => effective_input
-            .get("code")
-            .and_then(Value::as_str)
-            .map(|s| {
-                let first = s
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty() && !l.starts_with("```"))
-                    .unwrap_or("js");
-                clip_one_line(first, 64)
-            }),
-        "Grep" => effective_input
-            .get("pattern")
-            .and_then(Value::as_str)
-            .map(|s| format!("/{}/", clip_one_line(s, 56))),
-        "WebFetch" => effective_input
-            .get("url")
-            .and_then(Value::as_str)
-            .map(|s| clip_one_line(s, 72)),
-        "WebSearch" | "ToolSearch" | "MemorySearch" => effective_input
-            .get("query")
-            .and_then(Value::as_str)
-            .map(|s| clip_one_line(s, 64)),
-        "MemorySave" => effective_input
-            .get("title")
-            .or_else(|| effective_input.get("id"))
-            .and_then(Value::as_str)
-            .map(|s| clip_one_line(s, 64)),
-        "LspQuery" => {
-            let op = effective_input
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("query");
-            let fp = effective_input
-                .get("file_path")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            Some(clip_one_line(&format!("{op} {fp}"), 72))
-        }
-        "Subagent" => {
-            let mut tags = Vec::new();
-            if let Some(n) = effective_input
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                tags.push(n.to_string());
-            }
-            if effective_input
-                .get("land")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                tags.push("land".to_string());
-            }
-            if effective_input
-                .get("fork")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                tags.push("fork".to_string());
-            }
-            if let Some(m) = effective_input
-                .get("model")
-                .or_else(|| effective_input.get("provider"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                tags.push(m.to_string());
-            }
-            let body = effective_input
-                .get("task")
-                .or_else(|| effective_input.get("job"))
-                .and_then(Value::as_str)
-                .map(|s| clip_one_line(s, 56))
-                .unwrap_or_default();
-            if tags.is_empty() {
-                (!body.is_empty()).then_some(body)
-            } else if body.is_empty() {
-                Some(format!("[{}]", tags.join(" · ")))
-            } else {
-                Some(format!("[{}] {body}", tags.join(" · ")))
-            }
-        }
-        "SendMessage" => {
-            let to = effective_input
-                .get("to")
-                .and_then(Value::as_str)
-                .unwrap_or("?");
-            let msg = effective_input
-                .get("message")
-                .and_then(Value::as_str)
-                .map(|s| clip_one_line(s, 52))
-                .unwrap_or_default();
-            Some(format!("→ {to}: {msg}"))
-        }
-        _ => None,
-    };
-
-    let worker_prefix = input
-        .get("_carnot_worker")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(|w| format!("[worker:{w}] "))
-        .unwrap_or_default();
-
-    match detail {
-        Some(d) if !d.is_empty() => format!("{worker_prefix}{effective_tool} {d}"),
-        _ => format!("{worker_prefix}{effective_tool}"),
-    }
-}
-
-pub(crate) fn fmt_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
 }
 
 #[derive(Debug)]
@@ -400,17 +230,6 @@ async fn read_prompt_line(stdin_rx: &SharedStdinRx, theme: Theme) -> Option<Stri
     Some(buf)
 }
 
-pub(crate) fn parse_effort(s: &str) -> Option<ReasoningEffort> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "low" => Some(ReasoningEffort::Low),
-        "medium" | "med" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        "xhigh" => Some(ReasoningEffort::Xhigh),
-        "max" => Some(ReasoningEffort::Max),
-        _ => None,
-    }
-}
-
 pub(crate) async fn run_repl(
     agent: Arc<Agent>,
     default_provider: String,
@@ -522,16 +341,17 @@ pub(crate) async fn run_repl(
                     } else {
                         match registry_loader() {
                             Ok(reg) => {
-                                let (prov_id, model_id) =
-                                    reg.resolve_model_spec(rest, None).unwrap_or_else(|| {
-                                        (default_provider.clone(), rest.trim().to_string())
-                                    });
-                                match reg.build_provider(&prov_id, Some(&model_id)) {
-                                    Ok(provider) => {
-                                        let cw = reg.context_window_for_model(&model_id);
-                                        let max_out = reg.max_output_tokens_for_model(&model_id);
+                                match reg.resolve_spec_and_build(rest, None, &default_provider) {
+                                    Ok(target) => {
+                                        let (model_id, prov_id) =
+                                            (target.model_id.clone(), target.provider_id);
                                         match agent
-                                            .set_model(model_id.clone(), provider, cw, max_out)
+                                            .set_model(
+                                                target.model_id,
+                                                target.provider,
+                                                target.context_window,
+                                                target.max_output_tokens,
+                                            )
                                             .await
                                         {
                                             Ok(()) => eprintln!(
@@ -560,7 +380,7 @@ pub(crate) async fn run_repl(
                 "effort" => {
                     if rest.is_empty() {
                         eprintln!("effort={:?}", agent.current_effort().await);
-                    } else if let Some(eff) = parse_effort(rest) {
+                    } else if let Some(eff) = ReasoningEffort::parse(rest) {
                         agent.set_effort(eff).await;
                         eprintln!("{} {eff:?}", theme.paint("32", "effort ->"));
                     } else {

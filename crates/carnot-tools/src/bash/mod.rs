@@ -390,9 +390,10 @@ impl BashTool {
             let wait_ms = input
                 .get("timeout")
                 .and_then(Value::as_u64)
-                .map_or(self.yield_ms.min(JOB_WAIT_DEFAULT_CAP_MS), |s| {
-                    s.saturating_mul(1000)
-                })
+                .map_or_else(
+                    || self.yield_ms.min(JOB_WAIT_DEFAULT_CAP_MS),
+                    |s| s.saturating_mul(1000),
+                )
                 .min(self.max_timeout_ms.min(JOB_WAIT_MAX_MS));
             if let Some(stdin_text) = input.get("stdin").and_then(Value::as_str)
                 && !stdin_text.is_empty()

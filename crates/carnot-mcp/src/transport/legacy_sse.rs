@@ -2,12 +2,14 @@
 
 use super::{
     MAX_WIRE_MESSAGE_BYTES, ProgressCallback, RpcErrorPayload, TransportError,
-    build_mcp_http_client, find_sse_delim,
+    build_mcp_http_client,
 };
 use crate::config::HttpServerConfig;
+use carnot_core::jsonrpc::{rpc_notify, rpc_request};
+use carnot_core::sse::SseDecoder;
 use carnot_core::{CarnotError, Result};
 use futures_util::StreamExt;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,7 +40,6 @@ impl LegacySseActor {
         server_name: String,
         cfg: &HttpServerConfig,
         enforce_ssrf: bool,
-        list_changed: Arc<AtomicBool>,
     ) -> Result<Self> {
         let timeout_secs = (cfg.timeout_ms / 1000).clamp(5, 600);
         let stream_client = build_mcp_http_client(&server_name, enforce_ssrf, None)?;
@@ -112,7 +113,7 @@ impl LegacySseActor {
         tokio::spawn(async move {
             let mut ep_tx = Some(ep_tx);
             let mut stream = resp.bytes_stream();
-            let mut buf: Vec<u8> = Vec::with_capacity(4096);
+            let mut decoder = SseDecoder::new();
             loop {
                 let next_chunk = tokio::select! {
                     () = cancel_bg.cancelled() => None,
@@ -121,34 +122,22 @@ impl LegacySseActor {
                 let Some(Ok(chunk)) = next_chunk else {
                     break;
                 };
-                if buf.len().saturating_add(chunk.len()) > MAX_WIRE_MESSAGE_BYTES {
+                if decoder.pending_len().saturating_add(chunk.len()) > MAX_WIRE_MESSAGE_BYTES {
                     tracing::warn!(
                         "MCP legacy SSE buffer exceeded MAX_WIRE_MESSAGE_BYTES; closing stream"
                     );
                     break;
                 }
-                buf.extend_from_slice(&chunk);
-                while let Some((pos, delim_len)) = find_sse_delim(&buf) {
-                    let frame_bytes = buf[..pos].to_vec();
-                    buf.drain(..pos + delim_len);
-                    let frame = String::from_utf8_lossy(&frame_bytes);
-                    let mut event_name = String::new();
-                    let mut data_lines: Vec<&str> = Vec::new();
-                    for line in frame.lines() {
-                        let line = line.trim_end_matches('\r');
-                        if let Some(ev) = line.strip_prefix("event:") {
-                            event_name = ev.trim().to_string();
-                        } else if let Some(d) = line.strip_prefix("data:") {
-                            data_lines.push(d.strip_prefix(' ').unwrap_or(d));
-                        }
-                    }
-                    let data = data_lines.join("\n").trim().to_string();
+                decoder.push(&chunk);
+                while let Some(event) = decoder.next_event() {
+                    let data = event.data().unwrap_or_default();
+                    let data = data.trim();
                     if data.is_empty() {
                         continue;
                     }
-                    if event_name == "endpoint" {
+                    if event.event().map(str::trim) == Some("endpoint") {
                         if let Some(tx) = ep_tx.take() {
-                            let resolved = match base_bg.join(&data) {
+                            let resolved = match base_bg.join(data) {
                                 Ok(u) if u.origin() == base_bg.origin() => Ok(u.to_string()),
                                 Ok(u) => Err(format!(
                                     "refusing cross-origin SSE endpoint `{u}` (expected origin `{}`)",
@@ -160,35 +149,23 @@ impl LegacySseActor {
                         }
                         continue;
                     }
-                    if let Ok(msg) = serde_json::from_str::<Value>(&data) {
-                        if msg.get("method").and_then(Value::as_str)
-                            == Some("notifications/tools/list_changed")
-                        {
-                            list_changed.store(true, Ordering::Release);
-                            continue;
-                        }
-                        if let Some(id) = msg.get("id").and_then(Value::as_u64)
-                            && let Some(tx) = pending_bg.lock().ok().and_then(|mut m| m.remove(&id))
-                        {
-                            if let Some(err) = msg.get("error") {
-                                let code =
-                                    err.get("code").and_then(Value::as_i64).unwrap_or(-32000);
-                                let message = err
+                    if let Ok(msg) = serde_json::from_str::<Value>(data)
+                        && let Some(id) = msg.get("id").and_then(Value::as_u64)
+                        && let Some(tx) = pending_bg.lock().ok().and_then(|mut m| m.remove(&id))
+                    {
+                        let reply = match msg.get("error") {
+                            Some(err) => Err(TransportError::Rpc(Box::new(RpcErrorPayload {
+                                code: err.get("code").and_then(Value::as_i64).unwrap_or(-32000),
+                                message: err
                                     .get("message")
                                     .and_then(Value::as_str)
                                     .unwrap_or("MCP SSE RPC error")
-                                    .to_string();
-                                let _ =
-                                    tx.send(Err(TransportError::Rpc(Box::new(RpcErrorPayload {
-                                        code,
-                                        message,
-                                        data: err.get("data").cloned(),
-                                    }))));
-                            } else {
-                                let _ =
-                                    tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
-                            }
-                        }
+                                    .to_string(),
+                                data: err.get("data").cloned(),
+                            }))),
+                            None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+                        };
+                        let _ = tx.send(reply);
                     }
                 }
             }
@@ -248,12 +225,7 @@ impl LegacySseActor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, tx);
 
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
+        let payload = rpc_request(id, method, params);
 
         let mut req = self
             .client
@@ -349,11 +321,7 @@ impl LegacySseActor {
     }
 
     pub(super) async fn notify(&self, method: &str, params: Value) -> Result<()> {
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
+        let payload = rpc_notify(method, params);
         let mut req = self
             .client
             .post(&self.post_endpoint)

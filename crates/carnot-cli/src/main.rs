@@ -699,8 +699,6 @@ async fn wait_termination_signal() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::args::CliEffort;
-    use crate::builder::detect_image_mime;
 
     #[test]
     fn resolve_prompt_combines_flag_and_piped_stdin() {
@@ -753,7 +751,7 @@ mod tests {
         cli.apply_user_config(&cfg).expect("apply");
         assert_eq!(cli.provider.as_deref(), Some("openai"));
         assert_eq!(cli.model.as_deref(), Some("claude-sonnet-5-5"));
-        assert!(matches!(cli.effective_effort(), CliEffort::Low));
+        assert_eq!(cli.effective_effort(), carnot::ReasoningEffort::Low);
         assert_eq!(cli.effective_cache_ttl(), "5m");
         assert!(cli.no_sandbox);
     }
@@ -772,23 +770,5 @@ mod tests {
         assert_eq!(mode(&["--web"]), carnot::WebMode::Auto);
         assert_eq!(mode(&["--allow-network"]), carnot::WebMode::Auto);
         assert_eq!(mode(&["--web-mode", "native"]), carnot::WebMode::Native);
-    }
-
-    #[test]
-    fn detect_image_mime_recognizes_magic_bytes() {
-        let png = b"\x89PNG\r\n\x1a\nrest";
-        assert_eq!(
-            detect_image_mime(std::path::Path::new("blob.bin"), png),
-            Some("image/png")
-        );
-        let jpg = &[0xFF, 0xD8, 0xFF, 0xE0];
-        assert_eq!(
-            detect_image_mime(std::path::Path::new("blob"), jpg),
-            Some("image/jpeg")
-        );
-        assert_eq!(
-            detect_image_mime(std::path::Path::new("notes.txt"), b"hello"),
-            None
-        );
     }
 }

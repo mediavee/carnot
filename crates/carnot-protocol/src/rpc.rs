@@ -11,8 +11,8 @@
 
 use crate::host_ext::{HostRegistration, HostRpcBridge};
 use crate::interaction::ChannelInteractionBroker;
+use crate::jsonrpc::{rpc_err, rpc_notify, rpc_ok, write_frame};
 use carnot_agent::Agent;
-use carnot_ai::Provider;
 use carnot_core::{
     CacheTtl, CarnotError, ContentBlock, ReasoningEffort, Result, UserQuestionAnswer,
 };
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
@@ -40,14 +40,7 @@ pub struct RpcModelInfo {
 }
 
 /// Resolved target returned by `RpcHost::resolve_model`.
-#[derive(Debug)]
-pub struct ResolvedRpcModel {
-    pub provider_id: String,
-    pub model_id: String,
-    pub provider: Arc<dyn Provider>,
-    pub context_window: Option<u64>,
-    pub max_output_tokens: Option<u32>,
-}
+pub type ResolvedRpcModel = carnot_ai::registry::ResolvedModelTarget;
 
 /// Slash command or skill metadata exposed via `get_commands`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,14 +99,11 @@ pub async fn read_host_registration() -> Result<PendingHostSession> {
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         if method != "host/register" {
-            let err = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {
-                    "code": -32002,
-                    "message": format!("expected `host/register` handshake first, got `{method}`")
-                }
-            });
+            let err = rpc_err(
+                id,
+                -32002,
+                format!("expected `host/register` handshake first, got `{method}`"),
+            );
             write_frame(&stdout, &err).await?;
             continue;
         }
@@ -135,35 +125,6 @@ pub async fn read_host_registration() -> Result<PendingHostSession> {
         extension: "host-rpc".into(),
         message: "stdin closed before `host/register` handshake".into(),
     })
-}
-
-async fn write_frame(stdout: &Arc<Mutex<tokio::io::Stdout>>, frame: &Value) -> std::io::Result<()> {
-    let mut s = serde_json::to_string(frame).unwrap_or_else(|_| "{}".into());
-    s.push('\n');
-    let mut w = stdout.lock().await;
-    w.write_all(s.as_bytes()).await?;
-    w.flush().await
-}
-
-fn parse_effort(s: &str) -> Option<ReasoningEffort> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        "xhigh" => Some(ReasoningEffort::Xhigh),
-        "max" => Some(ReasoningEffort::Max),
-        _ => None,
-    }
-}
-
-fn effort_label(effort: ReasoningEffort) -> &'static str {
-    match effort {
-        ReasoningEffort::Low => "low",
-        ReasoningEffort::Medium => "medium",
-        ReasoningEffort::High => "high",
-        ReasoningEffort::Xhigh => "xhigh",
-        ReasoningEffort::Max => "max",
-    }
 }
 
 fn build_prompt_blocks(params: &Value) -> Vec<ContentBlock> {
@@ -211,7 +172,7 @@ async fn state_payload(agent: &Agent) -> Value {
     let sfile = agent.session_file().await.map(|p| p.display().to_string());
     let provider = agent.current_provider_id().await;
     let model = agent.current_model().await;
-    let effort = effort_label(agent.current_effort().await);
+    let effort = agent.current_effort().await.as_str();
     let effort_preserves_cache = agent.effort_preserves_cache().await;
     let ph = agent.prefix_hash().await;
     let met = agent.metrics().await;
@@ -291,11 +252,7 @@ async fn serve_rpc_loop(
 
     // Reply to `host/register` now that the Agent is fully constructed with frozen prefix & tools.
     if let Some(reg_id) = register_reply_id {
-        let ready = json!({
-            "jsonrpc": "2.0",
-            "id": reg_id,
-            "result": state_payload(&agent).await,
-        });
+        let ready = rpc_ok(reg_id, json!(state_payload(&agent).await));
         write_frame(&stdout, &ready).await?;
     }
 
@@ -305,7 +262,7 @@ async fn serve_rpc_loop(
     let ev_task = tokio::spawn(async move {
         loop {
             let env = ev_stream.next().await;
-            let notif = json!({"jsonrpc": "2.0", "method": "event", "params": env});
+            let notif = rpc_notify("event", json!(env));
             if write_frame(&out_ev, &notif).await.is_err() {
                 break;
             }
@@ -365,11 +322,7 @@ async fn serve_rpc_loop(
         let req = match serde_json::from_str::<Value>(&line) {
             Ok(v) => v,
             Err(e) => {
-                let err_reply = json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": {"code": -32700, "message": format!("parse error: {e}")}
-                });
+                let err_reply = rpc_err(Value::Null, -32700, format!("parse error: {e}"));
                 write_frame(&stdout, &err_reply).await?;
                 continue;
             }
@@ -406,25 +359,24 @@ async fn serve_rpc_loop(
                     "steer" => {
                         agent.steer(text).await;
                         drop(active);
-                        let ok = json!({"jsonrpc": "2.0", "id": id, "result": {"queued": "steer"}});
+                        let ok = rpc_ok(id, json!({"queued": "steer"}));
                         write_frame(&stdout, &ok).await?;
                         continue;
                     }
                     "follow_up" | "followUp" => {
                         agent.follow_up(text).await;
                         drop(active);
-                        let ok =
-                            json!({"jsonrpc": "2.0", "id": id, "result": {"queued": "follow_up"}});
+                        let ok = rpc_ok(id, json!({"queued": "follow_up"}));
                         write_frame(&stdout, &ok).await?;
                         continue;
                     }
                     _ => {
                         drop(active);
-                        let busy = json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": {"code": -32001, "message": "agent is busy running a prompt; use steer, follow_up, or abort"}
-                        });
+                        let busy = rpc_err(
+                            id,
+                            -32001,
+                            "agent is busy running a prompt; use steer, follow_up, or abort",
+                        );
                         write_frame(&stdout, &busy).await?;
                         continue;
                     }
@@ -440,24 +392,23 @@ async fn serve_rpc_loop(
             let active_lock = Arc::clone(&run_active);
             let stop_flag = Arc::clone(&shutting_down);
             if ack_only {
-                let ack = json!({"jsonrpc": "2.0", "id": id, "result": {"accepted": true}});
+                let ack = rpc_ok(id.clone(), json!({"accepted": true}));
                 write_frame(&stdout, &ack).await?;
             }
             bg_tasks.push(tokio::spawn(async move {
                 let first_res = ag.prompt_blocks(blocks).await;
                 if !ack_only {
                     let reply = match first_res {
-                        Ok(o) => json!({"jsonrpc": "2.0", "id": id, "result": {
-                            "final_text": o.final_text,
-                            "metrics": o.metrics,
-                            "halted_reason": o.halted_reason,
-                            "latest_seq": ag.latest_event_seq(),
-                        }}),
-                        Err(e) => json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": {"code": -32000, "message": e.to_string()}
-                        }),
+                        Ok(o) => rpc_ok(
+                            id,
+                            json!({
+                                "final_text": o.final_text,
+                                "metrics": o.metrics,
+                                "halted_reason": o.halted_reason,
+                                "latest_seq": ag.latest_event_seq(),
+                            }),
+                        ),
+                        Err(e) => rpc_err(id, -32000, e.to_string()),
                     };
                     let _ = write_frame(&out, &reply).await;
                 }
@@ -490,11 +441,7 @@ async fn serve_rpc_loop(
             let mut active = run_active.lock().await;
             if *active || agent.is_busy() {
                 drop(active);
-                let busy = json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {"code": -32001, "message": "agent is already busy"}
-                });
+                let busy = rpc_err(id, -32001, "agent is already busy");
                 write_frame(&stdout, &busy).await?;
                 continue;
             }
@@ -507,21 +454,23 @@ async fn serve_rpc_loop(
             let stop_flag = Arc::clone(&shutting_down);
             bg_tasks.push(tokio::spawn(async move {
                 let reply = match ag.continue_run().await {
-                    Ok(Some(o)) => json!({"jsonrpc": "2.0", "id": id, "result": {
-                        "continued": true,
-                        "final_text": o.final_text,
-                        "metrics": o.metrics,
-                        "halted_reason": o.halted_reason,
-                        "latest_seq": ag.latest_event_seq(),
-                    }}),
-                    Ok(None) => json!({"jsonrpc": "2.0", "id": id, "result": {
-                        "continued": false,
-                    }}),
-                    Err(e) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {"code": -32000, "message": e.to_string()}
-                    }),
+                    Ok(Some(o)) => rpc_ok(
+                        id,
+                        json!({
+                            "continued": true,
+                            "final_text": o.final_text,
+                            "metrics": o.metrics,
+                            "halted_reason": o.halted_reason,
+                            "latest_seq": ag.latest_event_seq(),
+                        }),
+                    ),
+                    Ok(None) => rpc_ok(
+                        id,
+                        json!({
+                            "continued": false,
+                        }),
+                    ),
+                    Err(e) => rpc_err(id, -32000, e.to_string()),
                 };
                 let _ = write_frame(&out, &reply).await;
                 loop {
@@ -561,20 +510,15 @@ async fn serve_rpc_loop(
             // Spawn so `before_compact` host callbacks never deadlock on stdin!
             bg_tasks.push(tokio::spawn(async move {
                 let reply = match ag.compact_now_with_focus(focus.as_deref()).await {
-                    Ok((before, after, semantic)) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
+                    Ok((before, after, semantic)) => rpc_ok(
+                        id,
+                        json!({
                             "tokens_before": before,
                             "tokens_after": after,
                             "semantic_llm": semantic,
-                        }
-                    }),
-                    Err(e) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {"code": -32000, "message": e.to_string()}
-                    }),
+                        }),
+                    ),
+                    Err(e) => rpc_err(id, -32000, e.to_string()),
                 };
                 let _ = write_frame(&out, &reply).await;
             }));
@@ -589,7 +533,7 @@ async fn serve_rpc_loop(
                     .unwrap_or("")
                     .to_string();
                 agent.steer(text).await;
-                json!({"jsonrpc": "2.0", "id": id, "result": {"queued": true}})
+                rpc_ok(id, json!({"queued": true}))
             }
             "follow_up" => {
                 let text = params
@@ -598,30 +542,24 @@ async fn serve_rpc_loop(
                     .unwrap_or("")
                     .to_string();
                 agent.follow_up(text).await;
-                json!({"jsonrpc": "2.0", "id": id, "result": {"queued": true}})
+                rpc_ok(id, json!({"queued": true}))
             }
             "undo" => match agent.undo_last_edit() {
-                Ok(path) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": { "reverted": path.map(|p| p.display().to_string()) }
-                }),
-                Err(e) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {"code": -32000, "message": e.to_string()}
-                }),
+                Ok(path) => rpc_ok(
+                    id,
+                    json!({ "reverted": path.map(|p| p.display().to_string()) }),
+                ),
+                Err(e) => rpc_err(id, -32000, e.to_string()),
             },
             "replay_events" => {
                 let after_seq = params.get("after_seq").and_then(Value::as_u64).unwrap_or(0);
                 let events = agent.event_log().replay_after(after_seq);
-                json!({"jsonrpc": "2.0", "id": id, "result": {"events": events, "latest_seq": agent.latest_event_seq()}})
+                rpc_ok(
+                    id,
+                    json!({"events": events, "latest_seq": agent.latest_event_seq()}),
+                )
             }
-            "get_state" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": state_payload(&agent).await,
-            }),
+            "get_state" => rpc_ok(id, json!(state_payload(&agent).await)),
             "get_session_stats" => {
                 let met = agent.metrics().await;
                 let (ctx_tokens, ctx_breakdown) = agent.current_context_with_breakdown().await;
@@ -637,10 +575,9 @@ async fn serve_rpc_loop(
                             .count()
                     })
                     .sum();
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
+                rpc_ok(
+                    id,
+                    json!({
                         "context_tokens": ctx_tokens,
                         "context_window": ctx_window,
                         "context_breakdown": ctx_breakdown,
@@ -664,8 +601,8 @@ async fn serve_rpc_loop(
                         "cache_breaks": met.cache_breaks,
                         "server_cache_shortfalls": met.server_cache_shortfalls,
                         "uncached_tail_warnings": met.uncached_tail_warnings,
-                    }
-                })
+                    }),
+                )
             }
             "get_entries" => {
                 let entries = agent.session_entries().await;
@@ -675,14 +612,13 @@ async fn serve_rpc_loop(
                     .into_iter()
                     .map(|m| (*m).clone())
                     .collect();
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
+                rpc_ok(
+                    id,
+                    json!({
                         "entries": entries,
                         "active_messages": active,
-                    }
-                })
+                    }),
+                )
             }
             "append_entry" => {
                 let kind = params
@@ -692,16 +628,8 @@ async fn serve_rpc_loop(
                     .unwrap_or("custom");
                 let data = params.get("data").cloned().unwrap_or(Value::Null);
                 match agent.append_custom_entry(kind, data).await {
-                    Ok(entry_id) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": { "id": entry_id }
-                    }),
-                    Err(e) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {"code": -32000, "message": e.to_string()}
-                    }),
+                    Ok(entry_id) => rpc_ok(id, json!({ "id": entry_id })),
+                    Err(e) => rpc_err(id, -32000, e.to_string()),
                 }
             }
             "set_model" => {
@@ -716,11 +644,7 @@ async fn serve_rpc_loop(
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty());
                 if model_spec.trim().is_empty() {
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {"code": -32602, "message": "missing `model` parameter"}
-                    })
+                    rpc_err(id, -32602, "missing `model` parameter")
                 } else if let Some(ref h) = host {
                     match h.resolve_model(model_spec, provider_override) {
                         Ok(resolved) => match agent
@@ -732,34 +656,21 @@ async fn serve_rpc_loop(
                             )
                             .await
                         {
-                            Ok(()) => json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
+                            Ok(()) => rpc_ok(
+                                id,
+                                json!({
                                     "provider": resolved.provider_id,
                                     "model": resolved.model_id,
                                     "context_window": agent.current_context_window().await,
                                     "effort_preserves_cache": agent.effort_preserves_cache().await,
-                                }
-                            }),
-                            Err(e) => json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": {"code": -32000, "message": e.to_string()}
-                            }),
+                                }),
+                            ),
+                            Err(e) => rpc_err(id, -32000, e.to_string()),
                         },
-                        Err(e) => json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": {"code": -32000, "message": e.to_string()}
-                        }),
+                        Err(e) => rpc_err(id, -32000, e.to_string()),
                     }
                 } else {
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {"code": -32000, "message": "set_model requires an RpcHost"}
-                    })
+                    rpc_err(id, -32000, "set_model requires an RpcHost")
                 }
             }
             "set_effort" => {
@@ -772,28 +683,27 @@ async fn serve_rpc_loop(
                     .get("scoped")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if let Some(eff) = parse_effort(level) {
+                if let Some(eff) = ReasoningEffort::parse(level) {
                     let applied = if scoped {
                         agent.set_scoped_effort(eff).await
                     } else {
                         agent.set_effort(eff).await;
                         true
                     };
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
+                    rpc_ok(
+                        id,
+                        json!({
                             "applied": applied,
-                            "effort": effort_label(agent.current_effort().await),
+                            "effort": agent.current_effort().await.as_str(),
                             "effort_preserves_cache": agent.effort_preserves_cache().await,
-                        }
-                    })
+                        }),
+                    )
                 } else {
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {"code": -32602, "message": format!("invalid effort `{level}` (expected low|medium|high|xhigh|max)")}
-                    })
+                    rpc_err(
+                        id,
+                        -32602,
+                        format!("invalid effort `{level}` (expected low|medium|high|xhigh|max)"),
+                    )
                 }
             }
             "set_cache_ttl" => {
@@ -805,28 +715,23 @@ async fn serve_rpc_loop(
                     .unwrap_or("");
                 if let Some(ttl) = CacheTtl::parse(raw) {
                     agent.set_cache_ttl(ttl).await;
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
+                    rpc_ok(
+                        id,
+                        json!({
                             "cache_ttl": agent.current_cache_ttl().await.as_str(),
-                        }
-                    })
+                        }),
+                    )
                 } else {
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {"code": -32602, "message": format!("invalid cache_ttl `{raw}` (expected short|hybrid|long)")}
-                    })
+                    rpc_err(
+                        id,
+                        -32602,
+                        format!("invalid cache_ttl `{raw}` (expected short|hybrid|long)"),
+                    )
                 }
             }
             "goal_status" => match agent.goal_controller() {
-                Some(ctrl) => json!({"jsonrpc": "2.0", "id": id, "result": ctrl.status_json()}),
-                None => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {"code": -32601, "message": "goal extension not enabled on this agent"}
-                }),
+                Some(ctrl) => rpc_ok(id, ctrl.status_json()),
+                None => rpc_err(id, -32601, "goal extension not enabled on this agent"),
             },
             "set_goal" => match agent.goal_controller() {
                 Some(ctrl) => {
@@ -856,41 +761,25 @@ async fn serve_rpc_loop(
                         .map(str::to_string);
                     let st =
                         ctrl.set_goal(criterion, verify_commands, max_iterations, verifier_model);
-                    json!({"jsonrpc": "2.0", "id": id, "result": st})
+                    rpc_ok(id, json!(st))
                 }
-                None => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {"code": -32601, "message": "goal extension not enabled on this agent"}
-                }),
+                None => rpc_err(id, -32601, "goal extension not enabled on this agent"),
             },
             "clear_goal" => match agent.goal_controller() {
-                Some(ctrl) => json!({"jsonrpc": "2.0", "id": id, "result": ctrl.clear_goal()}),
-                None => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {"code": -32601, "message": "goal extension not enabled on this agent"}
-                }),
+                Some(ctrl) => rpc_ok(id, ctrl.clear_goal()),
+                None => rpc_err(id, -32601, "goal extension not enabled on this agent"),
             },
             "get_available_models" => {
                 let models = host.as_ref().map(|h| h.list_models()).unwrap_or_default();
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": { "models": models }
-                })
+                rpc_ok(id, json!({ "models": models }))
             }
             "get_commands" => {
                 let commands = host.as_ref().map(|h| h.list_commands()).unwrap_or_default();
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": { "commands": commands }
-                })
+                rpc_ok(id, json!({ "commands": commands }))
             }
             "get_metrics" => {
                 let met = agent.metrics().await;
-                json!({"jsonrpc": "2.0", "id": id, "result": met})
+                rpc_ok(id, json!(met))
             }
             "set_require_approval" => {
                 let require = params
@@ -906,11 +795,11 @@ async fn serve_rpc_loop(
                 } else {
                     agent.clear_permission_broker().await;
                 }
-                json!({"jsonrpc": "2.0", "id": id, "result": {"require_approval": require}})
+                rpc_ok(id, json!({"require_approval": require}))
             }
             "list_pending" => {
                 let pending = broker.list_pending().await;
-                json!({"jsonrpc": "2.0", "id": id, "result": pending})
+                rpc_ok(id, json!(pending))
             }
             "respond_permission" => {
                 let req_id = params
@@ -926,7 +815,7 @@ async fn serve_rpc_loop(
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 let ok = broker.respond_permission(req_id, decision, reason).await;
-                json!({"jsonrpc": "2.0", "id": id, "result": {"resolved": ok}})
+                rpc_ok(id, json!({"resolved": ok}))
             }
             "respond_question" => {
                 let req_id = params
@@ -939,18 +828,14 @@ async fn serve_rpc_loop(
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
                 let ok = broker.respond_question(req_id, answers).await;
-                json!({"jsonrpc": "2.0", "id": id, "result": {"resolved": ok}})
+                rpc_ok(id, json!({"resolved": ok}))
             }
             "abort" => {
                 agent.abort().await;
-                json!({"jsonrpc": "2.0", "id": id, "result": {"aborted": true}})
+                rpc_ok(id, json!({"aborted": true}))
             }
-            "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {"pong": true}}),
-            other => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {"code": -32601, "message": format!("method not found: {other}")}
-            }),
+            "ping" => rpc_ok(id, json!({"pong": true})),
+            other => rpc_err(id, -32601, format!("method not found: {other}")),
         };
 
         write_frame(&stdout, &reply).await?;
@@ -1006,29 +891,6 @@ mod tests {
     use carnot_cas::CasStore;
     use carnot_core::CarnotConfig;
     use carnot_tools::ToolRegistry;
-
-    #[test]
-    fn parse_effort_and_effort_label_roundtrip_all_variants() {
-        for (raw, expected) in [
-            ("low", ReasoningEffort::Low),
-            ("MEDIUM", ReasoningEffort::Medium),
-            (" high ", ReasoningEffort::High),
-            ("xhigh", ReasoningEffort::Xhigh),
-            ("max", ReasoningEffort::Max),
-        ] {
-            let parsed = parse_effort(raw).expect("valid effort must parse");
-            assert_eq!(parsed, expected, "parsed effort mismatch for `{raw}`");
-            assert_eq!(
-                parse_effort(effort_label(parsed)),
-                Some(expected),
-                "effort_label must roundtrip through parse_effort"
-            );
-        }
-        assert!(
-            parse_effort("turbo").is_none(),
-            "unknown effort level must return None"
-        );
-    }
 
     #[test]
     fn build_prompt_blocks_extracts_multimodal_text_and_images_and_skips_empty_images() {

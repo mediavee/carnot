@@ -1,0 +1,275 @@
+//! Filesystem primitives shared across crates: lexical paths, image sniffing, atomic writes and
+//! advisory file locks.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+/// Resolves `.` and `..` components without touching the filesystem.
+pub fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Raster image MIME type detected from magic bytes (PNG, JPEG, GIF87a/89a, WebP).
+/// SVG stays plain UTF-8 text so models can inspect and edit it directly.
+pub fn image_mime_from_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xFF\xD8\xFF") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Raster image MIME type for a file extension, case-insensitively.
+pub fn image_mime_from_ext(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Raster image MIME type of a file: its magic bytes win, its extension is the fallback.
+pub fn image_mime_for_path(path: &Path, bytes: &[u8]) -> Option<&'static str> {
+    image_mime_from_magic(bytes).or_else(|| {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .and_then(image_mime_from_ext)
+    })
+}
+
+/// Permissions an [`atomic_write`] gives the file it installs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileMode {
+    /// Owner-only (`0o600` on Unix) whatever the previous file allowed: credentials and tokens.
+    Private,
+    /// The permissions of the file being replaced, or the process default for a new file.
+    PreserveExisting,
+}
+
+/// How far an [`atomic_write`] pushes the bytes toward the storage device before the rename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Durability {
+    /// No flush: for content the reader verifies and can rewrite.
+    None,
+    /// [`crate::fast_fsync`]: survives a process or OS crash; a failed flush aborts the write.
+    Fast,
+    /// `File::sync_all` (the full drive barrier on Apple), best effort so filesystems that
+    /// reject the barrier still take the write.
+    Full,
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_sibling(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    // The stem is clipped so a name near the 255-byte limit still leaves room for the suffix.
+    path.with_file_name(format!(
+        ".{}.{}.{nanos}.{seq}.tmp",
+        crate::clip_utf8(&name, 96),
+        std::process::id()
+    ))
+}
+
+/// Replaces `path` with `bytes` through a sibling temp file and a rename, so readers see the old
+/// content or the new one, never a partial write. The temp file is removed on failure. The parent
+/// directory must exist.
+pub fn atomic_write(
+    path: &Path,
+    bytes: &[u8],
+    mode: FileMode,
+    durability: Durability,
+) -> io::Result<()> {
+    let existing_perms = match mode {
+        FileMode::PreserveExisting => fs::metadata(path).ok().map(|m| m.permissions()),
+        FileMode::Private => None,
+    };
+    let tmp = temp_sibling(path);
+    let written = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if mode == FileMode::Private {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        match durability {
+            Durability::None => {}
+            Durability::Fast => crate::fast_fsync(&file)?,
+            Durability::Full => {
+                let _ = file.sync_all();
+            }
+        }
+        drop(file);
+        if let Some(perms) = existing_perms {
+            fs::set_permissions(&tmp, perms)?;
+        }
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Exclusive advisory lock on a lockfile, released when the guard drops.
+#[derive(Debug)]
+pub struct FileLock {
+    file: File,
+}
+
+impl FileLock {
+    /// Opens (creating it owner-only if missing) and locks `lock_path`, blocking until the lock
+    /// is free. The parent directory must exist.
+    pub fn acquire(lock_path: &Path) -> io::Result<Self> {
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(lock_path)?;
+        file.lock()?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "carnot-core-{tag}-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn normalize_lexical_folds_dot_segments() {
+        assert_eq!(
+            normalize_lexical(Path::new("/ws/a/./b/../c")),
+            PathBuf::from("/ws/a/c")
+        );
+        assert_eq!(normalize_lexical(Path::new("/../x")), PathBuf::from("/x"));
+    }
+
+    #[test]
+    fn image_mime_prefers_magic_bytes_over_extension() {
+        let png = b"\x89PNG\r\n\x1a\n....";
+        assert_eq!(
+            image_mime_for_path(Path::new("x.jpg"), png),
+            Some("image/png")
+        );
+        assert_eq!(
+            image_mime_for_path(Path::new("x.JPEG"), b"??"),
+            Some("image/jpeg")
+        );
+        assert_eq!(image_mime_for_path(Path::new("x.txt"), b"hello"), None);
+        assert_eq!(
+            image_mime_from_magic(b"RIFF\0\0\0\0WEBPVP8 "),
+            Some("image/webp")
+        );
+        assert_eq!(image_mime_from_ext("svg"), None);
+    }
+
+    #[test]
+    fn atomic_write_replaces_content_and_leaves_no_temp_file() {
+        let dir = scratch_dir("atomic");
+        let target = dir.join("state.json");
+        atomic_write(&target, b"one", FileMode::Private, Durability::Fast).expect("first write");
+        atomic_write(&target, b"two", FileMode::Private, Durability::None).expect("second write");
+        assert_eq!(fs::read(&target).expect("read back"), b"two");
+        let names: Vec<_> = fs::read_dir(&dir)
+            .expect("list")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, ["state.json"], "no temp file may remain");
+
+        let missing = dir.join("absent").join("x");
+        assert!(atomic_write(&missing, b"x", FileMode::Private, Durability::None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_applies_private_or_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+        let dir = scratch_dir("perms");
+
+        let secret = dir.join("auth.json");
+        fs::write(&secret, "old").expect("seed");
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).expect("chmod");
+        atomic_write(&secret, b"new", FileMode::Private, Durability::Full).expect("private");
+        assert_eq!(mode(&secret), 0o600, "private mode replaces a wider one");
+
+        let script = dir.join("run.sh");
+        fs::write(&script, "old").expect("seed");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o750)).expect("chmod");
+        atomic_write(
+            &script,
+            b"new",
+            FileMode::PreserveExisting,
+            Durability::Fast,
+        )
+        .expect("preserve");
+        assert_eq!(mode(&script), 0o750, "the executable bit survives");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_lock_excludes_a_second_holder_until_dropped() {
+        let dir = scratch_dir("lock");
+        let path = dir.join("auth.json.lock");
+        let held = FileLock::acquire(&path).expect("first lock");
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open lockfile");
+        assert!(probe.try_lock().is_err(), "lock must be held");
+        drop(held);
+        assert!(probe.try_lock().is_ok(), "lock must be released on drop");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

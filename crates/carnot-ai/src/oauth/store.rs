@@ -2,6 +2,7 @@
 
 use super::flows::exchange_refresh_token;
 use super::{DEFAULT_REFRESH_SKEW_SECS, OAuthConfig, OAuthStoredToken, oauth_err};
+use carnot_core::fsutil::{Durability, FileLock, FileMode, atomic_write};
 use carnot_core::{CarnotError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -9,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use tokio::sync::Mutex;
-use uuid::Uuid;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct AuthStoreFile {
@@ -85,58 +85,41 @@ impl AuthStore {
         })
     }
 
-    fn write_file(&self, file: &AuthStoreFile) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                oauth_err(
-                    "oauth",
-                    format!("failed to create auth directory {}: {e}", parent.display()),
-                )
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
-        }
-        let encoded = serde_json::to_string_pretty(file)
-            .map_err(|e| oauth_err("oauth", format!("failed to serialize auth store: {e}")))?;
-
-        let tmp = self.path.with_extension(format!("tmp.{}", Uuid::new_v4()));
+    /// Creates the store's directory, owner-only on Unix.
+    fn ensure_private_dir(&self) -> Result<()> {
+        let Some(parent) = self.path.parent() else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(parent).map_err(|e| {
+            oauth_err(
+                "oauth",
+                format!("failed to create auth directory {}: {e}", parent.display()),
+            )
+        })?;
         #[cfg(unix)]
         {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|e| {
-                    oauth_err(
-                        "oauth",
-                        format!("failed to create temp auth store {}: {e}", tmp.display()),
-                    )
-                })?;
-            f.write_all(encoded.as_bytes()).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                oauth_err("oauth", format!("failed to write temp auth store: {e}"))
-            })?;
-            f.sync_all().ok();
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&tmp, encoded.as_bytes())
-                .map_err(|e| oauth_err("oauth", format!("failed to write temp auth store: {e}")))?;
-        }
-        std::fs::rename(&tmp, &self.path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
+        Ok(())
+    }
+
+    fn write_file(&self, file: &AuthStoreFile) -> Result<()> {
+        self.ensure_private_dir()?;
+        let encoded = serde_json::to_string_pretty(file)
+            .map_err(|e| oauth_err("oauth", format!("failed to serialize auth store: {e}")))?;
+        atomic_write(
+            &self.path,
+            encoded.as_bytes(),
+            FileMode::Private,
+            Durability::Full,
+        )
+        .map_err(|e| {
             oauth_err(
                 "oauth",
                 format!("failed to replace auth store {}: {e}", self.path.display()),
             )
-        })?;
-        Ok(())
+        })
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -146,60 +129,15 @@ impl AuthStore {
     }
 
     fn with_exclusive_lock<T, F: FnOnce() -> Result<T>>(&self, f: F) -> Result<T> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                oauth_err(
-                    "oauth",
-                    format!("failed to create auth directory {}: {e}", parent.display()),
-                )
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
-        }
+        self.ensure_private_dir()?;
         let lock_path = self.lock_path();
-        #[cfg(unix)]
-        let lock_file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .mode(0o600)
-                .open(&lock_path)
-        }
-        .map_err(|e| {
-            oauth_err(
-                "oauth",
-                format!("failed to open auth lockfile {}: {e}", lock_path.display()),
-            )
-        })?;
-        #[cfg(not(unix))]
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| {
-                oauth_err(
-                    "oauth",
-                    format!("failed to open auth lockfile {}: {e}", lock_path.display()),
-                )
-            })?;
-
-        lock_file.lock().map_err(|e| {
+        let _lock = FileLock::acquire(&lock_path).map_err(|e| {
             oauth_err(
                 "oauth",
                 format!("failed to lock auth store {}: {e}", lock_path.display()),
             )
         })?;
-        let res = f();
-        let _ = lock_file.unlock();
-        res
+        f()
     }
 
     pub fn get(&self, profile: &str) -> Result<Option<OAuthStoredToken>> {

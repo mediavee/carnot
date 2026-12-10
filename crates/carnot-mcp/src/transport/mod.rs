@@ -219,7 +219,6 @@ pub struct McpClient {
     legacy_init_lock: tokio::sync::Mutex<()>,
     started_from_hint: bool,
     first_request_done: AtomicBool,
-    list_changed: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -239,21 +238,17 @@ impl McpClient {
         workspace_root: PathBuf,
         hint_era: Option<(ProtocolEra, String)>,
     ) -> Result<Self> {
-        let list_changed = Arc::new(AtomicBool::new(false));
         let ws_uri = format!("file://{}", workspace_root.display());
-        let actor = StdioActor::spawn(
-            server_name.clone(),
-            cache_key.clone(),
-            cfg,
-            &workspace_root,
-            Arc::clone(&list_changed),
-        )?;
+        let actor =
+            StdioActor::spawn(server_name.clone(), cache_key.clone(), cfg, &workspace_root)?;
         let timeout = Duration::from_millis(cfg.timeout_ms.clamp(1_000, 600_000));
         let has_hint = hint_era.as_ref().map(|(e, _)| *e);
-        let (init_era, init_ver) = hint_era.unwrap_or((
-            ProtocolEra::Modern20260728,
-            MCP_PROTOCOL_VERSION.to_string(),
-        ));
+        let (init_era, init_ver) = hint_era.unwrap_or_else(|| {
+            (
+                ProtocolEra::Modern20260728,
+                MCP_PROTOCOL_VERSION.to_string(),
+            )
+        });
         let client = Self {
             server_name,
             cache_key,
@@ -269,7 +264,6 @@ impl McpClient {
             legacy_init_lock: tokio::sync::Mutex::new(()),
             started_from_hint: has_hint.is_some(),
             first_request_done: AtomicBool::new(false),
-            list_changed,
         };
 
         if let Some(era) = has_hint {
@@ -295,18 +289,11 @@ impl McpClient {
         enforce_ssrf: bool,
         hint_era: Option<(ProtocolEra, String)>,
     ) -> Result<Self> {
-        let list_changed = Arc::new(AtomicBool::new(false));
         let ws_uri = format!("file://{}", workspace_root.display());
         let timeout = Duration::from_millis(cfg.timeout_ms.clamp(1_000, 600_000));
 
         if cfg.is_legacy_sse() {
-            let sse = LegacySseActor::connect(
-                server_name.clone(),
-                cfg,
-                enforce_ssrf,
-                Arc::clone(&list_changed),
-            )
-            .await?;
+            let sse = LegacySseActor::connect(server_name.clone(), cfg, enforce_ssrf).await?;
             let client = Self {
                 server_name,
                 cache_key,
@@ -322,7 +309,6 @@ impl McpClient {
                 legacy_init_lock: tokio::sync::Mutex::new(()),
                 started_from_hint: true,
                 first_request_done: AtomicBool::new(false),
-                list_changed,
             };
             client.ensure_legacy_handshake().await?;
             return Ok(client);
@@ -333,13 +319,14 @@ impl McpClient {
             cache_key.clone(),
             cfg,
             enforce_ssrf,
-            Arc::clone(&list_changed),
         )?;
         let has_hint = hint_era.as_ref().map(|(e, _)| *e);
-        let (init_era, init_ver) = hint_era.unwrap_or((
-            ProtocolEra::Modern20260728,
-            MCP_PROTOCOL_VERSION.to_string(),
-        ));
+        let (init_era, init_ver) = hint_era.unwrap_or_else(|| {
+            (
+                ProtocolEra::Modern20260728,
+                MCP_PROTOCOL_VERSION.to_string(),
+            )
+        });
         let client = Self {
             server_name,
             cache_key,
@@ -355,7 +342,6 @@ impl McpClient {
             legacy_init_lock: tokio::sync::Mutex::new(()),
             started_from_hint: has_hint.is_some(),
             first_request_done: AtomicBool::new(false),
-            list_changed,
         };
         if init_era == ProtocolEra::Legacy20251125 {
             client.ensure_legacy_handshake().await?;
@@ -391,13 +377,8 @@ impl McpClient {
             .filter(|l| !l.is_empty())
             && let Ok(mut p) = self.proto.lock()
         {
-            let mut clipped = first_line.to_string();
-            if clipped.len() > 160 {
-                let mut end = 160;
-                while end > 0 && !clipped.is_char_boundary(end) {
-                    end -= 1;
-                }
-                clipped.truncate(end);
+            let mut clipped = carnot_core::clip_utf8(first_line, 160).to_string();
+            if clipped.len() < first_line.len() {
                 clipped.push('…');
             }
             p.instructions = Some(clipped);
@@ -522,10 +503,6 @@ impl McpClient {
         }
     }
 
-    pub fn take_list_changed(&self) -> bool {
-        self.list_changed.swap(false, Ordering::AcqRel)
-    }
-
     /// Sends a JSON-RPC request with full `2026-07-28` dual-era fallback, `SEP-2243` `Mcp-Param-*`
     /// headers, MRTR (`resultType: "input_required"`), and Tasks (`io.modelcontextprotocol/tasks`).
     pub async fn request(
@@ -641,8 +618,8 @@ impl McpClient {
         let task_id = initial.task_id;
         let max_wait = initial
             .ttl_ms
-            .map_or(
-                self.timeout.max(Duration::from_secs(300)),
+            .map_or_else(
+                || self.timeout.max(Duration::from_secs(300)),
                 Duration::from_millis,
             )
             .min(Duration::from_secs(600));
@@ -1139,9 +1116,7 @@ impl McpClient {
 
     pub fn is_closed(&self) -> bool {
         match &self.inner {
-            McpTransportInner::Stdio(a) => {
-                a.write_tx.is_closed() || a.closed.load(Ordering::Acquire)
-            }
+            McpTransportInner::Stdio(a) => a.is_closed(),
             McpTransportInner::Http(_) => false,
             McpTransportInner::LegacySse(s) => s.closed.load(Ordering::Acquire),
         }
@@ -1200,25 +1175,6 @@ fn parse_rpc_error(err_val: &Value) -> RpcErrorPayload {
     }
 }
 
-fn find_sse_delim(buf: &[u8]) -> Option<(usize, usize)> {
-    let mut i = 0;
-    while i + 1 < buf.len() {
-        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
-            return Some((i, 2));
-        }
-        if i + 3 < buf.len()
-            && buf[i] == b'\r'
-            && buf[i + 1] == b'\n'
-            && buf[i + 2] == b'\r'
-            && buf[i + 3] == b'\n'
-        {
-            return Some((i, 4));
-        }
-        i += 1;
-    }
-    None
-}
-
 fn build_mcp_http_client(
     server_name: &str,
     enforce_ssrf: bool,
@@ -1238,19 +1194,7 @@ fn build_mcp_http_client(
         }
         b
     };
-    if let Ok(client) = make().build() {
-        return Ok(client);
-    }
-    // Apple and Windows always have a system root store; minimal Linux images may not.
-    #[cfg(not(any(target_vendor = "apple", windows)))]
-    let make = || {
-        let certs: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-            .iter()
-            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
-            .collect();
-        make().tls_certs_only(certs)
-    };
-    make().build().map_err(|e| CarnotError::Tool {
+    carnot_core::http::build_client(make).map_err(|e| CarnotError::Tool {
         tool: format!("mcp:{server_name}"),
         message: format!("HTTP client init failed: {e}"),
     })

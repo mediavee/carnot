@@ -1,6 +1,6 @@
 //! ACP and Host-RPC runtime host adapters (`CliAcpHost`, `CliRpcHost`).
 
-use crate::args::{Cli, CliEffort};
+use crate::args::Cli;
 use crate::builder::build_agent_with_mcp;
 use carnot::{
     AcpHost, AcpModelInfo, McpManager, ProviderRegistry, ReasoningEffort, ResolvedAcpModel,
@@ -58,20 +58,10 @@ impl AcpHost for CliAcpHost {
 
     fn resolve_model(&self, model_id: &str) -> carnot::Result<ResolvedAcpModel> {
         let reg = self.cli.load_provider_registry()?;
-        let (prov_id, resolved_id) = reg.resolve_model_spec(model_id, None).unwrap_or_else(|| {
-            (
-                self.cli.resolved_provider(Some(&reg)),
-                model_id.trim().to_string(),
-            )
-        });
-        let provider = reg.build_provider(&prov_id, Some(&resolved_id))?;
-        let context_window = reg.context_window_for_model(&resolved_id);
-        let max_output_tokens = reg.max_output_tokens_for_model(&resolved_id);
-        Ok(ResolvedAcpModel {
-            provider,
-            context_window,
-            max_output_tokens,
-        })
+        let fallback = self.cli.resolved_provider(Some(&reg));
+        Ok(reg
+            .resolve_spec_and_build(model_id, None, &fallback)?
+            .into())
     }
 
     fn create_agent_for_cwd(
@@ -85,14 +75,8 @@ impl AcpHost for CliAcpHost {
         if let Some(m) = model {
             eff_cli.model = Some(m);
         }
-        if let Some(e) = effort {
-            eff_cli.effort = Some(match e {
-                ReasoningEffort::Low => CliEffort::Low,
-                ReasoningEffort::Medium => CliEffort::Medium,
-                ReasoningEffort::High => CliEffort::High,
-                ReasoningEffort::Xhigh => CliEffort::Xhigh,
-                ReasoningEffort::Max => CliEffort::Max,
-            });
+        if effort.is_some() {
+            eff_cli.effort = effort;
         }
         Box::pin(async move {
             let extra_mcp = parse_acp_mcp_servers(&mcp_servers, &cwd);
@@ -144,24 +128,8 @@ impl RpcHost for CliRpcHost {
         provider_override: Option<&str>,
     ) -> carnot::Result<ResolvedRpcModel> {
         let reg = self.cli.load_provider_registry()?;
-        let (prov_id, model_id) = reg
-            .resolve_model_spec(model_spec, provider_override)
-            .unwrap_or_else(|| {
-                (
-                    self.cli.resolved_provider(Some(&reg)),
-                    model_spec.trim().to_string(),
-                )
-            });
-        let provider = reg.build_provider(&prov_id, Some(&model_id))?;
-        let context_window = reg.context_window_for_model(&model_id);
-        let max_output_tokens = reg.max_output_tokens_for_model(&model_id);
-        Ok(ResolvedRpcModel {
-            provider_id: prov_id,
-            model_id,
-            provider,
-            context_window,
-            max_output_tokens,
-        })
+        let fallback = self.cli.resolved_provider(Some(&reg));
+        reg.resolve_spec_and_build(model_spec, provider_override, &fallback)
     }
 
     fn list_commands(&self) -> Vec<RpcCommandInfo> {

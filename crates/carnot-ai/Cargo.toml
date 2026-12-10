@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
-carnot-core.workspace = true
+carnot-core = { workspace = true, features = ["http"] }
 futures-util.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -22,7 +22,3 @@ tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
-
-# Fallback roots for Linux images without a CA bundle; Apple and Windows use the system store.
-[target.'cfg(not(any(target_vendor = "apple", windows)))'.dependencies]
-webpki-root-certs.workspace = true

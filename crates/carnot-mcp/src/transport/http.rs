@@ -3,16 +3,18 @@
 use super::stdio::merge_progress_token;
 use super::{
     MAX_WIRE_MESSAGE_BYTES, ProgressCallback, TransportError, build_mcp_http_client,
-    encode_mcp_header_value, find_sse_delim, parse_rpc_error,
+    encode_mcp_header_value, parse_rpc_error,
 };
 use crate::cache::{MCP_LEGACY_PROTOCOL_VERSION, ProtocolEra};
 use crate::config::HttpServerConfig;
+use carnot_core::jsonrpc::{rpc_notify, rpc_request};
+use carnot_core::sse::SseDecoder;
 use carnot_core::{CarnotError, Result};
 use futures_util::StreamExt;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -29,7 +31,6 @@ pub(super) struct StreamableHttpTransport {
     client: reqwest::Client,
     session_id: Mutex<Option<String>>,
     next_id: AtomicU64,
-    list_changed: Arc<AtomicBool>,
 }
 
 impl StreamableHttpTransport {
@@ -38,7 +39,6 @@ impl StreamableHttpTransport {
         cache_key: String,
         cfg: &HttpServerConfig,
         enforce_ssrf: bool,
-        list_changed: Arc<AtomicBool>,
     ) -> Result<Self> {
         let timeout_secs = (cfg.timeout_ms / 1000).clamp(5, 600);
         let client = build_mcp_http_client(&server_name, enforce_ssrf, Some(timeout_secs))?;
@@ -50,7 +50,6 @@ impl StreamableHttpTransport {
             client,
             session_id: Mutex::new(None),
             next_id: AtomicU64::new(1),
-            list_changed,
         })
     }
 
@@ -113,14 +112,9 @@ impl StreamableHttpTransport {
         era: ProtocolEra,
         protocol_version: &str,
     ) -> Result<()> {
-        let body = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        let resp = self
-            .build_post(method, &params, &BTreeMap::new(), era, protocol_version)
-            .json(&body)
+        let post = self.build_post(method, &params, &BTreeMap::new(), era, protocol_version);
+        let resp = post
+            .json(&rpc_notify(method, params))
             .send()
             .await
             .map_err(|e| CarnotError::Tool {
@@ -158,17 +152,8 @@ impl StreamableHttpTransport {
             merge_progress_token(&mut params, tok);
         }
 
-        let body = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-
-        let send_fut = self
-            .build_post(method, &params, &extra_headers, era, protocol_version)
-            .json(&body)
-            .send();
+        let post = self.build_post(method, &params, &extra_headers, era, protocol_version);
+        let send_fut = post.json(&rpc_request(id, method, params)).send();
 
         let resp = tokio::select! {
             () = cancel.cancelled() => return Err(TransportError::Other(CarnotError::Cancelled)),
@@ -263,7 +248,7 @@ impl StreamableHttpTransport {
         cancel: CancellationToken,
     ) -> std::result::Result<Value, TransportError> {
         let mut stream = resp.bytes_stream();
-        let mut buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut decoder = SseDecoder::new();
 
         loop {
             let chunk = tokio::select! {
@@ -279,33 +264,23 @@ impl StreamableHttpTransport {
                     message: format!("SSE stream read error: {e}"),
                 })
             })?;
-            if buf.len().saturating_add(bytes.len()) > MAX_WIRE_MESSAGE_BYTES {
+            if decoder.pending_len().saturating_add(bytes.len()) > MAX_WIRE_MESSAGE_BYTES {
                 return Err(TransportError::Other(CarnotError::Tool {
                     tool: format!("mcp:{}", self.server_name),
                     message: "HTTP SSE stream buffer exceeded 16 MiB limit".into(),
                 }));
             }
-            buf.extend_from_slice(&bytes);
+            decoder.push(&bytes);
 
-            while let Some((end, delim_len)) = find_sse_delim(&buf) {
-                let frame = String::from_utf8_lossy(&buf[..end]).to_string();
-                buf.drain(..end + delim_len);
-                let mut data_lines = Vec::new();
-                for line in frame.lines() {
-                    if let Some(rest) = line.strip_prefix("data:") {
-                        data_lines.push(rest.trim_start());
-                    }
-                }
-                if data_lines.is_empty() {
+            while let Some(event) = decoder.next_event() {
+                let Some(payload) = event.data() else {
                     continue;
-                }
-                let payload = data_lines.join("\n");
+                };
                 let Ok(v) = serde_json::from_str::<Value>(&payload) else {
                     continue;
                 };
                 if let Some(m) = v.get("method").and_then(Value::as_str) {
                     if m == "notifications/tools/list_changed" {
-                        self.list_changed.store(true, Ordering::Release);
                         crate::cache::invalidate_cached_schema(&self.cache_key);
                     } else if m == "notifications/progress"
                         && let Some(ref cb) = on_progress

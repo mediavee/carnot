@@ -59,19 +59,7 @@ fn build_api_client() -> Result<reqwest::Client> {
             .timeout(Duration::from_secs(SEARCH_TIMEOUT_SECS))
             .user_agent(format!("carnot/{}", env!("CARGO_PKG_VERSION")))
     };
-    if let Ok(c) = make().build() {
-        return Ok(c);
-    }
-    // Apple and Windows always have a system root store; minimal Linux images may not.
-    #[cfg(not(any(target_vendor = "apple", windows)))]
-    let make = || {
-        let certs: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-            .iter()
-            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
-            .collect();
-        make().tls_certs_only(certs)
-    };
-    make().build().map_err(|e| CarnotError::Tool {
+    carnot_core::http::build_client(make).map_err(|e| CarnotError::Tool {
         tool: "WebSearch".into(),
         message: format!("failed to build HTTP client: {e}"),
     })

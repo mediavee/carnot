@@ -9,21 +9,22 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-pub use stream::find_sse_frame_end;
+pub use carnot_core::sse::find_frame_end as find_sse_frame_end;
 
-use self::stream::{SseParseState, handle_sse_frame};
+use self::stream::{SseParseState, handle_sse_data};
 use crate::catalog::{ProviderCatalog, ResolvedAuth, ResolvedProviderSpec};
-use crate::compat::{
-    is_context_overflow, is_retryable_status, parse_rate_limit_windows, parse_retry_after_ms,
-};
+use crate::compat::{is_retryable_status, parse_rate_limit_windows};
 use crate::registry::ApiAdapter;
+use crate::sse::{
+    Flow, HTTP_HEADERS_TIMEOUT, SseSink, SseUnit, drive_sse, http_error, send_done, send_error,
+    send_provider_error,
+};
 use crate::{BoxFuture, Provider, ProviderRequest, StreamEvent};
 use carnot_core::{
-    CarnotError, ContentBlock, ContentOrigin, Message, ProviderWebCapabilities, Result, Role, Usage,
+    CarnotError, ContentBlock, ContentOrigin, ProviderWebCapabilities, Result, Usage,
 };
-use futures_util::StreamExt;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -31,8 +32,6 @@ use tokio_util::sync::CancellationToken;
 
 const API_ID: &str = "anthropic-messages";
 const MAX_TRACKED_SESSIONS: usize = 1_024;
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-const HTTP_HEADERS_TIMEOUT: Duration = Duration::from_secs(300);
 const KEEP_WARM_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Optional wire-framing hook allowing external `anthropic-messages`-based provider extensions
@@ -108,45 +107,20 @@ pub struct AnthropicProvider {
 impl AnthropicProvider {
     /// Convenience constructor for direct Rust embedding & tests using embedded catalog metadata.
     pub fn new(api_key: String) -> Self {
-        let base_url = ProviderCatalog::embedded()
-            .ok()
-            .and_then(|c| {
-                c.find_provider("anthropic")
-                    .map(|(_, e)| e.base_url.clone())
-            })
-            .unwrap_or_default();
-        Self::with_base_url(api_key, base_url)
+        Self::with_base_url(api_key, ProviderCatalog::embedded_base_url("anthropic"))
     }
 
-    pub fn with_base_url(api_key: String, mut base_url: String) -> Self {
-        while base_url.ends_with('/') {
-            base_url.pop();
-        }
-        let catalog = ProviderCatalog::embedded().unwrap_or_default();
-        let mut headers = BTreeMap::new();
-        headers.insert("anthropic-version".into(), "2023-06-01".into());
-        let spec = ResolvedProviderSpec {
-            provider_id: "anthropic".into(),
-            api: API_ID.into(),
-            base_url,
-            fallback_base_urls: Vec::new(),
-            project_id: None,
-            auth: ResolvedAuth::Header {
-                name: "x-api-key".into(),
-                value: api_key,
-                source: "direct".into(),
-            },
-            headers,
-            query_params: BTreeMap::new(),
-            betas: Vec::new(),
-            cache_diagnosis_beta: Some("cache-diagnosis-2026-04-07".into()),
-            native_tool_search: true,
-            compat: crate::catalog::CompatFlags::default(),
-            usage_map: crate::catalog::UsageMap::default(),
-            body_patch: None,
-            subprocess: None,
-            catalog_models: catalog.models,
+    pub fn with_base_url(api_key: String, base_url: String) -> Self {
+        let auth = ResolvedAuth::Header {
+            name: "x-api-key".into(),
+            value: api_key,
+            source: "direct".into(),
         };
+        let mut spec = ResolvedProviderSpec::direct("anthropic", API_ID, base_url, auth);
+        spec.headers
+            .insert("anthropic-version".into(), "2023-06-01".into());
+        spec.cache_diagnosis_beta = Some("cache-diagnosis-2026-04-07".into());
+        spec.native_tool_search = true;
         Self::from_spec(spec)
     }
 
@@ -424,19 +398,8 @@ impl Provider for AnthropicProvider {
             )
             .await?;
 
-            let status = resp.status();
-            if !status.is_success() {
-                let retry_after_ms = parse_retry_after_ms(resp.headers());
-                let text = resp.text().await.unwrap_or_default();
-                if is_context_overflow(Some(status.as_u16()), &text) {
-                    return Err(CarnotError::ContextOverflow(text));
-                }
-                return Err(CarnotError::Provider {
-                    provider: self.spec.provider_id.clone(),
-                    message: format!("HTTP {status}: {text}"),
-                    retryable: is_retryable_status(status.as_u16()),
-                    retry_after_ms,
-                });
+            if !resp.status().is_success() {
+                return Err(http_error(&self.spec.provider_id, resp).await);
             }
 
             let rate_limits = parse_rate_limit_windows(resp.headers());
@@ -458,103 +421,20 @@ impl Provider for AnthropicProvider {
             };
 
             tokio::spawn(async move {
-                let mut stream = resp.bytes_stream();
-                let mut raw_buf: Vec<u8> = Vec::with_capacity(8192);
-                let mut state = SseParseState::default();
-
-                loop {
-                    let next_chunk = tokio::select! {
-                        () = cancel.cancelled() => {
-                            let _ = tx.send(StreamEvent::Error { message: "cancelled".into(), retryable: false }).await;
-                            return;
-                        }
-                        res = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next()) => res,
-                    };
-
-                    let Ok(chunk_opt) = next_chunk else {
-                        let _ = tx
-                            .send(StreamEvent::Error {
-                                message: "stream idle timeout (300s)".into(),
-                                retryable: true,
-                            })
-                            .await;
-                        return;
-                    };
-
-                    let Some(chunk) = chunk_opt else { break };
-                    let Ok(bytes) = chunk else {
-                        let _ = tx
-                            .send(StreamEvent::Error {
-                                message: "stream read error".into(),
-                                retryable: true,
-                            })
-                            .await;
-                        return;
-                    };
-
-                    raw_buf.extend_from_slice(&bytes);
-                    while let Some((end, delim_len)) = find_sse_frame_end(&raw_buf) {
-                        let frame_bytes: Vec<u8> = raw_buf.drain(..end + delim_len).collect();
-                        let frame_str = String::from_utf8_lossy(&frame_bytes[..end]);
-                        if let Some((err_msg, retryable)) = handle_sse_frame(
-                            &frame_str,
-                            &mut state,
-                            default_ttl,
-                            stream_hook.as_deref(),
-                            &declared_tools,
-                            &tx,
-                        )
-                        .await
-                        {
-                            let ev = if is_context_overflow(None, &err_msg) {
-                                StreamEvent::ContextOverflow(err_msg)
-                            } else {
-                                StreamEvent::Error {
-                                    message: err_msg,
-                                    retryable,
-                                }
-                            };
-                            let _ = tx.send(ev).await;
-                            return;
-                        }
-                    }
+                let mut sink = MessagesSink {
+                    state: SseParseState::default(),
+                    default_ttl,
+                    wire_hook: stream_hook,
+                    declared_tools,
+                };
+                if !drive_sse(resp, &cancel, &tx, SseUnit::Event, &mut sink).await {
+                    return;
                 }
-
-                // Flush any final SSE frame not terminated by trailing blank line on EOF
-                if !raw_buf.is_empty() {
-                    let tail = String::from_utf8_lossy(&raw_buf);
-                    if !tail.trim().is_empty()
-                        && let Some((err_msg, retryable)) = handle_sse_frame(
-                            &tail,
-                            &mut state,
-                            default_ttl,
-                            stream_hook.as_deref(),
-                            &declared_tools,
-                            &tx,
-                        )
-                        .await
-                    {
-                        let ev = if is_context_overflow(None, &err_msg) {
-                            StreamEvent::ContextOverflow(err_msg)
-                        } else {
-                            StreamEvent::Error {
-                                message: err_msg,
-                                retryable,
-                            }
-                        };
-                        let _ = tx.send(ev).await;
-                        return;
-                    }
-                }
+                let state = sink.state;
 
                 // EOF without `message_stop` is a truncated stream error, never a silent success.
                 if !state.saw_message_stop {
-                    let _ = tx
-                        .send(StreamEvent::Error {
-                            message: "stream terminated before message_stop".into(),
-                            retryable: true,
-                        })
-                        .await;
+                    send_error(&tx, "stream terminated before message_stop", true).await;
                     return;
                 }
 
@@ -567,26 +447,52 @@ impl Provider for AnthropicProvider {
                     }
                     g.insert(diag_session_id, mid);
                 }
-                state.usage.compute_cost(pricing);
                 let content: Vec<ContentBlock> = state
                     .blocks
                     .into_values()
                     .map(|b| b.finish(&origin))
                     .collect();
-                let _ = tx
-                    .send(StreamEvent::Done {
-                        message: Message {
-                            role: Role::Assistant,
-                            content,
-                        },
-                        usage: state.usage,
-                        stop_reason: state.stop_reason,
-                        rate_limits,
-                    })
-                    .await;
+                send_done(
+                    &tx,
+                    content,
+                    state.usage,
+                    pricing,
+                    state.stop_reason,
+                    rate_limits,
+                )
+                .await;
             });
 
             Ok(rx)
         })
+    }
+}
+
+/// Messages API events applied to the block builders of one response.
+struct MessagesSink {
+    state: SseParseState,
+    default_ttl: carnot_core::CacheTtl,
+    wire_hook: Option<Arc<dyn AnthropicWireHook>>,
+    declared_tools: Vec<String>,
+}
+
+impl SseSink for MessagesSink {
+    async fn on_data(&mut self, data: &str, tx: &mpsc::Sender<StreamEvent>) -> Flow {
+        let failure = handle_sse_data(
+            data,
+            &mut self.state,
+            self.default_ttl,
+            self.wire_hook.as_deref(),
+            &self.declared_tools,
+            tx,
+        )
+        .await;
+        match failure {
+            Some((message, retryable)) => {
+                send_provider_error(tx, message, retryable).await;
+                Flow::Abort
+            }
+            None => Flow::Continue,
+        }
     }
 }

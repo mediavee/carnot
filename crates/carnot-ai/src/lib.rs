@@ -17,6 +17,7 @@ pub mod openai;
 pub mod openai_responses;
 pub mod registry;
 pub mod retry;
+mod sse;
 pub mod subprocess;
 
 #[cfg(test)]
@@ -58,20 +59,7 @@ pub fn build_http_client_for_url(base_url: &str) -> reqwest::Client {
     {
         return client;
     }
-    if let Ok(client) = base().build() {
-        return client;
-    }
-    // Apple and Windows always have a system root store; minimal Linux images may not.
-    #[cfg(not(any(target_vendor = "apple", windows)))]
-    let base = || {
-        let certs: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-            .iter()
-            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
-            .collect();
-        base().tls_certs_only(certs)
-    };
-    base()
-        .build()
+    carnot_core::http::build_client(base)
         .expect("reqwest client with bundled webpki roots should always build")
 }
 
@@ -177,10 +165,7 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
     /// Used by `carnot-agent` to avoid cold-cache pruning while the provider's cache is still warm
     /// (e.g. `OpenAI` 24h extended retention in `Hybrid`/`Long` vs Anthropic 5m rolling tail in `Hybrid`).
     fn rolling_cache_ttl_ms(&self, _model: &str, ttl: CacheTtl) -> u64 {
-        match ttl {
-            CacheTtl::Long => 3_610_000,
-            CacheTtl::Short | CacheTtl::Hybrid => 310_000,
-        }
+        carnot_core::default_rolling_cache_ttl_ms(ttl)
     }
 
     /// Session-scoped variant of [`Self::rolling_cache_ttl_ms`] so failover wrappers can report

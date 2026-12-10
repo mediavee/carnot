@@ -16,31 +16,27 @@
 //! - Cloud Code envelope (`{ model, project, requestType, userAgent, requestId, request }`),
 //!   `chunk.response` unwrapping, Gemini schema sanitizer, and `fallback_base_urls` failover on 403/404.
 
-use crate::anthropic::find_sse_frame_end;
 use crate::catalog::ResolvedProviderSpec;
-use crate::compat::{
-    can_replay_origin, is_context_overflow, is_retryable_status, parse_retry_after_ms,
-    sanitize_gemini_schema,
-};
+use crate::compat::{can_replay_origin, is_retryable_status, sanitize_gemini_schema};
 use crate::registry::ApiAdapter;
+use crate::sse::{
+    Flow, HTTP_HEADERS_TIMEOUT, SseSink, SseUnit, drive_sse, http_error, send_done, send_error,
+    send_provider_error,
+};
 use crate::{BoxFuture, Provider, ProviderRequest, StreamEvent};
 use carnot_core::{
-    CarnotError, ContentBlock, ContentOrigin, Message, ProviderWebCapabilities, ReasoningEffort,
-    Result, Role, StopReason, ToolResultBlock, Usage,
+    CarnotError, ContentBlock, ContentOrigin, ProviderWebCapabilities, ReasoningEffort, Result,
+    Role, StopReason, ToolResultBlock, Usage,
 };
-use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const API_GENERATIVE: &str = "google-generative";
 const API_CLOUDCODE: &str = "google-cloudcode";
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-const HTTP_HEADERS_TIMEOUT: Duration = Duration::from_secs(300);
 const SKIP_THOUGHT_SIG_SENTINEL: &str = "skip_thought_signature_validator";
 
 static SYNTHETIC_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -494,34 +490,23 @@ impl Provider for GoogleProvider {
                     resp_opt = Some(send_res);
                     break;
                 }
-                let retry_after_ms = parse_retry_after_ms(send_res.headers());
-                let text = send_res.text().await.unwrap_or_default();
-                if is_context_overflow(Some(status.as_u16()), &text) {
-                    return Err(CarnotError::ContextOverflow(text));
-                }
+                let mut err = http_error(&self.spec.provider_id, send_res).await;
 
                 // Fallback to next configured endpoint (e.g. daily -> prod) on 403 / 404!
-                if matches!(status.as_u16(), 403 | 404) && idx + 1 < urls.len() {
+                if matches!(status.as_u16(), 403 | 404)
+                    && idx + 1 < urls.len()
+                    && let CarnotError::Provider { retryable, .. } = &mut err
+                {
                     tracing::warn!(
                         provider = %self.spec.provider_id,
                         status = status.as_u16(),
                         "endpoint returned 403/404; trying fallback_base_urls"
                     );
-                    last_err = Some(CarnotError::Provider {
-                        provider: self.spec.provider_id.clone(),
-                        message: format!("HTTP {status}: {text}"),
-                        retryable: false,
-                        retry_after_ms,
-                    });
+                    *retryable = false;
+                    last_err = Some(err);
                     continue;
                 }
-
-                return Err(CarnotError::Provider {
-                    provider: self.spec.provider_id.clone(),
-                    message: format!("HTTP {status}: {text}"),
-                    retryable: is_retryable_status(status.as_u16()),
-                    retry_after_ms,
-                });
+                return Err(err);
             }
 
             let Some(resp) = resp_opt else {
@@ -535,299 +520,21 @@ impl Provider for GoogleProvider {
 
             let (tx, rx) = mpsc::channel(64);
             let pricing = self.spec.effective_pricing(&request.model);
-            let origin = ContentOrigin::new(self.api_id(), &self.spec.provider_id, &request.model);
-            let unwrap_envelope = self.cloudcode_envelope;
+            let origin = Some(ContentOrigin::new(
+                self.api_id(),
+                &self.spec.provider_id,
+                &request.model,
+            ));
+            let mut sink = GeminiSink {
+                unwrap_envelope: self.cloudcode_envelope,
+                origin,
+                ..GeminiSink::default()
+            };
 
             tokio::spawn(async move {
-                let mut stream = resp.bytes_stream();
-                let mut raw_buf: Vec<u8> = Vec::with_capacity(8192);
-                let mut text_acc = String::new();
-                let mut thinking_acc = String::new();
-                let mut thinking_sig: Option<String> = None;
-                let mut tool_blocks: Vec<ContentBlock> = Vec::new();
-                let mut grounding_sources: Vec<(String, String)> = Vec::new();
-                let mut usage = Usage::default();
-                let mut stop_reason = StopReason::EndTurn;
-                let mut saw_any_candidate = false;
-                let mut stream_eof = false;
-
-                loop {
-                    if stream_eof {
-                        break;
-                    }
-                    let next_chunk = tokio::select! {
-                        () = cancel.cancelled() => {
-                            let _ = tx.send(StreamEvent::Error { message: "cancelled".into(), retryable: false }).await;
-                            return;
-                        }
-                        res = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next()) => res,
-                    };
-
-                    let Ok(chunk_opt) = next_chunk else {
-                        let _ = tx
-                            .send(StreamEvent::Error {
-                                message: "stream idle timeout (300s)".into(),
-                                retryable: true,
-                            })
-                            .await;
-                        return;
-                    };
-                    match chunk_opt {
-                        Some(Ok(bytes)) => raw_buf.extend_from_slice(&bytes),
-                        Some(Err(_)) => {
-                            let _ = tx
-                                .send(StreamEvent::Error {
-                                    message: "stream read error".into(),
-                                    retryable: true,
-                                })
-                                .await;
-                            return;
-                        }
-                        None => {
-                            stream_eof = true;
-                            if raw_buf.is_empty() {
-                                break;
-                            }
-                            raw_buf.extend_from_slice(b"\n\n");
-                        }
-                    }
-
-                    while let Some((end, delim_len)) = find_sse_frame_end(&raw_buf) {
-                        let frame_bytes: Vec<u8> = raw_buf.drain(..end + delim_len).collect();
-                        let frame_str = String::from_utf8_lossy(&frame_bytes[..end]);
-                        let mut data_parts: Vec<&str> = Vec::new();
-                        for line in frame_str.lines() {
-                            let line = line.trim_end_matches('\r');
-                            if let Some(rest) = line.strip_prefix("data:") {
-                                data_parts.push(rest.strip_prefix(' ').unwrap_or(rest));
-                            }
-                        }
-                        if data_parts.is_empty() {
-                            continue;
-                        }
-                        let joined = data_parts.join("\n");
-                        let Ok(raw_v) = serde_json::from_str::<Value>(&joined) else {
-                            continue;
-                        };
-                        if let Some(err) = raw_v.get("error") {
-                            let err_str = err.to_string();
-                            if is_context_overflow(None, &err_str) {
-                                let _ = tx.send(StreamEvent::ContextOverflow(err_str)).await;
-                                return;
-                            }
-                            let code = err.get("code").and_then(Value::as_u64).unwrap_or(500);
-                            let retryable = is_retryable_status(code as u16);
-                            let _ = tx
-                                .send(StreamEvent::Error {
-                                    message: err_str,
-                                    retryable,
-                                })
-                                .await;
-                            return;
-                        }
-                        let v = if unwrap_envelope {
-                            raw_v.get("response").unwrap_or(&raw_v)
-                        } else {
-                            &raw_v
-                        };
-
-                        if let Some(um) = v.get("usageMetadata") {
-                            let prompt_tok = um
-                                .get("promptTokenCount")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0);
-                            let cached_tok = um
-                                .get("cachedContentTokenCount")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0);
-                            let cand_tok = um
-                                .get("candidatesTokenCount")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0);
-                            let thought_tok = um
-                                .get("thoughtsTokenCount")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0);
-                            usage.cache_read_tokens = cached_tok;
-                            usage.input_tokens = prompt_tok.saturating_sub(cached_tok);
-                            usage.output_tokens = cand_tok.saturating_add(thought_tok);
-                            usage.reasoning_tokens = thought_tok;
-                        }
-
-                        if let Some(cand) = v.pointer("/candidates/0") {
-                            saw_any_candidate = true;
-                            if let Some(fr) = cand.get("finishReason").and_then(Value::as_str) {
-                                if fr == "MALFORMED_FUNCTION_CALL" {
-                                    let _ = tx
-                                        .send(StreamEvent::Error {
-                                            message: "provider returned MALFORMED_FUNCTION_CALL"
-                                                .into(),
-                                            retryable: true,
-                                        })
-                                        .await;
-                                    return;
-                                }
-                                stop_reason = match fr {
-                                    "MAX_TOKENS" => StopReason::MaxTokens,
-                                    "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT"
-                                    | "BLOCKLIST" => StopReason::Refusal,
-                                    _ => StopReason::EndTurn,
-                                };
-                            }
-                            if let Some(chunks) = cand
-                                .pointer("/groundingMetadata/groundingChunks")
-                                .and_then(Value::as_array)
-                            {
-                                for chunk in chunks {
-                                    if grounding_sources.len() >= 10 {
-                                        break;
-                                    }
-                                    if let Some(uri) =
-                                        chunk.pointer("/web/uri").and_then(Value::as_str)
-                                        && !uri.is_empty()
-                                        && !grounding_sources.iter().any(|(_, u)| u == uri)
-                                    {
-                                        let title = chunk
-                                            .pointer("/web/title")
-                                            .and_then(Value::as_str)
-                                            .filter(|t| !t.trim().is_empty())
-                                            .unwrap_or(uri);
-                                        grounding_sources
-                                            .push((title.to_string(), uri.to_string()));
-                                    }
-                                }
-                            }
-                            if let Some(parts) =
-                                cand.pointer("/content/parts").and_then(Value::as_array)
-                            {
-                                for part in parts {
-                                    let is_thought =
-                                        part.get("thought").and_then(Value::as_bool) == Some(true);
-                                    let part_sig = part
-                                        .get("thoughtSignature")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_string);
-
-                                    if let Some(fc) = part.get("functionCall") {
-                                        let name = fc
-                                            .get("name")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("")
-                                            .to_string();
-                                        let id = fc
-                                            .get("id")
-                                            .and_then(Value::as_str)
-                                            .filter(|s| !s.is_empty())
-                                            .map_or_else(
-                                                || {
-                                                    let seq = SYNTHETIC_CALL_SEQ
-                                                        .fetch_add(1, Ordering::Relaxed);
-                                                    format!("call_{name}_{seq}")
-                                                },
-                                                str::to_string,
-                                            );
-                                        let input =
-                                            fc.get("args").cloned().unwrap_or_else(|| json!({}));
-                                        let provider_meta =
-                                            part_sig.map(|sig| json!({ "thoughtSignature": sig }));
-                                        let _ = tx
-                                            .send(StreamEvent::ToolCallReady {
-                                                id: id.clone(),
-                                                name: name.clone(),
-                                                input: input.clone(),
-                                                invalid_json: None,
-                                            })
-                                            .await;
-                                        tool_blocks.push(ContentBlock::ToolUse {
-                                            id,
-                                            name,
-                                            input,
-                                            invalid_json: None,
-                                            provider_meta,
-                                            origin: Some(origin.clone()),
-                                        });
-                                    } else if let Some(txt) =
-                                        part.get("text").and_then(Value::as_str)
-                                    {
-                                        if is_thought {
-                                            thinking_acc.push_str(txt);
-                                            if let Some(sig) = part_sig {
-                                                thinking_sig = Some(sig);
-                                            }
-                                            let _ = tx
-                                                .send(StreamEvent::ThinkingDelta(txt.to_string()))
-                                                .await;
-                                        } else {
-                                            text_acc.push_str(txt);
-                                            // Gemini 3 attaches thoughtSignature to the final text part on non-tool turns
-                                            if let Some(sig) = part_sig {
-                                                thinking_sig = Some(sig);
-                                            }
-                                            let _ = tx
-                                                .send(StreamEvent::TextDelta(txt.to_string()))
-                                                .await;
-                                        }
-                                    } else if is_thought && let Some(sig) = part_sig {
-                                        thinking_sig = Some(sig);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if drive_sse(resp, &cancel, &tx, SseUnit::Event, &mut sink).await {
+                    sink.finish(&tx, pricing).await;
                 }
-
-                if !saw_any_candidate {
-                    let _ = tx
-                        .send(StreamEvent::Error {
-                            message: "stream ended without any candidate response".into(),
-                            retryable: true,
-                        })
-                        .await;
-                    return;
-                }
-
-                let missing_sources: Vec<&(String, String)> = grounding_sources
-                    .iter()
-                    .filter(|(_, uri)| !text_acc.contains(uri.as_str()))
-                    .collect();
-                if !missing_sources.is_empty() && tool_blocks.is_empty() {
-                    use std::fmt::Write as _;
-                    let mut footer = String::from("\n\nSources:\n");
-                    for (title, uri) in missing_sources {
-                        let _ = writeln!(footer, "- [{title}]({uri})");
-                    }
-                    text_acc.push_str(&footer);
-                    let _ = tx.send(StreamEvent::TextDelta(footer)).await;
-                }
-
-                let mut blocks: Vec<ContentBlock> = Vec::new();
-                if !thinking_acc.is_empty() || thinking_sig.is_some() {
-                    blocks.push(ContentBlock::Thinking {
-                        thinking: thinking_acc,
-                        signature: thinking_sig,
-                        origin: Some(origin.clone()),
-                    });
-                }
-                if !text_acc.is_empty() {
-                    blocks.push(ContentBlock::Text { text: text_acc });
-                }
-                if !tool_blocks.is_empty() && stop_reason == StopReason::EndTurn {
-                    stop_reason = StopReason::ToolUse;
-                }
-                blocks.extend(tool_blocks);
-
-                usage.compute_cost(pricing);
-                let _ = tx
-                    .send(StreamEvent::Done {
-                        message: Message {
-                            role: Role::Assistant,
-                            content: blocks,
-                        },
-                        usage,
-                        stop_reason,
-                        rate_limits: Vec::new(),
-                    })
-                    .await;
             });
 
             Ok(rx)
@@ -835,11 +542,214 @@ impl Provider for GoogleProvider {
     }
 }
 
+/// `streamGenerateContent` chunks accumulated into one assistant message.
+#[derive(Default)]
+struct GeminiSink {
+    /// Cloud Code wraps each chunk in `{ "response": … }`.
+    unwrap_envelope: bool,
+    origin: Option<ContentOrigin>,
+    text: String,
+    thinking: String,
+    thinking_sig: Option<String>,
+    tool_blocks: Vec<ContentBlock>,
+    /// `(title, uri)` of the grounding sources cited so far, capped at 10.
+    grounding_sources: Vec<(String, String)>,
+    usage: Usage,
+    stop_reason: StopReason,
+    saw_any_candidate: bool,
+}
+
+impl GeminiSink {
+    fn on_usage(&mut self, um: &Value) {
+        let count = |key: &str| um.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let cached = count("cachedContentTokenCount");
+        let thoughts = count("thoughtsTokenCount");
+        self.usage.cache_read_tokens = cached;
+        self.usage.input_tokens = count("promptTokenCount").saturating_sub(cached);
+        self.usage.output_tokens = count("candidatesTokenCount").saturating_add(thoughts);
+        self.usage.reasoning_tokens = thoughts;
+    }
+
+    fn on_grounding_chunks(&mut self, chunks: &[Value]) {
+        for chunk in chunks {
+            if self.grounding_sources.len() >= 10 {
+                break;
+            }
+            if let Some(uri) = chunk.pointer("/web/uri").and_then(Value::as_str)
+                && !uri.is_empty()
+                && !self.grounding_sources.iter().any(|(_, u)| u == uri)
+            {
+                let title = chunk
+                    .pointer("/web/title")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or(uri);
+                self.grounding_sources
+                    .push((title.to_string(), uri.to_string()));
+            }
+        }
+    }
+
+    async fn on_part(&mut self, part: &Value, tx: &mpsc::Sender<StreamEvent>) {
+        let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+        let part_sig = part
+            .get("thoughtSignature")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        if let Some(fc) = part.get("functionCall") {
+            let name = fc
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let id = fc
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || {
+                        let seq = SYNTHETIC_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+                        format!("call_{name}_{seq}")
+                    },
+                    str::to_string,
+                );
+            let input = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+            let _ = tx
+                .send(StreamEvent::ToolCallReady {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                    invalid_json: None,
+                })
+                .await;
+            self.tool_blocks.push(ContentBlock::ToolUse {
+                id,
+                name,
+                input,
+                invalid_json: None,
+                provider_meta: part_sig.map(|sig| json!({ "thoughtSignature": sig })),
+                origin: self.origin.clone(),
+            });
+        } else if let Some(txt) = part.get("text").and_then(Value::as_str) {
+            // Gemini 3 attaches thoughtSignature to the final text part on non-tool turns
+            if let Some(sig) = part_sig {
+                self.thinking_sig = Some(sig);
+            }
+            if is_thought {
+                self.thinking.push_str(txt);
+                let _ = tx.send(StreamEvent::ThinkingDelta(txt.to_string())).await;
+            } else {
+                self.text.push_str(txt);
+                let _ = tx.send(StreamEvent::TextDelta(txt.to_string())).await;
+            }
+        } else if is_thought && let Some(sig) = part_sig {
+            self.thinking_sig = Some(sig);
+        }
+    }
+
+    async fn finish(mut self, tx: &mpsc::Sender<StreamEvent>, pricing: carnot_core::ModelPricing) {
+        if !self.saw_any_candidate {
+            send_error(tx, "stream ended without any candidate response", true).await;
+            return;
+        }
+
+        let missing_sources: Vec<&(String, String)> = self
+            .grounding_sources
+            .iter()
+            .filter(|(_, uri)| !self.text.contains(uri.as_str()))
+            .collect();
+        if !missing_sources.is_empty() && self.tool_blocks.is_empty() {
+            use std::fmt::Write as _;
+            let mut footer = String::from("\n\nSources:\n");
+            for (title, uri) in missing_sources {
+                let _ = writeln!(footer, "- [{title}]({uri})");
+            }
+            self.text.push_str(&footer);
+            let _ = tx.send(StreamEvent::TextDelta(footer)).await;
+        }
+
+        let mut blocks: Vec<ContentBlock> = Vec::new();
+        if !self.thinking.is_empty() || self.thinking_sig.is_some() {
+            blocks.push(ContentBlock::Thinking {
+                thinking: self.thinking,
+                signature: self.thinking_sig,
+                origin: self.origin,
+            });
+        }
+        if !self.text.is_empty() {
+            blocks.push(ContentBlock::Text { text: self.text });
+        }
+        if !self.tool_blocks.is_empty() && self.stop_reason == StopReason::EndTurn {
+            self.stop_reason = StopReason::ToolUse;
+        }
+        blocks.extend(self.tool_blocks);
+        send_done(
+            tx,
+            blocks,
+            self.usage,
+            pricing,
+            self.stop_reason,
+            Vec::new(),
+        )
+        .await;
+    }
+}
+
+impl SseSink for GeminiSink {
+    async fn on_data(&mut self, data: &str, tx: &mpsc::Sender<StreamEvent>) -> Flow {
+        let Ok(raw_v) = serde_json::from_str::<Value>(data) else {
+            return Flow::Continue;
+        };
+        if let Some(err) = raw_v.get("error") {
+            let code = err.get("code").and_then(Value::as_u64).unwrap_or(500);
+            send_provider_error(tx, err.to_string(), is_retryable_status(code as u16)).await;
+            return Flow::Abort;
+        }
+        let v = if self.unwrap_envelope {
+            raw_v.get("response").unwrap_or(&raw_v)
+        } else {
+            &raw_v
+        };
+
+        if let Some(um) = v.get("usageMetadata") {
+            self.on_usage(um);
+        }
+        let Some(cand) = v.pointer("/candidates/0") else {
+            return Flow::Continue;
+        };
+        self.saw_any_candidate = true;
+        if let Some(fr) = cand.get("finishReason").and_then(Value::as_str) {
+            if fr == "MALFORMED_FUNCTION_CALL" {
+                send_error(tx, "provider returned MALFORMED_FUNCTION_CALL", true).await;
+                return Flow::Abort;
+            }
+            self.stop_reason = match fr {
+                "MAX_TOKENS" => StopReason::MaxTokens,
+                "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" => StopReason::Refusal,
+                _ => StopReason::EndTurn,
+            };
+        }
+        if let Some(chunks) = cand
+            .pointer("/groundingMetadata/groundingChunks")
+            .and_then(Value::as_array)
+        {
+            self.on_grounding_chunks(chunks);
+        }
+        if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
+            for part in parts {
+                self.on_part(part, tx).await;
+            }
+        }
+        Flow::Continue
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::catalog::{CompatFlags, ResolvedAuth, UsageMap};
-    use carnot_core::CacheTtl;
+    use carnot_core::{CacheTtl, Message};
     use std::collections::BTreeMap;
 
     fn make_spec(base_url: &str) -> ResolvedProviderSpec {

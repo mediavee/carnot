@@ -25,13 +25,9 @@ pub(crate) async fn build_agent_with_mcp(
     build_agent_full(cli, cwd, extra_mcp, Vec::new(), None).await
 }
 
-pub(crate) async fn build_agent_full(
-    cli: &Cli,
-    cwd: PathBuf,
-    extra_mcp: BTreeMap<String, McpServerConfig>,
-    extra_modules: Vec<Arc<dyn carnot::Module>>,
-    system_prompt_append: Option<String>,
-) -> carnot::Result<(Arc<carnot::Agent>, Arc<McpManager>)> {
+/// The builder settings every agent takes from the command line: provider and model routing,
+/// effort, cache retention, the static prompt, tool filters, trust flags, sandbox and recording.
+fn base_builder(cli: &Cli, cwd: PathBuf) -> carnot::Result<CarnotBuilder> {
     let raw_ttl = cli.effective_cache_ttl();
     let ttl = CacheTtl::parse(raw_ttl).ok_or_else(|| {
         std::io::Error::new(
@@ -41,18 +37,14 @@ pub(crate) async fn build_agent_full(
     })?;
     let reg_opt = cli.load_provider_registry().ok();
     let default_provider = cli.resolved_provider(reg_opt.as_ref());
-    let (effective_provider, effective_model) = if let Some(ref m) = cli.model {
-        if let Some(ref reg) = reg_opt {
-            if let Some((prov, mid)) = reg.resolve_model_spec(m, cli.provider.as_deref()) {
-                (prov, Some(mid))
-            } else {
-                (default_provider, Some(m.clone()))
-            }
-        } else {
-            (default_provider, Some(m.clone()))
-        }
-    } else {
-        (default_provider, None)
+    let routed = cli.model.as_ref().and_then(|m| {
+        reg_opt
+            .as_ref()?
+            .resolve_model_spec(m, cli.provider.as_deref())
+    });
+    let (effective_provider, effective_model) = match routed {
+        Some((provider, model)) => (provider, Some(model)),
+        None => (default_provider, cli.model.clone()),
     };
 
     let sys_override = if let Some(ref spf) = cli.system_prompt_file {
@@ -61,30 +53,19 @@ pub(crate) async fn build_agent_full(
         cli.system_prompt.clone()
     };
 
-    let interactive_surface = matches!(cli.mode, Mode::Acp | Mode::Rpc)
-        || matches!(cli.command, Some(Commands::Serve { .. }))
-        || (cli.prompt.is_none()
-            && cli.prompt_file.is_none()
-            && cli.images.is_empty()
-            && cli.command.is_none()
-            && std::io::stdin().is_terminal());
-    let mut b = CarnotBuilder::new(cwd.clone())
+    let mut b = CarnotBuilder::new(cwd)
         .profile(cli.effective_profile().into())
         .model_opt(effective_model)
-        .effort(cli.effective_effort().into())
+        .effort(cli.effective_effort())
         .provider_name(effective_provider)
         .cache_ttl(ttl)
         .persist_session(!cli.no_session)
         .system_prompt_override(sys_override)
-        .system_prompt_append(system_prompt_append)
         .exclude_tools(cli.exclude_tools.clone())
         .shell_only(cli.shell_only)
         .load_context_files(!cli.no_context_files)
         .load_skills(!cli.no_skills)
         .disable_mcp(cli.no_mcp)
-        .autonomous_gates(cli.gates.clone())
-        .policy_guard(cli.policy_guard)
-        .ask_user(interactive_surface)
         .trust_workspace_mcp(cli.trust_workspace_mcp)
         .trust_workspace_extensions(cli.trust_workspace_extensions);
     if let Some(reg) = reg_opt {
@@ -94,6 +75,48 @@ pub(crate) async fn build_agent_full(
         if cli.claude_code_credentials {
             b = b.claude_code_credentials(true);
         }
+    }
+    if cli.no_sandbox {
+        b = b
+            .sandbox(false)
+            .extra_writable_roots(vec![PathBuf::from("/")]);
+    }
+    if cli.allow_network {
+        b = b.sandbox_network(true);
+    }
+    if cli.deny_env_files {
+        b = b.deny_env_files(true);
+    }
+    for pat in &cli.deny_workspace_paths {
+        b = b.deny_workspace_path(pat.clone());
+    }
+    if let Some(ref rec_path) = cli.record {
+        b = b.record_cassette(rec_path.clone());
+    }
+    Ok(b)
+}
+
+pub(crate) async fn build_agent_full(
+    cli: &Cli,
+    cwd: PathBuf,
+    extra_mcp: BTreeMap<String, McpServerConfig>,
+    extra_modules: Vec<Arc<dyn carnot::Module>>,
+    system_prompt_append: Option<String>,
+) -> carnot::Result<(Arc<carnot::Agent>, Arc<McpManager>)> {
+    let interactive_surface = matches!(cli.mode, Mode::Acp | Mode::Rpc)
+        || matches!(cli.command, Some(Commands::Serve { .. }))
+        || (cli.prompt.is_none()
+            && cli.prompt_file.is_none()
+            && cli.images.is_empty()
+            && cli.command.is_none()
+            && std::io::stdin().is_terminal());
+    let mut b = base_builder(cli, cwd.clone())?
+        .system_prompt_append(system_prompt_append)
+        .autonomous_gates(cli.gates.clone())
+        .policy_guard(cli.policy_guard)
+        .ask_user(interactive_surface);
+    if let Some(ref sd) = cli.session_dir {
+        b = b.session_dir(sd.clone());
     }
     if let Some(ref sd) = cli.session_dir {
         b = b.session_dir(sd.clone());
@@ -255,29 +278,12 @@ pub(crate) async fn build_agent_full(
         })?;
         b = b.resume_session(latest).fork_session(cli.fork);
     }
-    if cli.no_sandbox {
-        b = b
-            .sandbox(false)
-            .extra_writable_roots(vec![PathBuf::from("/")]);
-    }
-    if cli.allow_network {
-        b = b.sandbox_network(true);
-    }
-    if cli.deny_env_files {
-        b = b.deny_env_files(true);
-    }
-    for pat in &cli.deny_workspace_paths {
-        b = b.deny_workspace_path(pat.clone());
-    }
     if let Some(ref proxy_url) = cli.egress_proxy {
         b = b.egress_proxy(carnot::EgressProxyConfig {
             proxy_url: proxy_url.clone(),
             ca_cert_path: cli.egress_proxy_ca_cert.clone(),
             no_proxy: cli.egress_no_proxy.clone(),
         });
-    }
-    if let Some(ref rec_path) = cli.record {
-        b = b.record_cassette(rec_path.clone());
     }
     b.build_async().await
 }
@@ -323,75 +329,10 @@ async fn build_agent_with_replay_handle(
     cwd: PathBuf,
     handle: carnot::ReplayHandle,
 ) -> carnot::Result<(Arc<carnot::Agent>, Arc<McpManager>)> {
-    let raw_ttl = cli.effective_cache_ttl();
-    let ttl = CacheTtl::parse(raw_ttl).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("invalid --cache-ttl `{raw_ttl}` (expected short|hybrid|long, or 5m|1h|24h)"),
-        )
-    })?;
-    let reg_opt = cli.load_provider_registry().ok();
-    let default_provider = cli.resolved_provider(reg_opt.as_ref());
-    let (effective_provider, effective_model) = if let Some(ref m) = cli.model {
-        if let Some(ref reg) = reg_opt {
-            if let Some((prov, mid)) = reg.resolve_model_spec(m, cli.provider.as_deref()) {
-                (prov, Some(mid))
-            } else {
-                (default_provider, Some(m.clone()))
-            }
-        } else {
-            (default_provider, Some(m.clone()))
-        }
-    } else {
-        (default_provider, None)
-    };
-    let sys_override = if let Some(ref spf) = cli.system_prompt_file {
-        Some(std::fs::read_to_string(spf)?)
-    } else {
-        cli.system_prompt.clone()
-    };
-    let mut b = CarnotBuilder::new(cwd)
-        .profile(cli.effective_profile().into())
-        .model_opt(effective_model)
-        .effort(cli.effective_effort().into())
-        .provider_name(effective_provider)
-        .cache_ttl(ttl)
-        .persist_session(!cli.no_session)
-        .system_prompt_override(sys_override)
-        .exclude_tools(cli.exclude_tools.clone())
-        .shell_only(cli.shell_only)
-        .load_context_files(!cli.no_context_files)
-        .load_skills(!cli.no_skills)
-        .disable_mcp(cli.no_mcp)
-        .trust_workspace_mcp(cli.trust_workspace_mcp)
-        .trust_workspace_extensions(cli.trust_workspace_extensions)
-        .replay_handle(handle);
-    if let Some(reg) = reg_opt {
-        b = b.provider_registry(reg);
-    } else {
-        #[cfg(feature = "ext-claude-sub")]
-        if cli.claude_code_credentials {
-            b = b.claude_code_credentials(true);
-        }
-    }
-    if cli.no_sandbox {
-        b = b
-            .sandbox(false)
-            .extra_writable_roots(vec![PathBuf::from("/")]);
-    }
-    if cli.allow_network {
-        b = b.sandbox_network(true);
-    }
-    if cli.deny_env_files {
-        b = b.deny_env_files(true);
-    }
-    for pat in &cli.deny_workspace_paths {
-        b = b.deny_workspace_path(pat.clone());
-    }
-    if let Some(ref rec_path) = cli.record {
-        b = b.record_cassette(rec_path.clone());
-    }
-    b.build_async().await
+    base_builder(cli, cwd)?
+        .replay_handle(handle)
+        .build_async()
+        .await
 }
 
 /// Resolves a one-shot prompt from `--prompt-file`, `-p`, and/or piped `stdin`.
@@ -434,33 +375,6 @@ pub(crate) fn resolve_one_shot_prompt(
 
 const MAX_CLI_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
-pub(crate) fn detect_image_mime(path: &std::path::Path, bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Some("image/png");
-    }
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some("image/jpeg");
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some("image/gif");
-    }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some("image/webp");
-    }
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("png") => Some("image/png"),
-        Some("jpg" | "jpeg") => Some("image/jpeg"),
-        Some("gif") => Some("image/gif"),
-        Some("webp") => Some("image/webp"),
-        _ => None,
-    }
-}
-
 pub(crate) fn load_image_blocks(paths: &[PathBuf]) -> Result<Vec<ContentBlock>, String> {
     let mut out = Vec::with_capacity(paths.len());
     for p in paths {
@@ -475,7 +389,7 @@ pub(crate) fn load_image_blocks(paths: &[PathBuf]) -> Result<Vec<ContentBlock>, 
         }
         let bytes =
             std::fs::read(p).map_err(|e| format!("cannot read image `{}`: {e}", p.display()))?;
-        let media_type = detect_image_mime(p, &bytes).ok_or_else(|| {
+        let media_type = carnot::fsutil::image_mime_for_path(p, &bytes).ok_or_else(|| {
             format!(
                 "unsupported image format `{}` (expected png, jpeg, webp, or gif)",
                 p.display()

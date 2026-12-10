@@ -1,11 +1,10 @@
 //! Ratatui layout, cached transcript rendering, tool cards, modals, composer, and status bar.
 
 use crate::editor;
-use crate::format::{
-    clip_one_line, count_diff_stats, fmt_duration_ms, fmt_tokens, render_diff_preview,
-};
+use crate::format::{count_diff_stats, fmt_duration_ms, render_diff_preview};
 use crate::markdown::{display_width, render_markdown, truncate_display, wrap_spans};
 use crate::state::{NoticeKind, SPINNER, SlashSpec, ToolStatus, TranscriptItem, TuiApp};
+use carnot::display::{clip_one_line, fmt_tokens};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};

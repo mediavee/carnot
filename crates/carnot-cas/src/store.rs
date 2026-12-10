@@ -1,13 +1,15 @@
+use carnot_core::fsutil::{Durability, FileMode, atomic_write};
 use carnot_core::{CarnotError, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// How long a spilled blob is kept. Blobs are raw tool output that may hold secrets, and a
+/// session only reads back what it spilled recently.
+pub const CAS_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// Metadata for an immutable text blob stored under `.carnot/h/<blake3>.log`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,8 +83,8 @@ impl CasStore {
         let computed = if local_ok {
             ensure_git_exclude(&self.workspace_root);
             if already_existed {
-                // Lazy one-shot hygiene: prune CAS blobs older than 7 days so `.carnot/h/` never grows unbounded.
-                let _ = gc_dir_older_than(&local_root, Duration::from_secs(7 * 24 * 3600));
+                // Lazy one-shot hygiene so `.carnot/h/` never grows unbounded.
+                let _ = gc_dir_older_than(&local_root, CAS_RETENTION);
             }
             CasLocation {
                 root: local_root,
@@ -93,7 +95,7 @@ impl CasStore {
             let fb_existed = fallback_root.is_dir();
             fs::create_dir_all(&fallback_root)?;
             if fb_existed {
-                let _ = gc_dir_older_than(&fallback_root, Duration::from_secs(7 * 24 * 3600));
+                let _ = gc_dir_older_than(&fallback_root, CAS_RETENTION);
             }
             let display_prefix = fallback_root.to_string_lossy().to_string();
             CasLocation {
@@ -144,22 +146,10 @@ impl CasStore {
             });
         }
 
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = loc.root.join(format!(
-            ".{hash}.{}.{}.{seq}.tmp",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
         // No fsync: a blob lost on power failure fails verification on read and is rewritten on the
         // next put, so a disk barrier per spill buys nothing. The rename also atomically replaces
         // a corrupt blob without a window where readers see no file.
-        fs::write(&tmp, bytes)?;
-        if let Err(e) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
+        atomic_write(&path, bytes, FileMode::PreserveExisting, Durability::None)?;
 
         Ok(CasHandle {
             hash,
@@ -203,18 +193,27 @@ impl CasStore {
     }
 
     /// Removes handle blobs older than `max_age` (hygiene for logs that may contain secrets).
+    /// A store that has not spilled yet is not created: its workspace directory and its temp
+    /// fallback are pruned where they already exist.
     pub fn gc_older_than(&self, max_age: Duration) -> Result<usize> {
-        let dir = if let Some(loc) = self.location.get() {
-            loc.root.clone()
-        } else {
-            let local = self.workspace_root.join(".carnot").join("h");
-            if local.is_dir() {
-                local
-            } else {
-                return Ok(0);
-            }
+        let dirs = match self.location.get() {
+            Some(loc) => vec![loc.root.clone()],
+            None => vec![
+                self.workspace_root.join(".carnot").join("h"),
+                Self::fallback_root(&self.workspace_root),
+            ],
         };
-        gc_dir_older_than(&dir, max_age)
+        let mut removed = 0;
+        for dir in dirs.iter().filter(|d| d.is_dir()) {
+            removed += gc_dir_older_than(dir, max_age)?;
+        }
+        Ok(removed)
+    }
+
+    /// Removes the blobs that outlived [`CAS_RETENTION`]: the maintenance pass a session runs
+    /// at start, since one that never spills would otherwise never prune.
+    pub fn gc_expired(&self) -> Result<usize> {
+        self.gc_older_than(CAS_RETENTION)
     }
 
     pub fn workspace_root(&self) -> &Path {
@@ -413,6 +412,39 @@ mod tests {
     }
 
     #[test]
+    fn gc_expired_prunes_only_blobs_past_retention_and_never_creates_the_store() {
+        let dir = std::env::temp_dir().join(format!("carnot-cas-gc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let age = |path: &Path, by: Duration| {
+            open_for_mtime_refresh(path)
+                .and_then(|f| f.set_modified(SystemTime::now() - by))
+                .expect("age blob");
+        };
+
+        let store = CasStore::open(&dir).expect("open cas");
+        assert_eq!(store.gc_expired().expect("gc on a clean workspace"), 0);
+        assert!(
+            !dir.join(".carnot").exists(),
+            "gc must not create the store"
+        );
+
+        let stale = store.put_text("token=old-secret\n").expect("put stale");
+        let recent = store.put_text("recent output\n").expect("put recent");
+        age(&stale.path, CAS_RETENTION + Duration::from_secs(3600));
+        age(&recent.path, CAS_RETENTION / 2);
+        assert_eq!(store.gc_expired().expect("gc"), 1);
+        assert!(!stale.path.exists(), "a blob past retention is removed");
+        assert!(recent.path.is_file(), "a blob inside retention is kept");
+
+        // A later session that never spills still prunes what it finds on disk.
+        age(&recent.path, CAS_RETENTION + Duration::from_secs(3600));
+        let idle_session = CasStore::open(&dir).expect("reopen cas");
+        assert_eq!(idle_session.gc_expired().expect("gc without a spill"), 1);
+        assert!(!recent.path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn open_is_lazy_and_does_not_pollute_clean_workspace() {
         let dir = std::env::temp_dir().join(format!("carnot-cas-lazy-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("mkdir");
@@ -458,6 +490,6 @@ mod tests {
 
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
         let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(store.root().parent().unwrap_or(store.root()));
+        let _ = fs::remove_dir_all(store.root().parent().unwrap_or_else(|| store.root()));
     }
 }

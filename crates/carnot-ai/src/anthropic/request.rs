@@ -357,17 +357,8 @@ impl AnthropicProvider {
         if let Some(m) = body.as_object_mut() {
             if self.supports_effort(&req.model) {
                 let effort_str = match req.effort {
-                    ReasoningEffort::Low => "low",
-                    ReasoningEffort::Medium => "medium",
-                    ReasoningEffort::High => "high",
-                    ReasoningEffort::Xhigh => {
-                        if self.supports_xhigh(&req.model) {
-                            "xhigh"
-                        } else {
-                            "high"
-                        }
-                    }
-                    ReasoningEffort::Max => "max",
+                    ReasoningEffort::Xhigh if !self.supports_xhigh(&req.model) => "high",
+                    effort => effort.as_str(),
                 };
                 m.insert("output_config".into(), json!({ "effort": effort_str }));
             }

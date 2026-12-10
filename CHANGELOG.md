@@ -30,6 +30,15 @@
 - Stop treating a mid-session effort change as cache-safe on Anthropic: `output_config.effort` is rendered into the prompt, so a different value invalidates the cached messages. `effort_preserves_cache` is now `false` for every Anthropic model (RPC `set_effort` with `scoped: true` no longer applies there, `Module::select_effort` is ignored, compaction keeps the session effort) and an effort change is reported as a cache break.
 - Goal stagnation no longer depends on the verifier's wording: the fingerprint is the workspace content (status, diff against `HEAD`, untracked files; a bounded file walk outside git) plus the failing commands with their normalized output, so an unchanged workspace stagnates and a changing one does not.
 
+### Maintenance
+- Spilled tool output is pruned after its 7-day retention at the start of every session, not only on the first spill, and from the temp fallback store too; `carnot doctor` runs the same pass and reports it under `cas` (`retention_days`, `pruned_blobs`).
+- The MCP Streamable HTTP transport reads SSE `data:` fields per the specification (one leading space removed instead of all leading whitespace). The four LLM adapters and the three MCP transports now share one incremental SSE decoder that no longer copies each event out of the receive buffer.
+- MCP stdio, drop-in extensions and LSP servers run on one JSON-RPC peer: a drop-in extension that sends a request now gets a `-32601` error instead of silence, a message over 16 MiB closes an extension connection (as it already did for MCP and LSP), and an LSP request fails as soon as its server exits instead of at its timeout.
+- Every effort parser accepts the same names and aliases (`med`, `extra-high`, `extra_high`, `ultrathink`): RPC `set_effort`, host extensions, ACP, `/effort`, `Subagent` and `effort` in `config.toml`. `--effort` still takes the five canonical names.
+- `carnot-core` gains shared primitives (`ReasoningEffort::parse`/`as_str`, `clip_utf8`, `fsutil::atomic_write`, `sse::SseDecoder`, `jsonrpc`, `display`) with the Tokio and `reqwest` helpers behind the opt-in `rt` and `http` features; `ResolvedProviderSpec::direct`/`from_catalog` and `ProviderRegistry::resolve_spec_and_build` are new, and `ResolvedRpcModel` is now an alias of `ResolvedModelTarget`.
+- Remove `McpClient::take_list_changed`, which nothing read: `tools/list_changed` still invalidates the schema cache.
+- Enable nine more Clippy lints workspace-wide (`await_holding_lock`, `await_holding_refcell_ref`, `large_futures`, `inefficient_to_string`, `needless_collect`, `iter_with_drain`, `zero_sized_map_values`, `mutex_atomic`, `or_fun_call`).
+
 ## [0.1.4] - 2026-12-01
 
 ### Features

@@ -10,10 +10,22 @@ description = "Core types, messages, usage accounting, and tool traits for Carno
 [lints]
 workspace = true
 
+[features]
+# Tokio-backed helpers: `jsonrpc::JsonRpcPeer`.
+rt = ["dep:tokio"]
+# `reqwest` client construction with the bundled-roots fallback: `http::build_client`.
+http = ["dep:reqwest", "dep:webpki-root-certs"]
+
 [dependencies]
+reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 rustix.workspace = true
+
+# Fallback roots for Linux images without a CA bundle; Apple and Windows use the system store.
+[target.'cfg(not(any(target_vendor = "apple", windows)))'.dependencies]
+webpki-root-certs = { workspace = true, optional = true }

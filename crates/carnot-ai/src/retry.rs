@@ -123,11 +123,8 @@ impl Provider for ResilientProvider {
     }
 
     fn rolling_cache_ttl_ms(&self, model: &str, ttl: carnot_core::CacheTtl) -> u64 {
-        self.providers.first().map_or(
-            match ttl {
-                carnot_core::CacheTtl::Long => 3_610_000,
-                carnot_core::CacheTtl::Short | carnot_core::CacheTtl::Hybrid => 310_000,
-            },
+        self.providers.first().map_or_else(
+            || carnot_core::default_rolling_cache_ttl_ms(ttl),
             |p| p.rolling_cache_ttl_ms(model, ttl),
         )
     }
@@ -138,11 +135,8 @@ impl Provider for ResilientProvider {
         model: &str,
         ttl: carnot_core::CacheTtl,
     ) -> u64 {
-        self.provider_for_session(session_id).map_or(
-            match ttl {
-                carnot_core::CacheTtl::Long => 3_610_000,
-                carnot_core::CacheTtl::Short | carnot_core::CacheTtl::Hybrid => 310_000,
-            },
+        self.provider_for_session(session_id).map_or_else(
+            || carnot_core::default_rolling_cache_ttl_ms(ttl),
             |p| p.rolling_cache_ttl_ms(model, ttl),
         )
     }

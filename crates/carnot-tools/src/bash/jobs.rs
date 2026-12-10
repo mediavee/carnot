@@ -306,11 +306,7 @@ impl BackgroundJob {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if chunk.len() >= MAX_YIELDED_FOLLOWUP_BYTES {
-            let mut start = chunk.len() - MAX_YIELDED_FOLLOWUP_BYTES;
-            while start < chunk.len() && !chunk.is_char_boundary(start) {
-                start += 1;
-            }
-            let tail = &chunk[start..];
+            let tail = carnot_core::clip_utf8_tail(chunk, MAX_YIELDED_FOLLOWUP_BYTES);
             buf.clear();
             buf.shrink_to(MAX_YIELDED_FOLLOWUP_BYTES);
             buf.reserve_exact(tail.len());

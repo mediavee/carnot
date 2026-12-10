@@ -1577,19 +1577,11 @@ fn trim_oversized_tail_blocks(mut msg: Message) -> Message {
                 if let carnot_core::ToolResultBlock::Text { text } = tb
                     && text.len() > MAX_TAIL_RESULT_BYTES
                 {
-                    let mut h = KEEP_EDGE_BYTES.min(text.len());
-                    while h > 0 && !text.is_char_boundary(h) {
-                        h -= 1;
-                    }
-                    let mut t = text.len().saturating_sub(KEEP_EDGE_BYTES);
-                    while t < text.len() && !text.is_char_boundary(t) {
-                        t += 1;
-                    }
-                    let omitted = t.saturating_sub(h);
+                    let head = carnot_core::clip_utf8(text, KEEP_EDGE_BYTES);
+                    let tail = carnot_core::clip_utf8_tail(text, KEEP_EDGE_BYTES);
+                    let omitted = text.len() - head.len() - tail.len();
                     *text = format!(
-                        "{}\n[... {omitted} bytes trimmed during compaction; full trace preserved in session JSONL ...]\n{}",
-                        &text[..h],
-                        &text[t..]
+                        "{head}\n[... {omitted} bytes trimmed during compaction; full trace preserved in session JSONL ...]\n{tail}"
                     );
                 }
             }

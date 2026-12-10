@@ -36,7 +36,7 @@ pub struct AvailableModel {
 }
 
 /// Resolved provider + concrete model specification ready to run an agent or subagent.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ResolvedModelTarget {
     pub provider_id: String,
     pub model_id: String,
@@ -382,16 +382,32 @@ impl ProviderRegistry {
             });
         };
 
-        let provider = self.build_provider(canonical_prov, Some(&resolved_model))?;
-        let context_window = self.context_window_for_model(&resolved_model);
-        let max_output_tokens = self.max_output_tokens_for_model(&resolved_model);
+        self.build_target(canonical_prov.to_string(), resolved_model)
+    }
 
+    /// Resolves a model reference a user typed (`--model`, `/model`, `set_model`) with
+    /// [`Self::resolve_model_spec`] and builds its provider. A reference the catalog cannot
+    /// route is sent verbatim to `fallback_provider`.
+    pub fn resolve_spec_and_build(
+        &self,
+        model_spec: &str,
+        provider_override: Option<&str>,
+        fallback_provider: &str,
+    ) -> Result<ResolvedModelTarget> {
+        let (provider_id, model_id) = self
+            .resolve_model_spec(model_spec, provider_override)
+            .unwrap_or_else(|| (fallback_provider.to_string(), model_spec.trim().to_string()));
+        self.build_target(provider_id, model_id)
+    }
+
+    fn build_target(&self, provider_id: String, model_id: String) -> Result<ResolvedModelTarget> {
+        let provider = self.build_provider(&provider_id, Some(&model_id))?;
         Ok(ResolvedModelTarget {
-            provider_id: canonical_prov.to_string(),
-            model_id: resolved_model,
+            context_window: self.context_window_for_model(&model_id),
+            max_output_tokens: self.max_output_tokens_for_model(&model_id),
+            provider_id,
+            model_id,
             provider,
-            context_window,
-            max_output_tokens,
         })
     }
 

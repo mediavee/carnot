@@ -34,25 +34,11 @@ impl From<CliProfile> for Profile {
     }
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub(crate) enum CliEffort {
-    Low,
-    Medium,
-    High,
-    Xhigh,
-    Max,
-}
-
-impl From<CliEffort> for ReasoningEffort {
-    fn from(e: CliEffort) -> Self {
-        match e {
-            CliEffort::Low => ReasoningEffort::Low,
-            CliEffort::Medium => ReasoningEffort::Medium,
-            CliEffort::High => ReasoningEffort::High,
-            CliEffort::Xhigh => ReasoningEffort::Xhigh,
-            CliEffort::Max => ReasoningEffort::Max,
-        }
-    }
+/// `--effort` values: the canonical names only, so `--help` and clap's error list them.
+fn effort_value_parser() -> impl clap::builder::TypedValueParser<Value = ReasoningEffort> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::PossibleValuesParser::new(["low", "medium", "high", "xhigh", "max"])
+        .try_map(|raw| ReasoningEffort::parse(&raw).ok_or("unknown reasoning effort"))
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -103,8 +89,8 @@ pub(crate) struct Cli {
     pub(crate) claude_code_credentials: bool,
 
     /// Reasoning effort level (low, medium, high, xhigh, max; defaults to `high` or `~/.carnot/config.toml`)
-    #[arg(long, value_enum)]
-    pub(crate) effort: Option<CliEffort>,
+    #[arg(long, value_parser = effort_value_parser())]
+    pub(crate) effort: Option<ReasoningEffort>,
 
     /// Prompt cache retention tier (short, hybrid, or long; aliases: 5m, 1h, 24h)
     #[arg(long, alias = "cache-retention")]
@@ -552,8 +538,8 @@ impl Cli {
         self.profile.unwrap_or(CliProfile::Carnot)
     }
 
-    pub(crate) fn effective_effort(&self) -> CliEffort {
-        self.effort.unwrap_or(CliEffort::High)
+    pub(crate) fn effective_effort(&self) -> ReasoningEffort {
+        self.effort.unwrap_or(ReasoningEffort::High)
     }
 
     pub(crate) fn effective_cache_ttl(&self) -> &str {
@@ -571,7 +557,7 @@ impl Cli {
         if self.effort.is_none()
             && let Some(ref e) = cfg.effort
         {
-            self.effort = Some(CliEffort::from_str(e, true).map_err(|_| {
+            self.effort = Some(ReasoningEffort::parse(e).ok_or_else(|| {
                 format!("invalid effort `{e}` (expected low|medium|high|xhigh|max)")
             })?);
         }

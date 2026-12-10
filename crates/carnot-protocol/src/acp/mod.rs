@@ -15,12 +15,12 @@ mod mapping;
 #[cfg(test)]
 mod tests;
 
-use self::brokers::{AcpPermissionBroker, AcpQuestionBroker, write_frame};
+use self::brokers::{AcpPermissionBroker, AcpQuestionBroker};
 use self::mapping::{
     acp_update_frame, available_commands_frame, build_config_options, extract_acp_prompt_blocks,
-    list_recent_sessions, map_acp_stop_reason, parse_acp_effort, prompt_blocks_text,
-    resolve_confined_session_path,
+    list_recent_sessions, map_acp_stop_reason, prompt_blocks_text, resolve_confined_session_path,
 };
+use crate::jsonrpc::{rpc_err, rpc_notify, rpc_ok, write_frame};
 use carnot_agent::Agent;
 use carnot_ai::Provider;
 use carnot_core::{AgentEvent, CacheTtl, CarnotError, ContentBlock, ReasoningEffort, Result, Role};
@@ -50,6 +50,16 @@ pub struct ResolvedAcpModel {
     pub provider: Arc<dyn Provider>,
     pub context_window: Option<u64>,
     pub max_output_tokens: Option<u32>,
+}
+
+impl From<carnot_ai::registry::ResolvedModelTarget> for ResolvedAcpModel {
+    fn from(target: carnot_ai::registry::ResolvedModelTarget) -> Self {
+        Self {
+            provider: target.provider,
+            context_window: target.context_window,
+            max_output_tokens: target.max_output_tokens,
+        }
+    }
 }
 
 /// Optional host hooks enabling dynamic per-session `cwd` workspaces and live multi-provider
@@ -158,11 +168,7 @@ async fn serve_acp_stdio_inner(
                 Ok(pair) => pair,
                 Err((code, message)) => {
                     if has_id {
-                        let err_frame = json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": {"code": code, "message": message}
-                        });
+                        let err_frame = rpc_err(id, code, message);
                         write_frame(&stdout, &err_frame).await?;
                     }
                     continue;
@@ -170,11 +176,11 @@ async fn serve_acp_stdio_inner(
             };
             if ag.is_busy() {
                 if has_id {
-                    let busy_frame = json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {"code": -32001, "message": "agent is busy running a prompt; call session/steer or session/cancel first"}
-                    });
+                    let busy_frame = rpc_err(
+                        id,
+                        -32001,
+                        "agent is busy running a prompt; call session/steer or session/cancel first",
+                    );
                     write_frame(&stdout, &busy_frame).await?;
                 }
                 continue;
@@ -203,25 +209,18 @@ async fn serve_acp_stdio_inner(
                             let msg_text = format!(
                                 "Compacted session ({mode_lbl}): {before} -> {after} tokens."
                             );
-                            let chunk = json!({
-                                "jsonrpc": "2.0",
-                                "method": "session/update",
-                                "params": {
+                            let chunk = rpc_notify("session/update", json!({
                                     "sessionId": sid,
                                     "update": {
                                         "sessionUpdate": "agent_message_chunk",
                                         "content": { "type": "text", "text": msg_text },
                                     }
-                                }
-                            });
+                                }));
                             let _ = write_frame(&out, &chunk).await;
                             let size = ag.current_context_window().await;
                             let met = ag.metrics().await;
                             let ttl = ag.current_cache_ttl().await;
-                            let usage_frame = json!({
-                                "jsonrpc": "2.0",
-                                "method": "session/update",
-                                "params": {
+                            let usage_frame = rpc_notify("session/update", json!({
                                     "sessionId": sid,
                                     "update": {
                                         "sessionUpdate": "usage_update",
@@ -237,20 +236,11 @@ async fn serve_acp_stdio_inner(
                                             }
                                         }
                                     }
-                                }
-                            });
+                                }));
                             let _ = write_frame(&out, &usage_frame).await;
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": { "stopReason": "end_turn" }
-                            })
+                            rpc_ok(id, json!({ "stopReason": "end_turn" }))
                         }
-                        Err(e) => json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": {"code": -32000, "message": e.to_string()}
-                        }),
+                        Err(e) => rpc_err(id, -32000, e.to_string()),
                     };
                     let _ = write_frame(&out, &frame).await;
                     return;
@@ -273,10 +263,7 @@ async fn serve_acp_stdio_inner(
                                 let size = ag_obs.current_context_window().await;
                                 let met = ag_obs.metrics().await;
                                 let ttl = ag_obs.current_cache_ttl().await;
-                                let uframe = json!({
-                                    "jsonrpc": "2.0",
-                                    "method": "session/update",
-                                    "params": {
+                                let uframe = rpc_notify("session/update", json!({
                                         "sessionId": sid_obs,
                                         "seq": env.seq,
                                         "update": {
@@ -296,8 +283,7 @@ async fn serve_acp_stdio_inner(
                                                 }
                                             }
                                         }
-                                    }
-                                });
+                                    }));
                                 let _ = write_frame(&out_writer, &uframe).await;
                             }
                             AgentEvent::CompactionApplied {
@@ -311,10 +297,7 @@ async fn serve_acp_stdio_inner(
                                 } else {
                                     "deterministic"
                                 };
-                                let thought = json!({
-                                    "jsonrpc": "2.0",
-                                    "method": "session/update",
-                                    "params": {
+                                let thought = rpc_notify("session/update", json!({
                                         "sessionId": sid_obs,
                                         "seq": env.seq,
                                         "update": {
@@ -324,16 +307,12 @@ async fn serve_acp_stdio_inner(
                                                 "text": format!("[carnot:compact:{mode}/{kind}] {tokens_before} -> {tokens_after} tokens"),
                                             }
                                         }
-                                    }
-                                });
+                                    }));
                                 let _ = write_frame(&out_writer, &thought).await;
                                 let size = ag_obs.current_context_window().await;
                                 let met = ag_obs.metrics().await;
                                 let ttl = ag_obs.current_cache_ttl().await;
-                                let uframe = json!({
-                                    "jsonrpc": "2.0",
-                                    "method": "session/update",
-                                    "params": {
+                                let uframe = rpc_notify("session/update", json!({
                                         "sessionId": sid_obs,
                                         "seq": env.seq,
                                         "update": {
@@ -353,8 +332,7 @@ async fn serve_acp_stdio_inner(
                                                 }
                                             }
                                         }
-                                    }
-                                });
+                                    }));
                                 let _ = write_frame(&out_writer, &uframe).await;
                             }
                             _ => {
@@ -373,28 +351,16 @@ async fn serve_acp_stdio_inner(
                 let frame = match outcome {
                     Ok(o) => {
                         let stop = map_acp_stop_reason(o.halted_reason.as_deref());
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
+                        rpc_ok(id, json!({
                                 "stopReason": stop,
                                 "finalText": o.final_text,
                                 "haltedReason": o.halted_reason,
                                 "metrics": o.metrics,
                                 "latestSeq": ag.latest_event_seq(),
-                            }
-                        })
+                            }))
                     }
-                    Err(CarnotError::Cancelled) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": { "stopReason": "cancelled" }
-                    }),
-                    Err(e) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {"code": -32000, "message": e.to_string()}
-                    }),
+                    Err(CarnotError::Cancelled) => rpc_ok(id, json!({ "stopReason": "cancelled" })),
+                    Err(e) => rpc_err(id, -32000, e.to_string()),
                 };
                 let _ = write_frame(&out, &frame).await;
             }));
@@ -585,7 +551,7 @@ async fn serve_acp_stdio_inner(
                                     Err((-32601, "dynamic model switching requires AcpHost".into()))
                                 }
                             }
-                            "thought_level" => match parse_acp_effort(value) {
+                            "thought_level" => match ReasoningEffort::parse(value) {
                                 Some(eff) => {
                                     ag.set_effort(eff).await;
                                     Ok(())
@@ -723,17 +689,16 @@ async fn serve_acp_stdio_inner(
                                             Role::User => "user_message_chunk",
                                             _ => "agent_message_chunk",
                                         };
-                                        let notif = json!({
-                                            "jsonrpc": "2.0",
-                                            "method": "session/update",
-                                            "params": {
+                                        let notif = rpc_notify(
+                                            "session/update",
+                                            json!({
                                                 "sessionId": sid,
                                                 "update": {
                                                     "sessionUpdate": update_kind,
                                                     "content": { "type": "text", "text": txt },
                                                 }
-                                            }
-                                        });
+                                            }),
+                                        );
                                         let _ = write_frame(&stdout, &notif).await;
                                     }
                                     let cur_model = ag.current_model().await;
@@ -802,12 +767,8 @@ async fn serve_acp_stdio_inner(
 
         if has_id {
             let frame = match result {
-                Ok(res) => json!({"jsonrpc": "2.0", "id": id, "result": res}),
-                Err((code, message)) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {"code": code, "message": message}
-                }),
+                Ok(res) => rpc_ok(id, res),
+                Err((code, message)) => rpc_err(id, code, message),
             };
             write_frame(&stdout, &frame).await?;
         }

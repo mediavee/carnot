@@ -8,4 +8,5 @@ pub mod acp;
 pub mod host_ext;
 pub mod http;
 pub mod interaction;
+mod jsonrpc;
 pub mod rpc;

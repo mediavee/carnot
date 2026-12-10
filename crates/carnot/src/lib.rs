@@ -37,8 +37,8 @@ pub use carnot_ai::{
     subprocess::SubprocessProvider,
 };
 pub use carnot_cas::{
-    CasHandle, CasStore, redact_secrets, shape_command_output, shape_command_output_with_redaction,
-    shape_text_output,
+    CAS_RETENTION, CasHandle, CasStore, redact_secrets, shape_command_output,
+    shape_command_output_with_redaction, shape_text_output,
 };
 pub use carnot_cassette::{
     BlobEncoding, CASSETTE_VERSION, Cassette, CassetteEntry, CassetteHeader, CassetteRecorder,
@@ -51,7 +51,7 @@ pub use carnot_core::{
     EgressProxyConfig, EventEnvelope, Message, ModelPricing, ModuleSwitches, NativeWebConfig,
     Profile, ProviderWebCapabilities, RateLimitWindow, ReasoningEffort, Result, SessionMetrics,
     StopReason, ToolEffects, ToolOutput, ToolSpec, Usage, UserQuestion, UserQuestionAnswer,
-    UserQuestionOption, canonicalize_json,
+    UserQuestionOption, canonicalize_json, display, fsutil,
 };
 pub use carnot_ext::{
     BoundaryAction, CompactionHookAction, CompactionHookContext, GoalController, Module,
@@ -659,6 +659,10 @@ impl CarnotBuilder {
     /// Async build loading all validated `.mcp.json` servers and drop-in file extensions.
     pub async fn build_async(mut self) -> Result<(Arc<Agent>, Arc<McpManager>)> {
         let cas = Arc::new(CasStore::open(&self.config.workspace_root)?);
+        // Spilled tool output may hold secrets: prune what outlived its retention, off the
+        // startup path.
+        let expired = Arc::clone(&cas);
+        drop(tokio::task::spawn_blocking(move || expired.gc_expired()));
         let mut cfgs = if self.disable_mcp {
             std::collections::BTreeMap::new()
         } else {

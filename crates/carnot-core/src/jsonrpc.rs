@@ -1,0 +1,515 @@
+//! JSON-RPC 2.0 message builders and, behind the `rt` feature, a multiplexed peer over a byte
+//! stream.
+
+use serde_json::{Value, json};
+
+/// Builds a message from already-owned fields, so large `params` are moved, not re-serialized.
+fn message<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    let mut map = serde_json::Map::with_capacity(N + 1);
+    map.insert("jsonrpc".into(), Value::from("2.0"));
+    for (key, value) in fields {
+        map.insert(key.into(), value);
+    }
+    Value::Object(map)
+}
+
+/// A request: `{"jsonrpc":"2.0","id":…,"method":…,"params":…}`.
+pub fn rpc_request(id: impl Into<Value>, method: &str, params: Value) -> Value {
+    message([
+        ("id", id.into()),
+        ("method", method.into()),
+        ("params", params),
+    ])
+}
+
+/// A notification: a request without an `id`, which expects no reply.
+pub fn rpc_notify(method: &str, params: Value) -> Value {
+    message([("method", method.into()), ("params", params)])
+}
+
+/// A successful response to request `id`.
+pub fn rpc_ok(id: impl Into<Value>, result: Value) -> Value {
+    message([("id", id.into()), ("result", result)])
+}
+
+/// An error response to request `id`.
+pub fn rpc_err(
+    id: impl Into<Value>,
+    code: impl Into<i64>,
+    message_text: impl Into<String>,
+) -> Value {
+    message([
+        ("id", id.into()),
+        (
+            "error",
+            json!({ "code": code.into(), "message": message_text.into() }),
+        ),
+    ])
+}
+
+#[cfg(feature = "rt")]
+pub use peer::{DEFAULT_MAX_MESSAGE_BYTES, Framing, JsonRpcPeer, PeerError, PeerHandler};
+
+#[cfg(feature = "rt")]
+mod peer {
+    use super::{rpc_err, rpc_notify, rpc_ok, rpc_request};
+    use serde_json::Value;
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::Duration;
+    use tokio::io::{
+        AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+    };
+    use tokio::sync::{mpsc, oneshot};
+
+    /// Largest message a peer reads before it treats the stream as broken.
+    pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+    const WRITE_QUEUE: usize = 256;
+
+    /// How messages are delimited on the wire.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Framing {
+        /// One JSON document per `\n`-terminated line (MCP stdio, `carnot-ext/1`).
+        Lines,
+        /// `Content-Length: N\r\n\r\n` followed by `N` bytes (LSP base protocol).
+        ContentLength,
+    }
+
+    /// Why a request produced no result.
+    #[derive(Debug)]
+    pub enum PeerError {
+        /// The remote side answered with this JSON-RPC `error` object.
+        Rpc(Value),
+        Cancelled,
+        Timeout,
+        /// The writer is gone, so the message never left.
+        WriteClosed,
+        /// The stream ended, failed or sent an oversized message before the reply arrived.
+        ReadClosed,
+    }
+
+    /// Reacts to what the remote side initiates. Both methods run on the reader task and must
+    /// not block.
+    pub trait PeerHandler: Send + Sync + 'static {
+        /// Answers a request; `Err((code, message))` is sent back as a JSON-RPC error.
+        fn on_request(&self, method: &str, _params: &Value) -> Result<Value, (i64, String)> {
+            Err((-32601, format!("method not found: {method}")))
+        }
+
+        fn on_notification(&self, _method: &str, _params: &Value) {}
+    }
+
+    /// A peer that accepts nothing: requests get `-32601`, notifications are dropped.
+    impl PeerHandler for () {}
+
+    type Reply = Result<Value, PeerError>;
+    type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>;
+
+    fn lock(pending: &Pending) -> MutexGuard<'_, HashMap<u64, oneshot::Sender<Reply>>> {
+        pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn encode(framing: Framing, message: &Value) -> Vec<u8> {
+        let mut body = serde_json::to_vec(message).unwrap_or_default();
+        match framing {
+            Framing::Lines => {
+                body.push(b'\n');
+                body
+            }
+            Framing::ContentLength => {
+                let mut out = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+                out.append(&mut body);
+                out
+            }
+        }
+    }
+
+    /// Reads one `\n`-terminated line into `buf`; `Err(())` at end of stream or past the limit.
+    async fn read_line<R: AsyncRead + Unpin>(
+        reader: &mut BufReader<R>,
+        max_bytes: usize,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), ()> {
+        buf.clear();
+        let n = reader
+            .take((max_bytes as u64).saturating_add(1))
+            .read_until(b'\n', buf)
+            .await
+            .unwrap_or_default();
+        if n == 0 || buf.len() > max_bytes {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Reads one message, `Ok(None)` for a frame to skip, `Err(())` when the stream is done.
+    async fn read_message<R: AsyncRead + Unpin>(
+        reader: &mut BufReader<R>,
+        framing: Framing,
+        max_bytes: usize,
+        buf: &mut Vec<u8>,
+    ) -> Result<Option<Value>, ()> {
+        match framing {
+            Framing::Lines => read_line(reader, max_bytes, buf).await?,
+            Framing::ContentLength => {
+                let mut content_len: Option<usize> = None;
+                loop {
+                    read_line(reader, max_bytes, buf).await?;
+                    let header = String::from_utf8_lossy(buf);
+                    let header = header.trim();
+                    if header.is_empty() {
+                        break;
+                    }
+                    if let Some((key, value)) = header.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = value.trim().parse().ok();
+                    }
+                }
+                let Some(len) = content_len else {
+                    return Ok(None);
+                };
+                if len > max_bytes {
+                    return Err(());
+                }
+                buf.clear();
+                buf.resize(len, 0);
+                reader.read_exact(buf).await.map_err(|_| ())?;
+            }
+        }
+        Ok(serde_json::from_slice(buf).ok())
+    }
+
+    /// Multiplexed JSON-RPC 2.0 connection: any number of requests may be in flight, each matched
+    /// to its reply by `id`, while a [`PeerHandler`] serves what the remote side initiates.
+    ///
+    /// A writer task owns the sink and a reader task owns the source. When the reader stops,
+    /// every request still waiting fails with [`PeerError::ReadClosed`].
+    pub struct JsonRpcPeer {
+        write_tx: mpsc::Sender<Vec<u8>>,
+        pending: Pending,
+        /// Set once the reader task has stopped.
+        read_closed: Arc<AtomicBool>,
+        next_id: AtomicU64,
+        framing: Framing,
+    }
+
+    impl std::fmt::Debug for JsonRpcPeer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("JsonRpcPeer")
+                .field("framing", &self.framing)
+                .field("closed", &self.is_closed())
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl JsonRpcPeer {
+        /// Starts the reader and writer tasks on the current Tokio runtime.
+        pub fn spawn<R, W>(
+            reader: R,
+            mut writer: W,
+            framing: Framing,
+            max_message_bytes: usize,
+            handler: Arc<dyn PeerHandler>,
+        ) -> Self
+        where
+            R: AsyncRead + Unpin + Send + 'static,
+            W: AsyncWrite + Unpin + Send + 'static,
+        {
+            let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(WRITE_QUEUE);
+            let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+            let read_closed = Arc::new(AtomicBool::new(false));
+
+            // Dropping `write_rx` when the sink fails is what marks the write side closed.
+            tokio::spawn(async move {
+                while let Some(bytes) = write_rx.recv().await {
+                    if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let closed_r = Arc::clone(&read_closed);
+            let pending_r = Arc::clone(&pending);
+            let reply_tx = write_tx.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(reader);
+                let mut buf = Vec::with_capacity(4096);
+                loop {
+                    match read_message(&mut reader, framing, max_message_bytes, &mut buf).await {
+                        Ok(Some(message)) => {
+                            dispatch(&message, framing, handler.as_ref(), &pending_r, &reply_tx);
+                        }
+                        Ok(None) => {}
+                        Err(()) => break,
+                    }
+                }
+                // Flag first, drain second: a request registered after the drain sees the flag.
+                closed_r.store(true, Ordering::Release);
+                for (_, tx) in lock(&pending_r).drain() {
+                    let _ = tx.send(Err(PeerError::ReadClosed));
+                }
+            });
+
+            Self {
+                write_tx,
+                pending,
+                read_closed,
+                next_id: AtomicU64::new(1),
+                framing,
+            }
+        }
+
+        /// True once either direction of the stream has stopped.
+        pub fn is_closed(&self) -> bool {
+            self.read_closed.load(Ordering::Acquire) || self.write_tx.is_closed()
+        }
+
+        /// Allocates the id of a request the caller will send with
+        /// [`request_with_id`](Self::request_with_id), to derive tokens from it beforehand.
+        pub fn reserve_id(&self) -> u64 {
+            self.next_id.fetch_add(1, Ordering::Relaxed)
+        }
+
+        pub async fn notify(&self, method: &str, params: Value) -> Result<(), PeerError> {
+            self.write_tx
+                .send(encode(self.framing, &rpc_notify(method, params)))
+                .await
+                .map_err(|_| PeerError::WriteClosed)
+        }
+
+        /// Sends a request and waits for its reply, `timeout` or `cancel`, whichever comes first.
+        pub async fn request(
+            &self,
+            method: &str,
+            params: Value,
+            timeout: Duration,
+            cancel: impl Future<Output = ()>,
+        ) -> Reply {
+            self.request_with_id(self.reserve_id(), method, params, timeout, cancel)
+                .await
+        }
+
+        /// [`request`](Self::request) under an id from [`reserve_id`](Self::reserve_id).
+        pub async fn request_with_id(
+            &self,
+            id: u64,
+            method: &str,
+            params: Value,
+            timeout: Duration,
+            cancel: impl Future<Output = ()>,
+        ) -> Reply {
+            let (tx, rx) = oneshot::channel();
+            lock(&self.pending).insert(id, tx);
+            if self.read_closed.load(Ordering::Acquire) {
+                lock(&self.pending).remove(&id);
+                return Err(PeerError::ReadClosed);
+            }
+            let frame = encode(self.framing, &rpc_request(id, method, params));
+            if self.write_tx.send(frame).await.is_err() {
+                lock(&self.pending).remove(&id);
+                return Err(PeerError::WriteClosed);
+            }
+            let reply = tokio::select! {
+                () = cancel => Err(PeerError::Cancelled),
+                waited = tokio::time::timeout(timeout, rx) => match waited {
+                    Ok(Ok(reply)) => reply,
+                    Ok(Err(_)) => Err(PeerError::ReadClosed),
+                    Err(_) => Err(PeerError::Timeout),
+                },
+            };
+            lock(&self.pending).remove(&id);
+            reply
+        }
+    }
+
+    fn dispatch(
+        message: &Value,
+        framing: Framing,
+        handler: &dyn PeerHandler,
+        pending: &Pending,
+        reply_tx: &mpsc::Sender<Vec<u8>>,
+    ) {
+        let params = message.get("params").unwrap_or(&Value::Null);
+        match (
+            message.get("method").and_then(Value::as_str),
+            message.get("id"),
+        ) {
+            (Some(method), Some(id)) => {
+                let reply = match handler.on_request(method, params) {
+                    Ok(result) => rpc_ok(id.clone(), result),
+                    Err((code, text)) => rpc_err(id.clone(), code, text),
+                };
+                let frame = encode(framing, &reply);
+                // A full queue must not stall the reader: the replies it is waiting to route
+                // may be what unblocks the writer's peer.
+                if let Err(mpsc::error::TrySendError::Full(frame)) = reply_tx.try_send(frame) {
+                    let reply_tx = reply_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = reply_tx.send(frame).await;
+                    });
+                }
+            }
+            (Some(method), None) => handler.on_notification(method, params),
+            (None, Some(id)) => {
+                let Some(tx) = id.as_u64().and_then(|id| lock(pending).remove(&id)) else {
+                    return;
+                };
+                let _ = tx.send(match message.get("error") {
+                    Some(error) => Err(PeerError::Rpc(error.clone())),
+                    None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+        use std::future::pending;
+        use tokio::io::{DuplexStream, duplex};
+
+        struct Recorder {
+            notes: Mutex<Vec<String>>,
+        }
+
+        impl PeerHandler for Recorder {
+            fn on_request(&self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+                match method {
+                    "echo" => Ok(params.clone()),
+                    other => Err((-32601, format!("no {other}"))),
+                }
+            }
+
+            fn on_notification(&self, method: &str, _params: &Value) {
+                self.notes
+                    .lock()
+                    .expect("notes lock")
+                    .push(method.to_string());
+            }
+        }
+
+        fn peer(framing: Framing) -> (JsonRpcPeer, Arc<Recorder>, DuplexStream, DuplexStream) {
+            let (to_peer, peer_in) = duplex(1 << 16);
+            let (peer_out, from_peer) = duplex(1 << 16);
+            let handler = Arc::new(Recorder {
+                notes: Mutex::new(Vec::new()),
+            });
+            let peer = JsonRpcPeer::spawn(
+                peer_in,
+                peer_out,
+                framing,
+                1024,
+                Arc::clone(&handler) as Arc<dyn PeerHandler>,
+            );
+            (peer, handler, to_peer, from_peer)
+        }
+
+        async fn read_line_json(from_peer: &mut BufReader<DuplexStream>) -> Value {
+            let mut line = String::new();
+            from_peer.read_line(&mut line).await.expect("read line");
+            serde_json::from_str(&line).expect("peer wrote JSON")
+        }
+
+        #[tokio::test]
+        async fn routes_out_of_order_replies_and_serves_remote_requests() {
+            let (peer, handler, mut to_peer, from_peer) = peer(Framing::Lines);
+            let mut from_peer = BufReader::new(from_peer);
+            let secs = Duration::from_secs(5);
+
+            let (first, second, ()) = tokio::join!(
+                peer.request("a", json!({}), secs, pending()),
+                peer.request("b", json!({}), secs, pending()),
+                async {
+                    let one = read_line_json(&mut from_peer).await;
+                    let two = read_line_json(&mut from_peer).await;
+                    assert_eq!(one["method"], "a");
+                    let script = format!(
+                        "not json\n{}\n{}\n{}\n{}\n{}\n",
+                        rpc_notify("log", json!({})),
+                        rpc_request(7, "echo", json!({"x": 1})),
+                        rpc_request("s", "nope", Value::Null),
+                        rpc_err(two["id"].clone(), -1, "boom"),
+                        rpc_ok(one["id"].clone(), json!("first")),
+                    );
+                    to_peer.write_all(script.as_bytes()).await.expect("script");
+                }
+            );
+            assert_eq!(first.expect("first reply"), json!("first"));
+            match second {
+                Err(PeerError::Rpc(e)) => assert_eq!(e["message"], "boom"),
+                other => panic!("expected an RPC error, got {other:?}"),
+            }
+            assert_eq!(
+                read_line_json(&mut from_peer).await,
+                rpc_ok(7, json!({"x": 1}))
+            );
+            assert_eq!(
+                read_line_json(&mut from_peer).await,
+                rpc_err("s", -32601, "no nope")
+            );
+            assert_eq!(*handler.notes.lock().expect("notes"), ["log"]);
+        }
+
+        #[tokio::test]
+        async fn times_out_cancels_and_fails_waiters_when_the_stream_closes() {
+            let (peer, _handler, to_peer, _from_peer) = peer(Framing::Lines);
+            let timed_out = peer
+                .request("slow", json!({}), Duration::from_millis(20), pending())
+                .await;
+            assert!(matches!(timed_out, Err(PeerError::Timeout)));
+            let cancelled = peer
+                .request("slow", json!({}), Duration::from_secs(5), async {})
+                .await;
+            assert!(matches!(cancelled, Err(PeerError::Cancelled)));
+            assert!(lock(&peer.pending).is_empty(), "no waiter may leak");
+
+            let (waiting, ()) = tokio::join!(
+                peer.request("never", json!({}), Duration::from_secs(5), pending()),
+                async { drop(to_peer) }
+            );
+            assert!(matches!(waiting, Err(PeerError::ReadClosed)));
+            assert!(peer.is_closed());
+            let after = peer
+                .request("late", json!({}), Duration::from_secs(5), pending())
+                .await;
+            assert!(matches!(after, Err(PeerError::ReadClosed)));
+        }
+
+        #[tokio::test]
+        async fn speaks_content_length_framing_and_closes_on_an_oversized_message() {
+            let (peer, _handler, mut to_peer, mut from_peer) = peer(Framing::ContentLength);
+            let (reply, ()) = tokio::join!(
+                peer.request("initialize", json!({}), Duration::from_secs(5), pending()),
+                async {
+                    let mut head = vec![0u8; 20];
+                    from_peer.read_exact(&mut head).await.expect("header");
+                    assert!(head.starts_with(b"Content-Length: "), "LSP header");
+                    let body = rpc_ok(1, json!({"ok": true})).to_string();
+                    let frame =
+                        format!("X-Other: 1\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                    to_peer.write_all(frame.as_bytes()).await.expect("reply");
+                }
+            );
+            assert_eq!(reply.expect("reply"), json!({"ok": true}));
+
+            to_peer
+                .write_all(b"Content-Length: 4096\r\n\r\n")
+                .await
+                .expect("oversized header");
+            for _ in 0..200 {
+                if peer.is_closed() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(peer.is_closed(), "a message over the limit ends the stream");
+        }
+    }
+}

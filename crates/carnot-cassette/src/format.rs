@@ -327,11 +327,10 @@ impl Cassette {
 
         for turn in &self.llm_turns {
             let msgs = self.turn_messages(turn)?;
-            let user_msgs: Vec<&Message> = msgs
+            let user_msgs = msgs
                 .iter()
-                .filter(|m| m.role == Role::User && m.has_text() && !m.has_tool_result())
-                .collect();
-            for msg in user_msgs.into_iter().skip(seen_user_msgs) {
+                .filter(|m| m.role == Role::User && m.has_text() && !m.has_tool_result());
+            for msg in user_msgs.skip(seen_user_msgs) {
                 let text = strip_turn1_injected_blocks(&msg.text_concat());
                 if !text.is_empty() {
                     prompts.push(text);

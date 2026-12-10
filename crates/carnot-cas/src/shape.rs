@@ -1,5 +1,5 @@
 use crate::store::{CasHandle, CasStore};
-use carnot_core::Result;
+use carnot_core::{Result, clip_utf8, clip_utf8_tail};
 use regex::Regex;
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -153,17 +153,6 @@ fn collapse_repeated_line_cycles(input: String) -> String {
     }
 
     if changed { out } else { input }
-}
-
-fn clip_line(line: &str, max_bytes: usize) -> &str {
-    if line.len() <= max_bytes {
-        return line;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !line.is_char_boundary(end) {
-        end -= 1;
-    }
-    &line[..end]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1088,7 +1077,7 @@ fn compress_git_diff_or_log(
     if let Some(start) = first_diff_offset
         && start < raw.len()
     {
-        let preview = clip_line(&raw[start..], hunk_budget);
+        let preview = clip_utf8(&raw[start..], hunk_budget);
         if !preview.is_empty() {
             out.push_str("--- preview ---\n");
             out.push_str(preview.trim_end());
@@ -1155,19 +1144,11 @@ pub fn shape_command_output_with_redaction(
         const NO_CAS_HEAD: usize = 8 * 1024;
         const NO_CAS_TAIL: usize = 24 * 1024;
         let out = if cleaned.len() > NO_CAS_WIRE_CAP {
-            let mut h = NO_CAS_HEAD.min(cleaned.len());
-            while h > 0 && !cleaned.is_char_boundary(h) {
-                h -= 1;
-            }
-            let mut t = cleaned.len().saturating_sub(NO_CAS_TAIL);
-            while t < cleaned.len() && !cleaned.is_char_boundary(t) {
-                t += 1;
-            }
-            let omitted = t.saturating_sub(h);
+            let head = clip_utf8(&cleaned, NO_CAS_HEAD);
+            let tail = clip_utf8_tail(&cleaned, NO_CAS_TAIL);
+            let omitted = cleaned.len() - head.len() - tail.len();
             format!(
-                "{}\n[... {omitted} bytes omitted (CAS disabled; keeping head + tail) ...]\n{}",
-                &cleaned[..h],
-                &cleaned[t..]
+                "{head}\n[... {omitted} bytes omitted (CAS disabled; keeping head + tail) ...]\n{tail}"
             )
         } else {
             cleaned
@@ -1205,11 +1186,7 @@ pub fn shape_command_output_with_redaction(
             let handle = cas.put_bytes(raw.as_bytes())?;
             if comp_text.len() > preview_max_bytes.saturating_mul(2).max(2_400) {
                 let cap = preview_max_bytes.saturating_mul(2).max(2_400);
-                let mut end = cap;
-                while end > 0 && !comp_text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                comp_text.truncate(end);
+                comp_text.truncate(clip_utf8(&comp_text, cap).len());
                 comp_text.push_str(
                     "\n[... compressed diagnostics truncated; inspect full CAS handle ...]",
                 );
@@ -1251,7 +1228,7 @@ pub fn shape_command_output_with_redaction(
     let mut diag_lines: Vec<(usize, &str)> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
         if is_genuine_diagnostic_line(line) {
-            diag_lines.push((idx + 1, clip_line(line, line_cap)));
+            diag_lines.push((idx + 1, clip_utf8(line, line_cap)));
         }
     }
 
@@ -1259,7 +1236,7 @@ pub fn shape_command_output_with_redaction(
     let head_budget = preview_max_bytes * 35 / 100;
     let mut head_end = 0usize;
     for (i, l) in lines.iter().enumerate() {
-        let clipped = clip_line(l, head_budget.min(line_cap));
+        let clipped = clip_utf8(l, head_budget.min(line_cap));
         if preview.len() + clipped.len() + 1 > head_budget && i > 0 {
             break;
         }
@@ -1289,7 +1266,7 @@ pub fn shape_command_output_with_redaction(
     let mut tail_len = 0usize;
     let mut tail_start = total_lines;
     for i in (head_end..total_lines).rev() {
-        let clipped = clip_line(lines[i], tail_budget.min(line_cap));
+        let clipped = clip_utf8(lines[i], tail_budget.min(line_cap));
         if tail_len + clipped.len() + 1 > tail_budget && !tail_rev.is_empty() {
             break;
         }
