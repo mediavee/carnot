@@ -198,16 +198,21 @@ impl Provider for ResilientProvider {
                             provider: prov,
                             message,
                         }) => {
-                            if let Some(ms) = retry_after_ms.filter(|&v| v > 0) {
-                                min_retry_after_ms =
-                                    Some(min_retry_after_ms.map_or(ms, |cur| cur.min(ms)));
-                            }
                             let is_last_attempt = attempt + 1 >= self.max_attempts_per_provider
                                 || total_attempts >= self.max_total_attempts;
                             // Fail fast if server explicitly demands a wait longer than our cap
                             // (e.g. 1-hour quota block) instead of burning 5x60s retries.
                             let exceeds_cap =
                                 retry_after_ms.is_some_and(|ms| ms > MAX_RETRY_DELAY_MS);
+                            // Only record terminal per-provider retry delays; earlier transient
+                            // backoffs (e.g. 1s) have already elapsed and must not shadow a later
+                            // quota-reset delay (e.g. 120s).
+                            if (is_last_attempt || exceeds_cap)
+                                && let Some(ms) = retry_after_ms.filter(|&v| v > 0)
+                            {
+                                min_retry_after_ms =
+                                    Some(min_retry_after_ms.map_or(ms, |cur| cur.min(ms)));
+                            }
                             last_err = Some(CarnotError::Provider {
                                 provider: prov.clone(),
                                 message: message.clone(),
@@ -466,6 +471,33 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct EscalatingStub {
+        calls: AtomicUsize,
+    }
+
+    impl Provider for EscalatingStub {
+        fn name(&self) -> &'static str {
+            "escalating"
+        }
+        fn stream(
+            &self,
+            _request: ProviderRequest,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<mpsc::Receiver<StreamEvent>>> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            let retry_after_ms = if n == 0 { Some(1) } else { Some(120_000) };
+            Box::pin(async move {
+                Err(CarnotError::Provider {
+                    provider: "escalating".into(),
+                    message: "HTTP 429".into(),
+                    retryable: true,
+                    retry_after_ms,
+                })
+            })
+        }
+    }
+
     #[tokio::test]
     async fn global_retry_cap_bounds_failover_and_preserves_minimum_retry_after() {
         let p1 = QuotaStub::new("p1", None);
@@ -528,5 +560,27 @@ mod tests {
         assert_eq!(q1.calls.load(Ordering::Relaxed), 1, "q1 fails fast >60s");
         assert_eq!(q2.calls.load(Ordering::Relaxed), 1, "q2 fails fast >60s");
         assert_eq!(q3.calls.load(Ordering::Relaxed), 1, "q3 fails fast >60s");
+
+        // A short transient delay (1ms) consumed on attempt 0 must not mask a later 120s quota
+        // reset returned by the same provider on attempt 1.
+        let esc = Arc::new(EscalatingStub {
+            calls: AtomicUsize::new(0),
+        });
+        let esc_resilient =
+            ResilientProvider::new(vec![esc as Arc<dyn Provider>]).with_retries(3, 1);
+        let esc_err = esc_resilient
+            .stream(req("s3", None), CancellationToken::new())
+            .await
+            .expect_err("escalates to quota block");
+        assert!(
+            matches!(
+                esc_err,
+                CarnotError::Provider {
+                    retry_after_ms: Some(120_000),
+                    ..
+                }
+            ),
+            "later 120s quota delay must not be shadowed by earlier 1ms retry, got {esc_err:?}"
+        );
     }
 }

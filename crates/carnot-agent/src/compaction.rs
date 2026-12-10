@@ -262,7 +262,8 @@ fn is_harness_text(text: &str) -> bool {
     text.is_empty()
         || text.starts_with("[carnot:")
         || text.starts_with("[autonomous-gate ")
-        || text.starts_with("<harness_notice")
+        || (text.starts_with("<harness_notice kind=\"")
+            && text.trim_end().ends_with("</harness_notice>"))
         || text == EMPTY_REPLY_NUDGE
         || text == MAX_TOKENS_NUDGE
 }

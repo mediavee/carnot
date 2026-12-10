@@ -528,8 +528,9 @@ impl Module for GoalModule {
                 verifier::collect_workspace_evidence(&self.workspace_root, cfg.max_diff_bytes)
                     .await;
 
-            // Fast-path: never burn CPU re-running failed deterministic checks over an unchanged
-            // workspace; reuse the prior failure fingerprint so stagnation triggers immediately.
+            // Fast-path: skip intermediate redundant deterministic runs on an unchanged workspace,
+            // but always perform a real final run before declaring `GoalStatus::Stagnated` so an
+            // external service recovery or ignored-file fix cannot be misclassified as stagnation.
             let has_verify_cmds = cfg.verify_commands.iter().any(|c| !c.trim().is_empty());
             if has_verify_cmds {
                 let cached_unchanged_fp = {
@@ -537,8 +538,12 @@ impl Module for GoalModule {
                         .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let would_stagnate = g.config.stagnation_limit > 0
+                        && g.consecutive_same_failure.saturating_add(1)
+                            >= g.config.stagnation_limit;
                     if g.revision == start_revision
                         && g.status == GoalStatus::Running
+                        && !would_stagnate
                         && g.last_failed_det_state_hash == Some(evidence.state_hash)
                     {
                         g.last_failed_det_fingerprint
@@ -1200,30 +1205,53 @@ mod tests {
                 counter_file.display()
             )],
             max_iterations: 5,
-            stagnation_limit: 2,
+            stagnation_limit: 3,
             ..Default::default()
         };
         let gm = GoalModule::new(&cfg, cas, gcfg);
         let handle = gm.handle();
 
-        // 1st boundary: runs command, records failed state_hash.
+        // 1st boundary: runs command (count = 1), records failed state_hash.
         let a1 = gm.on_turn_boundary(&make_snap("try 1")).await.expect("b1");
         assert!(matches!(a1, BoundaryAction::ContinueRun { .. }));
-
-        // 2nd boundary with unchanged workspace: skips re-running command and hits stagnation!
-        let a2 = gm.on_turn_boundary(&make_snap("try 2")).await.expect("b2");
-        assert!(
-            matches!(a2, BoundaryAction::Halt { ref reason } if reason.contains("stagnated")),
-            "expected stagnation halt, got {a2:?}"
-        );
-        assert_eq!(handle.status().status, GoalStatus::Stagnated);
-        let runs = std::fs::read_to_string(&counter_file)
+        let runs_after_1 = std::fs::read_to_string(&counter_file)
             .unwrap_or_default()
             .lines()
             .count();
         assert_eq!(
-            runs, 1,
-            "verify_commands must not rerun when workspace state_hash is unchanged"
+            runs_after_1, 1,
+            "first boundary must execute verify command"
+        );
+
+        // 2nd boundary with unchanged workspace (below stagnation_limit): skips redundant rerun!
+        let a2 = gm.on_turn_boundary(&make_snap("try 2")).await.expect("b2");
+        assert!(
+            matches!(a2, BoundaryAction::ContinueRun { ref message, .. } if message.contains("not rerun")),
+            "expected skipped ContinueRun, got {a2:?}"
+        );
+        let runs_after_2 = std::fs::read_to_string(&counter_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            runs_after_2, 1,
+            "intermediate unchanged boundary must skip redundant verify_commands execution"
+        );
+
+        // 3rd boundary (would hit stagnation_limit=3): performs a real final check before halting!
+        let a3 = gm.on_turn_boundary(&make_snap("try 3")).await.expect("b3");
+        assert!(
+            matches!(a3, BoundaryAction::Halt { ref reason } if reason.contains("stagnated")),
+            "expected stagnation halt, got {a3:?}"
+        );
+        assert_eq!(handle.status().status, GoalStatus::Stagnated);
+        let runs_after_3 = std::fs::read_to_string(&counter_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            runs_after_3, 2,
+            "final boundary before stagnation must re-run verify_commands to confirm failure"
         );
 
         let _ = std::fs::remove_file(&counter_file);

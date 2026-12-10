@@ -1090,8 +1090,12 @@ fn quota_park_wait_and_silent_overflow_and_notice_neutralization() {
         ..Usage::default()
     };
     assert!(
-        is_silent_context_overflow(&over, StopReason::EndTurn, 200_000),
-        "context > window is a silent overflow"
+        is_silent_context_overflow(&over, StopReason::EndTurn, 200_000, false),
+        "empty reply with context > window is a silent overflow"
+    );
+    assert!(
+        !is_silent_context_overflow(&over, StopReason::EndTurn, 200_000, true),
+        "valid response with visible text or tool calls must never be discarded"
     );
     let zero_out = Usage {
         input_tokens: 199_000,
@@ -1099,11 +1103,11 @@ fn quota_park_wait_and_silent_overflow_and_notice_neutralization() {
         ..Usage::default()
     };
     assert!(
-        is_silent_context_overflow(&zero_out, StopReason::MaxTokens, 200_000),
+        is_silent_context_overflow(&zero_out, StopReason::MaxTokens, 200_000, false),
         "zero-output MaxTokens at >=99% window is a silent overflow"
     );
     assert!(
-        !is_silent_context_overflow(&zero_out, StopReason::MaxTokens, 0),
+        !is_silent_context_overflow(&zero_out, StopReason::MaxTokens, 0, false),
         "unknown context window must never trigger false overflow"
     );
 
@@ -1116,23 +1120,115 @@ fn quota_park_wait_and_silent_overflow_and_notice_neutralization() {
 }
 
 #[tokio::test]
-async fn empty_reply_recovery_retries_up_to_three_times() {
-    let (dir, mut cfg) = workspace("empty-reply");
-    cfg.idle_turn_circuit_breaker = 0;
+async fn empty_reply_recovery_retries_up_to_three_times_with_default_breaker() {
+    let (dir, cfg) = workspace("empty-reply");
+    assert_eq!(
+        cfg.idle_turn_circuit_breaker, 3,
+        "test exercises default idle_turn_circuit_breaker"
+    );
     let (faux, agent) = faux_agent(
         cfg,
         vec![
             ScriptedTurn::text(""),
             ScriptedTurn::text("   "),
-            ScriptedTurn::text("recovered answer"),
+            ScriptedTurn::text(""),
+            ScriptedTurn::text("recovered answer on 4th turn"),
         ],
     );
     let out = agent.prompt("solve it").await.expect("run");
-    assert_eq!(out.final_text, "recovered answer");
+    assert_eq!(out.final_text, "recovered answer on 4th turn");
+    assert!(
+        out.halted_reason.is_none(),
+        "empty-reply retries must not trip idle circuit breaker, got {:?}",
+        out.halted_reason
+    );
     assert_eq!(
         faux.recorded_requests().len(),
-        3,
-        "must retry two consecutive empty replies and succeed on the third"
+        4,
+        "must retry three consecutive empty replies and succeed on the fourth"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn quota_park_resumes_and_completes_even_with_max_turns_one() {
+    use carnot_ai::StreamEvent;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct ParkThenSucceed {
+        calls: AtomicUsize,
+    }
+    impl Provider for ParkThenSucceed {
+        fn name(&self) -> &'static str {
+            "park-stub"
+        }
+        fn stream(
+            &self,
+            _request: carnot_ai::ProviderRequest,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> carnot_ai::BoxFuture<'_, Result<tokio::sync::mpsc::Receiver<StreamEvent>>> {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                if n == 0 {
+                    return Err(CarnotError::Provider {
+                        provider: "park-stub".into(),
+                        message: "HTTP 429: quota reset in 120s".into(),
+                        retryable: true,
+                        retry_after_ms: Some(120_000),
+                    });
+                }
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                let _ = tx
+                    .send(StreamEvent::Done {
+                        message: Message::assistant_text("resumed ok"),
+                        usage: Usage::default(),
+                        stop_reason: StopReason::EndTurn,
+                        rate_limits: Vec::new(),
+                    })
+                    .await;
+                Ok(rx)
+            })
+        }
+    }
+
+    let (dir, mut cfg) = workspace("quota-park");
+    cfg.max_turns = 1;
+    cfg.quota_park_max_secs = 300;
+    let provider = Arc::new(ParkThenSucceed {
+        calls: AtomicUsize::new(0),
+    });
+    let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+    let tools = ToolRegistry::with_canonical_lid_tools(&cfg, cas);
+    let agent = Agent::new(
+        cfg,
+        Arc::clone(&provider) as Arc<dyn Provider>,
+        tools,
+        Vec::new(),
+        false,
+    )
+    .expect("agent");
+
+    let out = agent.prompt("wait for quota").await.expect("run");
+    assert_eq!(out.final_text, "resumed ok");
+    assert!(out.halted_reason.is_none());
+    assert_eq!(
+        provider.calls.load(Ordering::Relaxed),
+        2,
+        "must retry inside turn 1 after QuotaResumed even when max_turns == 1"
+    );
+    let events = agent.events.replay_after(0);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.event, AgentEvent::QuotaParked { wait_secs: 150, .. })),
+        "expected QuotaParked event with 120s + 30s grace"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.event, AgentEvent::QuotaResumed { .. })),
+        "expected QuotaResumed event"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1222,8 +1318,8 @@ async fn autonomous_gate_short_circuits_on_unchanged_workspace() {
         .lines()
         .count();
     assert_eq!(
-        runs, 1,
-        "gate command must execute only once when workspace is unchanged across retries"
+        runs, 2,
+        "gate must run on attempt 1, skip intermediate attempt 2, and confirm on final attempt 3 before halting"
     );
     assert_eq!(faux.recorded_requests().len(), 3);
     let _ = std::fs::remove_file(&counter_file);

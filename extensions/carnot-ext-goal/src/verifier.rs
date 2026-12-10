@@ -362,6 +362,15 @@ pub(crate) async fn collect_workspace_evidence(
 ) -> WorkspaceEvidence {
     let mut hasher = blake3::Hasher::new();
 
+    // Include HEAD OID so creating a new commit with a clean working tree still flips `state_hash`.
+    let _ = run_git_bounded(
+        workspace_root,
+        &["rev-parse", "HEAD"],
+        128,
+        Some(&mut hasher),
+    )
+    .await;
+
     let status = run_git_bounded(
         workspace_root,
         &["status", "--porcelain", "--untracked-files=normal"],
@@ -375,7 +384,7 @@ pub(crate) async fn collect_workspace_evidence(
 
     let diff = match run_git_bounded(
         workspace_root,
-        &["diff", "HEAD"],
+        &["diff", "--no-ext-diff", "--no-textconv", "HEAD"],
         max_diff_bytes.saturating_add(64),
         Some(&mut hasher),
     )
@@ -385,7 +394,7 @@ pub(crate) async fn collect_workspace_evidence(
         None => {
             run_git_bounded(
                 workspace_root,
-                &["diff"],
+                &["diff", "--no-ext-diff", "--no-textconv"],
                 max_diff_bytes.saturating_add(64),
                 Some(&mut hasher),
             )
