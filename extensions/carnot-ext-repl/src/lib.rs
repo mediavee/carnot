@@ -45,6 +45,10 @@ pub struct PythonReplConfig {
     /// Whether `PythonRepl` is deferred behind `ToolSearch` (`false` by default when explicitly
     /// enabled so the agent can immediately reach for it on data/math/iterative tasks).
     pub defer_loading: bool,
+    /// When `true` (default), `PythonReplModule` probes `$VIRTUAL_ENV` and `$PATH` with pure
+    /// filesystem `stat()` checks (< 0.05 ms, zero subprocesses) at registration time and omits
+    /// the `PythonRepl` tool when no executable Python interpreter is present on the host.
+    pub require_python_on_path: bool,
     /// Extra environment variables forwarded into the sandboxed Python kernel.
     pub extra_env: BTreeMap<String, String>,
 }
@@ -56,8 +60,183 @@ impl Default for PythonReplConfig {
             default_timeout_secs: DEFAULT_TIMEOUT_SECS,
             max_timeout_secs: MAX_TIMEOUT_SECS,
             defer_loading: false,
+            require_python_on_path: true,
             extra_env: BTreeMap::new(),
         }
+    }
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
+
+#[cfg(unix)]
+fn bwrap_mounted_roots(workspace_root: &Path, sandbox: &SandboxPolicy) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"]
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .collect();
+    for env_k in ["CARGO_HOME", "RUSTUP_HOME", "GOPATH", "VIRTUAL_ENV"] {
+        if let Some(v) = std::env::var_os(env_k)
+            && !v.is_empty()
+        {
+            let p = PathBuf::from(v);
+            if p.is_dir() {
+                roots.push(p);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for rel in [".cargo", ".rustup"] {
+            let p = home.join(rel);
+            if p.is_dir() {
+                roots.push(p);
+            }
+        }
+    }
+    roots.push(workspace_root.to_path_buf());
+    roots.extend(sandbox.extra_writable_roots.iter().cloned());
+    roots
+}
+
+#[cfg(unix)]
+fn path_under_any_root(candidate: &Path, roots: &[PathBuf]) -> bool {
+    let under = |p: &Path| {
+        roots.iter().any(|r| {
+            p.starts_with(r)
+                || r.canonicalize()
+                    .is_ok_and(|canon_r| p.starts_with(&canon_r))
+        })
+    };
+    if !under(candidate) {
+        return false;
+    }
+    match candidate.canonicalize() {
+        Ok(target) => under(&target),
+        Err(_) => false,
+    }
+}
+
+#[cfg(unix)]
+fn is_visible_candidate(path: &Path, bwrap_roots: Option<&[PathBuf]>) -> bool {
+    if !is_executable_file(path) {
+        return false;
+    }
+    match bwrap_roots {
+        Some(roots) => path_under_any_root(path, roots),
+        None => true,
+    }
+}
+
+#[cfg(unix)]
+fn resolve_executable(
+    name: &str,
+    workspace_root: &Path,
+    path_var: Option<&str>,
+    bwrap_roots: Option<&[PathBuf]>,
+) -> bool {
+    const POSIX_DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+    let candidate = Path::new(name);
+    if name.contains('/') {
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            workspace_root.join(candidate)
+        };
+        return is_visible_candidate(&resolved, bwrap_roots);
+    }
+    let effective_path = path_var.unwrap_or(POSIX_DEFAULT_PATH);
+    for raw_dir in effective_path.split(':') {
+        let dir = if raw_dir.is_empty() {
+            workspace_root.to_path_buf()
+        } else {
+            let p = Path::new(raw_dir);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                workspace_root.join(p)
+            }
+        };
+        if is_visible_candidate(&dir.join(name), bwrap_roots) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn lookup_env_string(extra_env: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    if let Some(v) = extra_env.get(key) {
+        return Some(v.clone());
+    }
+    std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
+}
+
+#[cfg(unix)]
+fn probe_python(
+    workspace_root: &Path,
+    config: &PythonReplConfig,
+    bwrap_roots: Option<&[PathBuf]>,
+) -> bool {
+    let path_var = lookup_env_string(&config.extra_env, "PATH");
+    if let Some(bin) = config.python_bin.as_deref().map(str::trim)
+        && !bin.is_empty()
+    {
+        return resolve_executable(bin, workspace_root, path_var.as_deref(), bwrap_roots);
+    }
+    let venv = lookup_env_string(&config.extra_env, "VIRTUAL_ENV");
+    if let Some(venv_dir) = venv.filter(|v| !v.is_empty()) {
+        let venv_path = Path::new(&venv_dir);
+        let base = if venv_path.is_absolute() {
+            venv_path.to_path_buf()
+        } else {
+            workspace_root.join(venv_path)
+        };
+        if is_visible_candidate(&base.join("bin").join("python3"), bwrap_roots) {
+            return true;
+        }
+    }
+    resolve_executable("python3", workspace_root, path_var.as_deref(), bwrap_roots)
+}
+
+/// Checks via pure filesystem `stat()` calls (zero subprocesses) whether the configured Python
+/// interpreter (`python_bin`, `$VIRTUAL_ENV/bin/python3`, or `python3` on `$PATH`) exists and is
+/// executable on the host. Honors `PATH` / `VIRTUAL_ENV` overrides in `config.extra_env` first.
+/// Returns `false` on non-Unix platforms because the sandboxed kernel launches via `/bin/sh`.
+pub fn is_python_available_in(workspace_root: &Path, config: &PythonReplConfig) -> bool {
+    #[cfg(unix)]
+    {
+        probe_python(workspace_root, config, None)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (workspace_root, config);
+        false
+    }
+}
+
+/// Like [`is_python_available_in`], and when running under Linux `bwrap` sandboxing also verifies
+/// that the resolved interpreter (and its canonical symlink target) lives inside a mounted root.
+pub fn is_python_available_for_sandbox(
+    workspace_root: &Path,
+    sandbox: &SandboxPolicy,
+    config: &PythonReplConfig,
+) -> bool {
+    #[cfg(unix)]
+    {
+        let bwrap_roots = (sandbox.enabled
+            && cfg!(target_os = "linux")
+            && carnot_sandbox::detect_sandbox_backend().backend == "bwrap")
+            .then(|| bwrap_mounted_roots(workspace_root, sandbox));
+        probe_python(workspace_root, config, bwrap_roots.as_deref())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (workspace_root, sandbox, config);
+        false
     }
 }
 
@@ -783,6 +962,7 @@ impl Tool for PythonReplTool {
 #[derive(Debug)]
 pub struct PythonReplModule {
     tool: Arc<PythonReplTool>,
+    available: bool,
 }
 
 impl PythonReplModule {
@@ -800,6 +980,8 @@ impl PythonReplModule {
         redact_secrets: bool,
         config: PythonReplConfig,
     ) -> Self {
+        let available = !config.require_python_on_path
+            || is_python_available_for_sandbox(&workspace_root, &sandbox, &config);
         let tool = Arc::new(PythonReplTool::new(
             workspace_root,
             sandbox,
@@ -810,7 +992,13 @@ impl PythonReplModule {
             redact_secrets,
             config,
         ));
-        Self { tool }
+        Self { tool, available }
+    }
+
+    /// Returns whether the module registered `PythonRepl` (true unless `require_python_on_path`
+    /// is enabled and no executable Python interpreter was found on the host).
+    pub fn is_available(&self) -> bool {
+        self.available
     }
 }
 
@@ -820,7 +1008,11 @@ impl Module for PythonReplModule {
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        vec![Arc::clone(&self.tool) as Arc<dyn Tool>]
+        if self.available {
+            vec![Arc::clone(&self.tool) as Arc<dyn Tool>]
+        } else {
+            Vec::new()
+        }
     }
 
     fn compaction_state_note(&self) -> carnot_ext::BoxFuture<'_, Result<Option<String>>> {
@@ -1076,6 +1268,152 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn python_availability_probe_gates_module_registration() {
+        let dir = std::env::temp_dir().join(format!("carnot-repl-probe-{}", uuid::Uuid::new_v4()));
+        let bin_dir = dir.join("fake-bin");
+        let venv_bin = dir.join("venv").join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        std::fs::create_dir_all(&venv_bin).expect("mkdir venv");
+        let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+        let sandbox = SandboxPolicy::for_workspace(dir.clone(), false, false);
+
+        // 1. Bare container (empty PATH + empty VIRTUAL_ENV) omits PythonRepl cleanly.
+        let mut bare_cfg = PythonReplConfig::default();
+        bare_cfg.extra_env.insert("PATH".into(), String::new());
+        bare_cfg
+            .extra_env
+            .insert("VIRTUAL_ENV".into(), String::new());
+        assert!(!is_python_available_in(&dir, &bare_cfg));
+        let bare_mod = PythonReplModule::new(
+            dir.clone(),
+            sandbox.clone(),
+            Arc::clone(&cas),
+            true,
+            4096,
+            2048,
+            true,
+            bare_cfg.clone(),
+        );
+        assert!(!bare_mod.is_available());
+        assert!(bare_mod.tools().is_empty());
+
+        // 2. Escape hatch `require_python_on_path: false` registers unconditionally.
+        let mut forced_cfg = bare_cfg.clone();
+        forced_cfg.require_python_on_path = false;
+        let forced_mod = PythonReplModule::new(
+            dir.clone(),
+            sandbox.clone(),
+            Arc::clone(&cas),
+            true,
+            4096,
+            2048,
+            true,
+            forced_cfg,
+        );
+        assert!(forced_mod.is_available());
+        assert_eq!(forced_mod.tools().len(), 1);
+
+        // 3. Non-executable file named `python3` on PATH is rejected on Unix; chmod +x accepts it.
+        let fake_py = bin_dir.join("python3");
+        std::fs::write(&fake_py, "#!/bin/sh\n").expect("write fake py");
+        let mut path_cfg = bare_cfg.clone();
+        path_cfg
+            .extra_env
+            .insert("PATH".into(), bin_dir.to_string_lossy().into_owned());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 644");
+            assert!(
+                !is_python_available_in(&dir, &path_cfg),
+                "non-executable python3 must be ignored"
+            );
+            std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+        }
+        assert!(is_python_available_in(&dir, &path_cfg));
+        let path_mod =
+            PythonReplModule::new(dir.clone(), sandbox, cas, true, 4096, 2048, true, path_cfg);
+        assert!(path_mod.is_available());
+        assert_eq!(path_mod.tools().len(), 1);
+
+        // 4. `$VIRTUAL_ENV/bin/python3` satisfies availability even with empty PATH.
+        let venv_py = venv_bin.join("python3");
+        std::fs::write(&venv_py, "#!/bin/sh\n").expect("write venv py");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&venv_py, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod venv 755");
+        }
+        let mut venv_cfg = bare_cfg.clone();
+        venv_cfg.extra_env.insert(
+            "VIRTUAL_ENV".into(),
+            dir.join("venv").to_string_lossy().into_owned(),
+        );
+        assert!(is_python_available_in(&dir, &venv_cfg));
+
+        // 5. Explicit relative `python_bin` resolves against workspace_root.
+        let mut custom_cfg = bare_cfg.clone();
+        custom_cfg.python_bin = Some("venv/bin/python3".into());
+        assert!(is_python_available_in(&dir, &custom_cfg));
+        custom_cfg.python_bin = Some("venv/bin/does-not-exist".into());
+        assert!(!is_python_available_in(&dir, &custom_cfg));
+
+        // 6. Relative PATH entry and empty PATH segment resolve against workspace_root (not CWD).
+        let mut rel_path_cfg = bare_cfg.clone();
+        rel_path_cfg
+            .extra_env
+            .insert("PATH".into(), "fake-bin".into());
+        assert!(is_python_available_in(&dir, &rel_path_cfg));
+        let empty_ws = dir.join("empty-ws");
+        std::fs::create_dir_all(&empty_ws).expect("mkdir empty-ws");
+        assert!(
+            !is_python_available_in(&empty_ws, &rel_path_cfg),
+            "relative PATH entry must resolve against workspace_root"
+        );
+        // Empty PATH segment (`""`) means workspace_root in POSIX.
+        assert!(!is_python_available_in(&empty_ws, &bare_cfg));
+        assert!(is_python_available_in(&bin_dir, &bare_cfg));
+
+        // 7. Linux bwrap visibility filter rejects paths outside mounted roots while skipping to
+        //    mounted fallback entries on PATH.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let hidden_bin = dir.join("hidden-pyenv");
+            let mounted_bin = dir.join("mounted-usr-bin");
+            std::fs::create_dir_all(&hidden_bin).expect("mkdir hidden");
+            std::fs::create_dir_all(&mounted_bin).expect("mkdir mounted");
+            let hidden_py = hidden_bin.join("python3");
+            let mounted_py = mounted_bin.join("python3");
+            std::fs::write(&hidden_py, "#!/bin/sh\n").expect("write hidden");
+            std::fs::write(&mounted_py, "#!/bin/sh\n").expect("write mounted");
+            std::fs::set_permissions(&hidden_py, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod hidden");
+            std::fs::set_permissions(&mounted_py, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod mounted");
+            let roots = vec![mounted_bin.clone()];
+
+            let mut only_hidden = bare_cfg.clone();
+            only_hidden
+                .extra_env
+                .insert("PATH".into(), hidden_bin.to_string_lossy().into_owned());
+            assert!(!probe_python(&empty_ws, &only_hidden, Some(&roots)));
+
+            let mut hidden_then_mounted = bare_cfg;
+            hidden_then_mounted.extra_env.insert(
+                "PATH".into(),
+                format!("{}:{}", hidden_bin.display(), mounted_bin.display()),
+            );
+            assert!(probe_python(&empty_ws, &hidden_then_mounted, Some(&roots)));
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

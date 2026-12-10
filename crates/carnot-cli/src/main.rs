@@ -557,7 +557,7 @@ async fn async_main(cli: Cli, cwd: PathBuf) -> i32 {
                             carnot_tui::TuiLaunchInfo {
                                 default_provider,
                                 provider_configs: cli.provider_configs.clone(),
-                                active_extensions: active_extension_badges(&cli),
+                                active_extensions: active_extension_badges(&cli, &cwd),
                                 registry_loader: Some(tui_loader),
                             },
                         )

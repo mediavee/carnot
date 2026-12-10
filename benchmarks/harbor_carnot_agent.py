@@ -91,17 +91,21 @@ class CarnotHarborOptions(AgentOptions):
         default=False,
         description="Enable isolated QuickJS CodeMode tool orchestration (default false for clean A/B).",
     )
-    repl: bool = Field(
-        default=False,
-        description="Enable opt-in persistent PythonRepl tool (default false for clean A/B).",
+    repl: Literal["off", "deferred", "eager"] | bool = Field(
+        default="off",
+        description=(
+            "Persistent PythonRepl mode: 'off' (or false, passes --no-repl), 'deferred' "
+            "(uses Carnot's default hybrid deferred mode when python3 is available), or "
+            "'eager' (or true, passes --repl)."
+        ),
     )
     shell_only: bool = Field(
         default=False,
         description="Restrict built-in tools to Bash only (drops Read/Edit/Write/Grep).",
     )
     keep_warm_cache: bool = Field(
-        default=False,
-        description="Enable background prompt-cache keep-warm clock during long tool waits.",
+        default=True,
+        description="Enable background prompt-cache keep-warm clock during long tool/job waits.",
     )
     web: bool = Field(
         default=False,
@@ -334,14 +338,23 @@ class CarnotHarborAgent(BaseAgent):
         # Explicitly toggle standalone batteries so A/B runs remain 100% deterministic.
         extra_flags.append("--subagent" if opts.subagent else "--no-subagent")
         extra_flags.append("--codemode" if opts.codemode else "--no-codemode")
-        if opts.repl:
+        repl_mode = (
+            "eager"
+            if opts.repl is True
+            else "off"
+            if opts.repl is False
+            else opts.repl
+        )
+        if repl_mode == "eager":
             extra_flags.append("--repl")
-        else:
+        elif repl_mode == "off":
             extra_flags.append("--no-repl")
         if opts.shell_only:
             extra_flags.append("--shell-only")
-        if opts.keep_warm_cache:
-            extra_flags.append("--keep-warm-cache")
+        # Carnot enables keep_warm_cache by default; only pass --no-keep-warm-cache when disabled
+        # so older pinned binaries remain compatible for A/B comparisons.
+        if not opts.keep_warm_cache:
+            extra_flags.append("--no-keep-warm-cache")
         extra_flags.append("--web" if opts.web else "--no-web")
         extra_flags.append("--lsp" if opts.lsp else "--no-lsp")
         extra_flags.append("--memory" if opts.memory else "--no-memory")
@@ -426,7 +439,8 @@ class CarnotHarborAgent(BaseAgent):
         context.metadata["carnot_cache_ttl"] = opts.cache_ttl
         context.metadata["carnot_profile"] = opts.profile
         context.metadata["carnot_codemode"] = opts.codemode
-        context.metadata["carnot_repl"] = opts.repl
+        context.metadata["carnot_repl"] = repl_mode
+        context.metadata["carnot_keep_warm_cache"] = opts.keep_warm_cache
         context.metadata["carnot_subagent"] = opts.subagent
         if opts.max_cost_usd is not None:
             context.metadata["carnot_max_cost_usd"] = opts.max_cost_usd

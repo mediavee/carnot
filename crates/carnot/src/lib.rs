@@ -95,7 +95,10 @@ pub use carnot_ext_lsp::{LspDiagnosticsModule, LspLang};
 #[cfg(feature = "ext-memory")]
 pub use carnot_ext_memory::{MemoryConfig, MemoryEntry, MemoryKind, MemoryModule, MemoryScope};
 #[cfg(feature = "ext-repl")]
-pub use carnot_ext_repl::{PythonReplConfig, PythonReplModule, PythonReplTool};
+pub use carnot_ext_repl::{
+    PythonReplConfig, PythonReplModule, PythonReplTool, is_python_available_for_sandbox,
+    is_python_available_in,
+};
 #[cfg(feature = "ext-subagent")]
 pub use carnot_ext_subagent::SubagentModule;
 #[cfg(feature = "ext-web")]
@@ -573,6 +576,12 @@ impl CarnotBuilder {
 
     pub fn cache_ttl(mut self, ttl: CacheTtl) -> Self {
         self.config.cache_ttl = ttl;
+        self
+    }
+
+    /// Enables or disables background prompt-cache keep-warm pings during long waits (default `true`).
+    pub fn keep_warm_cache(mut self, enabled: bool) -> Self {
+        self.config.keep_warm_cache = enabled;
         self
     }
 

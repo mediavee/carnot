@@ -159,6 +159,7 @@ fn base_builder(cli: &Cli, cwd: PathBuf) -> carnot::Result<CarnotBuilder> {
         .effort(cli.effective_effort())
         .provider_name(effective_provider)
         .cache_ttl(ttl)
+        .keep_warm_cache(cli.keep_warm_cache_enabled())
         .persist_session(!cli.no_session)
         .system_prompt_override(sys_override)
         .exclude_tools(cli.exclude_tools.clone())
@@ -307,7 +308,21 @@ pub(crate) async fn build_agent_full(
     }
     #[cfg(feature = "ext-repl")]
     if cli.repl_enabled() {
-        b = b.repl_config(carnot::PythonReplConfig::default());
+        // Defer `PythonRepl` behind `ToolSearch` when enabled implicitly by default standalone
+        // batteries (0 eager schema tokens); load eagerly when `--repl` is explicitly requested.
+        let repl_cfg = carnot::PythonReplConfig {
+            defer_loading: !cli.repl,
+            ..Default::default()
+        };
+        if cli.repl
+            && override_provider.is_none()
+            && !carnot::is_python_available_in(&cwd, &repl_cfg)
+        {
+            eprintln!(
+                "warning: --repl requested, but no executable python3 was found; PythonRepl omitted"
+            );
+        }
+        b = b.repl_config(repl_cfg);
     }
     #[cfg(not(feature = "ext-repl"))]
     if cli.repl && !cli.no_repl {
