@@ -214,14 +214,12 @@ pub(crate) fn is_repetition_dominated(text: &str) -> bool {
 
 /// Bounded UTF-8 preview helper for `AgentEvent::ToolEnd::output_preview` (ACP/RPC/SSE UIs).
 pub(crate) fn clip_utf8_preview(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
+    let head = carnot_core::clip_utf8(text, max_bytes);
+    if head.len() == text.len() {
+        text.to_string()
+    } else {
+        format!("{head}…")
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
 }
 
 /// Estimates unscaled token counts per context category using the content-aware estimator

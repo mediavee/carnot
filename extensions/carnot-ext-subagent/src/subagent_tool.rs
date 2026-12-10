@@ -51,17 +51,6 @@ pub(crate) fn non_empty_jobs(input: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn parse_effort(s: &str) -> Option<ReasoningEffort> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "low" => Some(ReasoningEffort::Low),
-        "medium" | "med" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        "xhigh" => Some(ReasoningEffort::Xhigh),
-        "max" => Some(ReasoningEffort::Max),
-        _ => None,
-    }
-}
-
 /// Effort a fresh worker starts at when its spawn names a role and no `effort`: read-heavy
 /// roles need less reasoning than the parent, and a fresh worker has no cached prefix an effort
 /// change could invalidate. `None` inherits the parent's effort.
@@ -198,7 +187,7 @@ impl SubagentTool {
         let keep_alive = input
             .get("keep_alive")
             .and_then(Value::as_bool)
-            .unwrap_or(background && explicit_name.is_some());
+            .unwrap_or_else(|| background && explicit_name.is_some());
         let name = explicit_name.unwrap_or_else(|| fleet.next_auto_name());
         let max_turns = input
             .get("max_turns")
@@ -231,7 +220,7 @@ impl SubagentTool {
         if let Some(eff) = input
             .get("effort")
             .and_then(Value::as_str)
-            .and_then(parse_effort)
+            .and_then(ReasoningEffort::parse)
         {
             child_cfg.effort = eff;
         } else if !fork

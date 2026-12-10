@@ -12,6 +12,9 @@
 //!   - **Zero mutex panics** (`unwrap_or_else(|e| e.into_inner())`) and answers server-initiated
 //!     LSP requests (`workspace/configuration`, `client/registerCapability`, `workDoneProgress/create`).
 
+use carnot_core::jsonrpc::{
+    DEFAULT_MAX_MESSAGE_BYTES, Framing, JsonRpcPeer, PeerError, PeerHandler,
+};
 use carnot_core::{CarnotError, Result, ToolEffects, ToolOutput, ToolResultBlock, ToolSpec};
 use carnot_ext::{BoxFuture, Module, ToolBatchItem};
 use carnot_sandbox::apply_safe_env;
@@ -22,9 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 const QUERY_TIMEOUT_SECS: u64 = 10;
@@ -108,13 +110,11 @@ struct PublishedDiags {
 }
 
 struct LspConn {
-    write_tx: mpsc::Sender<Vec<u8>>,
-    pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    peer: JsonRpcPeer,
     diagnostics: Arc<StdMutex<HashMap<String, PublishedDiags>>>,
     publish_seq: Arc<AtomicU64>,
     diag_notify: Arc<Notify>,
     doc_versions: Arc<StdMutex<HashMap<String, i32>>>,
-    next_id: AtomicU64,
     _child: Arc<Mutex<tokio::process::Child>>,
 }
 
@@ -124,18 +124,90 @@ impl std::fmt::Debug for LspConn {
     }
 }
 
-fn frame_lsp_message(v: &Value) -> Vec<u8> {
-    let body = serde_json::to_vec(v).unwrap_or_default();
-    let header = format!("Content-Length: {}\r\n\r\n", body.len());
-    let mut out = Vec::with_capacity(header.len() + body.len());
-    out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(&body);
-    out
-}
-
 fn path_to_file_uri(path: &Path) -> String {
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     format!("file://{}", canon.to_string_lossy().replace(' ', "%20"))
+}
+
+/// What a language server initiates: requests it must get an answer to, and the diagnostics
+/// it publishes.
+struct ServerMessages {
+    diagnostics: Arc<StdMutex<HashMap<String, PublishedDiags>>>,
+    publish_seq: Arc<AtomicU64>,
+    diag_notify: Arc<Notify>,
+}
+
+impl PeerHandler for ServerMessages {
+    /// Every server request gets a result, so a server waiting on one never deadlocks.
+    fn on_request(
+        &self,
+        method: &str,
+        params: &Value,
+    ) -> std::result::Result<Value, (i64, String)> {
+        Ok(match method {
+            "workspace/configuration" => {
+                let count = params
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map_or(1, |a| a.len().max(1));
+                Value::Array(vec![json!({}); count])
+            }
+            _ => Value::Null,
+        })
+    }
+
+    fn on_notification(&self, method: &str, params: &Value) {
+        if method != "textDocument/publishDiagnostics" {
+            return;
+        }
+        let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+            return;
+        };
+        let mut errs = Vec::new();
+        if let Some(arr) = params.get("diagnostics").and_then(Value::as_array) {
+            for d in arr {
+                let sev = d.get("severity").and_then(Value::as_u64).unwrap_or(1);
+                if sev != 1 {
+                    continue;
+                }
+                let ln = d
+                    .pointer("/range/start/line")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                let code = d
+                    .get("code")
+                    .map(|c| c.as_str().map_or_else(|| c.to_string(), str::to_string))
+                    .unwrap_or_default();
+                let message = d
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                errs.push(RawDiag {
+                    line: ln,
+                    code,
+                    message,
+                });
+            }
+        }
+        let version = params.get("version").and_then(Value::as_i64);
+        let seq = self.publish_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                uri.to_string(),
+                PublishedDiags {
+                    version,
+                    seq,
+                    diags: errs,
+                },
+            );
+        self.diag_notify.notify_waiters();
+    }
 }
 
 impl LspConn {
@@ -149,156 +221,31 @@ impl LspConn {
             .kill_on_drop(true);
         apply_safe_env(&mut cmd, &BTreeMap::new());
         let mut child = cmd.spawn().ok()?;
-        let mut stdin = child.stdin.take()?;
+        let stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
 
-        let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(128);
-        let pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<Value>>>> =
-            Arc::new(StdMutex::new(HashMap::new()));
         let diagnostics: Arc<StdMutex<HashMap<String, PublishedDiags>>> =
             Arc::new(StdMutex::new(HashMap::new()));
         let publish_seq = Arc::new(AtomicU64::new(0));
         let diag_notify = Arc::new(Notify::new());
-
-        tokio::spawn(async move {
-            while let Some(bytes) = write_rx.recv().await {
-                if stdin.write_all(&bytes).await.is_err() || stdin.flush().await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        let p_r = Arc::clone(&pending);
-        let d_r = Arc::clone(&diagnostics);
-        let s_r = Arc::clone(&publish_seq);
-        let n_r = Arc::clone(&diag_notify);
-        let w_r = write_tx.clone();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                let mut content_len: Option<usize> = None;
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    let Ok(n) = reader.read_line(&mut line).await else {
-                        return;
-                    };
-                    if n == 0 {
-                        return;
-                    }
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = trimmed.split_once(':')
-                        && k.eq_ignore_ascii_case("content-length")
-                    {
-                        content_len = v.trim().parse().ok();
-                    }
-                }
-                let Some(len) = content_len else {
-                    continue;
-                };
-                if len > 16 * 1024 * 1024 {
-                    return;
-                }
-                let mut body = vec![0u8; len];
-                if reader.read_exact(&mut body).await.is_err() {
-                    return;
-                }
-                let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-                    continue;
-                };
-
-                // Answer server-initiated LSP requests so servers never deadlock
-                if v.get("method").is_some() && v.get("id").is_some() {
-                    let srv_id = v.get("id").cloned().unwrap_or(Value::Null);
-                    let m = v.get("method").and_then(Value::as_str).unwrap_or("");
-                    let result = match m {
-                        "workspace/configuration" => {
-                            let count = v
-                                .pointer("/params/items")
-                                .and_then(Value::as_array)
-                                .map_or(1, |a| a.len().max(1));
-                            Value::Array(vec![json!({}); count])
-                        }
-                        _ => Value::Null,
-                    };
-                    let reply = json!({"jsonrpc": "2.0", "id": srv_id, "result": result});
-                    let _ = w_r.send(frame_lsp_message(&reply)).await;
-                    continue;
-                }
-
-                if v.get("method").and_then(Value::as_str)
-                    == Some("textDocument/publishDiagnostics")
-                    && let Some(params) = v.get("params")
-                    && let Some(uri) = params.get("uri").and_then(Value::as_str)
-                {
-                    let mut errs = Vec::new();
-                    if let Some(arr) = params.get("diagnostics").and_then(Value::as_array) {
-                        for d in arr {
-                            let sev = d.get("severity").and_then(Value::as_u64).unwrap_or(1);
-                            if sev != 1 {
-                                continue;
-                            }
-                            let ln = d
-                                .pointer("/range/start/line")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0) as u32;
-                            let code = d
-                                .get("code")
-                                .map(|c| c.as_str().map_or_else(|| c.to_string(), str::to_string))
-                                .unwrap_or_default();
-                            let message = d
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .lines()
-                                .next()
-                                .unwrap_or("")
-                                .to_string();
-                            errs.push(RawDiag {
-                                line: ln,
-                                code,
-                                message,
-                            });
-                        }
-                    }
-                    let version = params.get("version").and_then(Value::as_i64);
-                    let seq = s_r.fetch_add(1, Ordering::AcqRel) + 1;
-                    d_r.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(
-                            uri.to_string(),
-                            PublishedDiags {
-                                version,
-                                seq,
-                                diags: errs,
-                            },
-                        );
-                    n_r.notify_waiters();
-                    continue;
-                }
-
-                if let Some(id) = v.get("id").and_then(Value::as_u64)
-                    && let Some(tx) = p_r
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&id)
-                {
-                    let _ = tx.send(v);
-                }
-            }
-        });
+        let peer = JsonRpcPeer::spawn(
+            stdout,
+            stdin,
+            Framing::ContentLength,
+            DEFAULT_MAX_MESSAGE_BYTES,
+            Arc::new(ServerMessages {
+                diagnostics: Arc::clone(&diagnostics),
+                publish_seq: Arc::clone(&publish_seq),
+                diag_notify: Arc::clone(&diag_notify),
+            }),
+        );
 
         let conn = Arc::new(Self {
-            write_tx,
-            pending,
+            peer,
             diagnostics,
             publish_seq,
             diag_notify,
             doc_versions: Arc::new(StdMutex::new(HashMap::new())),
-            next_id: AtomicU64::new(1),
             _child: Arc::new(Mutex::new(child)),
         });
 
@@ -321,39 +268,43 @@ impl LspConn {
                 Duration::from_secs(QUERY_TIMEOUT_SECS),
             )
             .await;
-        init_res.as_ref()?;
+        if !matches!(init_res, Some(Ok(_))) {
+            return None;
+        }
         conn.notify("initialized", json!({})).await;
         Some(conn)
     }
 
     async fn notify(&self, method: &str, params: Value) {
-        let msg = json!({"jsonrpc": "2.0", "method": method, "params": params});
-        let _ = self.write_tx.send(frame_lsp_message(&msg)).await;
+        let _ = self.peer.notify(method, params).await;
     }
 
-    async fn request(&self, method: &str, params: Value, timeout: Duration) -> Option<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, tx);
-        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        if self.write_tx.send(frame_lsp_message(&msg)).await.is_err() {
-            self.pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
-            return None;
-        }
-        if let Ok(Ok(v)) = tokio::time::timeout(timeout, rx).await {
-            Some(v)
-        } else {
-            self.pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
-            None
+    /// The server's answer: its result, or the JSON-RPC error object it replied with. `None`
+    /// when no answer came within `timeout` or the server is gone.
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Option<std::result::Result<Value, Value>> {
+        self.request_cancellable(method, params, timeout, std::future::pending())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn request_cancellable(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancel: impl std::future::Future<Output = ()>,
+    ) -> std::result::Result<Option<std::result::Result<Value, Value>>, CarnotError> {
+        match self.peer.request(method, params, timeout, cancel).await {
+            Ok(result) => Ok(Some(Ok(result))),
+            Err(PeerError::Rpc(error)) => Ok(Some(Err(error))),
+            Err(PeerError::Cancelled) => Err(CarnotError::Cancelled),
+            Err(_) => Ok(None),
         }
     }
 
@@ -760,19 +711,23 @@ impl LspQueryTool {
             }
         };
 
-        let resp = tokio::select! {
-            () = cancel.cancelled() => return Err(CarnotError::Cancelled),
-            r = conn.request(method, params, Duration::from_secs(QUERY_TIMEOUT_SECS)) => r,
+        let resp = conn
+            .request_cancellable(
+                method,
+                params,
+                Duration::from_secs(QUERY_TIMEOUT_SECS),
+                cancel.cancelled(),
+            )
+            .await?;
+        let result = match resp {
+            Some(Ok(result)) => result,
+            Some(Err(err)) => return Ok(ToolOutput::err_text(format!("LSP error: {err}"))),
+            None => {
+                return Ok(ToolOutput::err_text(format!(
+                    "LSP `{method}` timed out after {QUERY_TIMEOUT_SECS}s"
+                )));
+            }
         };
-        let Some(v) = resp else {
-            return Ok(ToolOutput::err_text(format!(
-                "LSP `{method}` timed out after {QUERY_TIMEOUT_SECS}s"
-            )));
-        };
-        if let Some(err) = v.get("error") {
-            return Ok(ToolOutput::err_text(format!("LSP error: {err}")));
-        }
-        let result = v.get("result").cloned().unwrap_or(Value::Null);
         Ok(ToolOutput::ok_text(format_lsp_result(
             action,
             &result,
@@ -936,6 +891,12 @@ impl LspDiagnosticsModule {
             }
         }
         let mut fresh = Vec::new();
+        if others.is_empty() {
+            return fresh;
+        }
+        let root = tokio::fs::canonicalize(&self.workspace_root)
+            .await
+            .unwrap_or_else(|_| self.workspace_root.clone());
         for (uri, path) in others {
             let Some(diags) = conns
                 .iter()
@@ -949,10 +910,7 @@ impl LspDiagnosticsModule {
                 tokio::fs::read_to_string(&path).await.unwrap_or_default()
             };
             let shown = path
-                .strip_prefix(
-                    std::fs::canonicalize(&self.workspace_root)
-                        .unwrap_or_else(|_| self.workspace_root.clone()),
-                )
+                .strip_prefix(&root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");

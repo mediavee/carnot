@@ -100,39 +100,6 @@ fn expand_json_vars(val: &mut Value, project_dir: &Path, plugin_root: &Path) {
     }
 }
 
-/// Parses optional YAML frontmatter (`--- ... ---`) extracting `name` and `description`.
-fn parse_markdown_frontmatter(raw: &str) -> (Option<String>, Option<String>) {
-    let trimmed = raw.trim_start();
-    let Some(rest) = trimmed.strip_prefix("---") else {
-        return (None, None);
-    };
-    let rest = rest
-        .strip_prefix("\r\n")
-        .or_else(|| rest.strip_prefix('\n'))
-        .unwrap_or(rest);
-    let Some(end) = rest.find("\n---") else {
-        return (None, None);
-    };
-    let fm = &rest[..end];
-    let mut name = None;
-    let mut desc = None;
-    for line in fm.lines() {
-        let l = line.trim();
-        if let Some(v) = l.strip_prefix("name:") {
-            let clean = v.trim().trim_matches('"').trim_matches('\'').trim();
-            if !clean.is_empty() {
-                name = Some(clean.to_string());
-            }
-        } else if let Some(v) = l.strip_prefix("description:") {
-            let clean = v.trim().trim_matches('"').trim_matches('\'').trim();
-            if !clean.is_empty() {
-                desc = Some(clean.to_string());
-            }
-        }
-    }
-    (name, desc)
-}
-
 fn first_nonempty_line(raw: &str) -> String {
     let body = if let Some(rest) = raw.trim_start().strip_prefix("---")
         && let Some(end) = rest.find("\n---")
@@ -223,7 +190,7 @@ fn discover_plugin_assets(
                 let Ok(raw) = std::fs::read_to_string(&skill_file) else {
                     continue;
                 };
-                let (fm_name, fm_desc) = parse_markdown_frontmatter(&raw);
+                let (fm_name, fm_desc) = carnot_core::parse_frontmatter(&raw);
                 let fallback_name = skill_file
                     .parent()
                     .and_then(|p| p.file_name())
@@ -253,7 +220,7 @@ fn discover_plugin_assets(
             let Ok(raw) = std::fs::read_to_string(&f) else {
                 continue;
             };
-            let (fm_name, fm_desc) = parse_markdown_frontmatter(&raw);
+            let (fm_name, fm_desc) = carnot_core::parse_frontmatter(&raw);
             let stem = f
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -281,7 +248,7 @@ fn discover_plugin_assets(
             let Ok(raw) = std::fs::read_to_string(&f) else {
                 continue;
             };
-            let (fm_name, fm_desc) = parse_markdown_frontmatter(&raw);
+            let (fm_name, fm_desc) = carnot_core::parse_frontmatter(&raw);
             let stem = f
                 .file_stem()
                 .and_then(|s| s.to_str())

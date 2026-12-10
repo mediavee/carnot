@@ -1,31 +1,11 @@
 //! Anthropic Messages SSE frame framing and incremental block assembly.
 
 use crate::StreamEvent;
-use crate::compat::repair_json;
+use crate::compat::parse_tool_args;
 use carnot_core::{CacheTtl, ContentBlock, ContentOrigin, StopReason, Usage};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use tokio::sync::mpsc;
-
-/// Finds the next SSE frame delimiter (`\n\n` or `\r\n\r\n`) in raw bytes.
-pub fn find_sse_frame_end(buf: &[u8]) -> Option<(usize, usize)> {
-    let mut i = 0;
-    while i + 1 < buf.len() {
-        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
-            return Some((i, 2));
-        }
-        if i + 3 < buf.len()
-            && buf[i] == b'\r'
-            && buf[i + 1] == b'\n'
-            && buf[i + 2] == b'\r'
-            && buf[i + 3] == b'\n'
-        {
-            return Some((i, 4));
-        }
-        i += 1;
-    }
-    None
-}
 
 #[derive(Default)]
 pub(super) struct SseParseState {
@@ -63,20 +43,7 @@ impl BlockBuilder {
                 origin: Some(origin.clone()),
             },
             Self::ToolUse { id, name, json_buf } => {
-                let trimmed = json_buf.trim();
-                let (input, invalid_json) = if trimmed.is_empty() {
-                    (json!({}), None)
-                } else if let Some(v) = repair_json(trimmed) {
-                    (v, None)
-                } else {
-                    let err = serde_json::from_str::<Value>(trimmed)
-                        .err()
-                        .map_or_else(|| "invalid JSON".into(), |e| e.to_string());
-                    (
-                        json!({}),
-                        Some(format!("malformed tool JSON ({err}): {trimmed}")),
-                    )
-                };
+                let (input, invalid_json) = parse_tool_args(&json_buf);
                 ContentBlock::ToolUse {
                     id,
                     name,
@@ -103,26 +70,16 @@ impl BlockBuilder {
     }
 }
 
-pub(super) async fn handle_sse_frame(
-    frame: &str,
+/// Applies one event payload to `state`. Returns `(message, retryable)` for an in-stream error.
+pub(super) async fn handle_sse_data(
+    data: &str,
     state: &mut SseParseState,
     default_ttl: CacheTtl,
     wire_hook: Option<&dyn super::AnthropicWireHook>,
     declared_tools: &[String],
     tx: &mpsc::Sender<StreamEvent>,
 ) -> Option<(String, bool)> {
-    let mut data_parts: Vec<&str> = Vec::new();
-    for line in frame.lines() {
-        let line = line.trim_end_matches('\r');
-        if let Some(rest) = line.strip_prefix("data:") {
-            data_parts.push(rest.strip_prefix(' ').unwrap_or(rest));
-        }
-    }
-    if data_parts.is_empty() {
-        return None;
-    }
-    let joined = data_parts.join("\n");
-    let Ok(v) = serde_json::from_str::<Value>(&joined) else {
+    let Ok(v) = serde_json::from_str::<Value>(data) else {
         return None;
     };
 
@@ -246,20 +203,7 @@ pub(super) async fn handle_sse_frame(
         Some("content_block_stop") => {
             let idx = v.get("index").and_then(Value::as_u64).unwrap_or(0);
             if let Some(BlockBuilder::ToolUse { id, name, json_buf }) = state.blocks.get(&idx) {
-                let trimmed = json_buf.trim();
-                let (input, invalid_json) = if trimmed.is_empty() {
-                    (json!({}), None)
-                } else if let Some(val) = repair_json(trimmed) {
-                    (val, None)
-                } else {
-                    let err = serde_json::from_str::<Value>(trimmed)
-                        .err()
-                        .map_or_else(|| "invalid JSON".into(), |e| e.to_string());
-                    (
-                        json!({}),
-                        Some(format!("malformed tool JSON ({err}): {trimmed}")),
-                    )
-                };
+                let (input, invalid_json) = parse_tool_args(json_buf);
                 let _ = tx
                     .send(StreamEvent::ToolCallReady {
                         id: id.clone(),

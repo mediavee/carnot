@@ -1,13 +1,15 @@
+use carnot_core::fsutil::{Durability, FileLock, FileMode, atomic_write};
 use carnot_core::{CarnotError, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// How long a spilled blob is kept. Blobs are raw tool output that may hold secrets, and a
+/// session only reads back what it spilled recently.
+pub const CAS_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// Metadata for an immutable text blob stored under `.carnot/h/<blake3>.log`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +28,7 @@ pub struct CasHandle {
 struct CasLocation {
     root: PathBuf,
     display_prefix: String,
+    is_fallback: bool,
 }
 
 /// Atomic, read-verified, 256-bit BLAKE3 file-handle store.
@@ -36,6 +39,8 @@ struct CasLocation {
 pub struct CasStore {
     workspace_root: PathBuf,
     location: Arc<OnceLock<CasLocation>>,
+    /// Serializes GC passes against concurrent `put_bytes` dedup refreshes in the same process.
+    io_gate: Arc<RwLock<()>>,
 }
 
 impl CasStore {
@@ -56,6 +61,7 @@ impl CasStore {
         Ok(Self {
             workspace_root: workspace_root.to_path_buf(),
             location: Arc::new(OnceLock::new()),
+            io_gate: Arc::new(RwLock::new(())),
         })
     }
 
@@ -63,8 +69,10 @@ impl CasStore {
         if let Some(loc) = self.location.get() {
             return Ok(loc);
         }
-        let local_root = self.workspace_root.join(".carnot").join("h");
-        let already_existed = local_root.is_dir();
+        let local_parent = self.workspace_root.join(".carnot");
+        let local_root = local_parent.join("h");
+        let no_symlink = !is_symlink(&local_parent) && !is_symlink(&local_root);
+        let already_existed = no_symlink && is_real_dir(&local_root);
         let probe_nonce = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -72,7 +80,10 @@ impl CasStore {
             ".carnot-probe-{}-{probe_nonce}",
             std::process::id()
         ));
-        let local_ok = fs::create_dir_all(&local_root).is_ok()
+        let local_ok = no_symlink
+            && fs::create_dir_all(&local_root).is_ok()
+            && is_real_dir(&local_parent)
+            && is_real_dir(&local_root)
             && fs::File::create(&probe)
                 .map(|_| {
                     let _ = fs::remove_file(&probe);
@@ -81,24 +92,34 @@ impl CasStore {
         let computed = if local_ok {
             ensure_git_exclude(&self.workspace_root);
             if already_existed {
-                // Lazy one-shot hygiene: prune CAS blobs older than 7 days so `.carnot/h/` never grows unbounded.
-                let _ = gc_dir_older_than(&local_root, Duration::from_secs(7 * 24 * 3600));
+                // Lazy one-shot hygiene so `.carnot/h/` never grows unbounded.
+                let _guard = self
+                    .io_gate
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                gc_dir_older_than(&local_root, CAS_RETENTION, false);
             }
             CasLocation {
                 root: local_root,
                 display_prefix: ".carnot/h".to_string(),
+                is_fallback: false,
             }
         } else {
             let fallback_root = Self::fallback_root(&self.workspace_root);
-            let fb_existed = fallback_root.is_dir();
+            let fb_existed = is_real_dir(&fallback_root);
             fs::create_dir_all(&fallback_root)?;
             if fb_existed {
-                let _ = gc_dir_older_than(&fallback_root, Duration::from_secs(7 * 24 * 3600));
+                let _guard = self
+                    .io_gate
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                gc_dir_older_than(&fallback_root, CAS_RETENTION, true);
             }
             let display_prefix = fallback_root.to_string_lossy().to_string();
             CasLocation {
                 root: fallback_root,
                 display_prefix,
+                is_fallback: true,
             }
         };
         let _ = self.location.set(computed);
@@ -125,6 +146,14 @@ impl CasStore {
         let lines = bytes.iter().filter(|&&b| b == b'\n').count()
             + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
 
+        // Hold the shared in-process and cross-process CAS locks while verifying/refreshing or
+        // installing the blob so concurrent GC can never unlink a blob we just reused or wrote.
+        let _inproc = self
+            .io_gate
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _cross = FileLock::acquire_shared(&loc.root.join(".cas.lock"))?;
+
         // Dedup only on a verified digest: a truncated, torn or tampered blob of the right
         // length must be replaced, or a later verified read (Undo) would fail.
         if let Ok(mut existing) = open_for_mtime_refresh(&path)
@@ -144,22 +173,10 @@ impl CasStore {
             });
         }
 
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = loc.root.join(format!(
-            ".{hash}.{}.{}.{seq}.tmp",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
         // No fsync: a blob lost on power failure fails verification on read and is rewritten on the
         // next put, so a disk barrier per spill buys nothing. The rename also atomically replaces
         // a corrupt blob without a window where readers see no file.
-        fs::write(&tmp, bytes)?;
-        if let Err(e) = fs::rename(&tmp, &path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
+        atomic_write(&path, bytes, FileMode::PreserveExisting, Durability::None)?;
 
         Ok(CasHandle {
             hash,
@@ -203,18 +220,31 @@ impl CasStore {
     }
 
     /// Removes handle blobs older than `max_age` (hygiene for logs that may contain secrets).
+    /// A store that has not spilled yet is not created: its workspace directory and its temp
+    /// fallback are pruned only where real, non-symlink directories already exist.
     pub fn gc_older_than(&self, max_age: Duration) -> Result<usize> {
-        let dir = if let Some(loc) = self.location.get() {
-            loc.root.clone()
-        } else {
-            let local = self.workspace_root.join(".carnot").join("h");
-            if local.is_dir() {
-                local
-            } else {
-                return Ok(0);
-            }
+        let _inproc = self
+            .io_gate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dirs = match self.location.get() {
+            Some(loc) => vec![(loc.root.clone(), loc.is_fallback)],
+            None => vec![
+                (self.workspace_root.join(".carnot").join("h"), false),
+                (Self::fallback_root(&self.workspace_root), true),
+            ],
         };
-        gc_dir_older_than(&dir, max_age)
+        let mut removed = 0;
+        for (dir, is_fallback) in &dirs {
+            removed += gc_dir_older_than(dir, max_age, *is_fallback);
+        }
+        Ok(removed)
+    }
+
+    /// Removes the blobs that outlived [`CAS_RETENTION`]: the maintenance pass a session runs
+    /// at start, since one that never spills would otherwise never prune.
+    pub fn gc_expired(&self) -> Result<usize> {
+        self.gc_older_than(CAS_RETENTION)
     }
 
     pub fn workspace_root(&self) -> &Path {
@@ -240,20 +270,177 @@ fn file_has_digest(file: &mut fs::File, hash: &str) -> bool {
     std::io::copy(file, &mut hasher).is_ok() && hasher.finalize().to_hex().as_str() == hash
 }
 
-fn gc_dir_older_than(dir: &Path, max_age: Duration) -> Result<usize> {
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
+fn is_lowercase_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Only Carnot-owned CAS blob filenames (`<64-hex>.log`) and their interrupted `atomic_write`
+/// temp siblings (`<.<64-hex>.log.<pid>.<nanos>.<seq>.tmp>`) are eligible for GC deletion.
+fn is_cas_owned_file_name(name: &str) -> bool {
+    if let Some(stem) = name.strip_suffix(".log") {
+        return is_lowercase_hex64(stem);
+    }
+    if let Some(rest) = name.strip_prefix('.').and_then(|s| s.strip_suffix(".tmp"))
+        && let Some((hash, _)) = rest.split_once(".log.")
+    {
+        return is_lowercase_hex64(hash);
+    }
+    false
+}
+
+/// Confined, symlink-safe GC for `<parent>/h` coordinated with `put_bytes` via `.cas.lock`.
+#[cfg(unix)]
+fn gc_dir_older_than(dir: &Path, max_age: Duration, require_uid_match: bool) -> usize {
+    use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, fstat, openat, statat, unlinkat};
+
+    let Some(parent) = dir.parent() else {
+        return 0;
+    };
+    let Some(leaf) = dir.file_name() else {
+        return 0;
+    };
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+    let Ok(parent_fd) = openat(CWD, parent, dir_flags, Mode::empty()) else {
+        return 0;
+    };
+    let Ok(h_fd) = openat(&parent_fd, leaf, dir_flags, Mode::empty()) else {
+        return 0;
+    };
+    if require_uid_match {
+        let my_uid = rustix::process::geteuid().as_raw();
+        let Ok(pst) = fstat(&parent_fd) else {
+            return 0;
+        };
+        let Ok(hst) = fstat(&h_fd) else {
+            return 0;
+        };
+        if pst.st_uid != my_uid || hst.st_uid != my_uid {
+            return 0;
+        }
+    }
+
+    // Exclusive cross-process lock opened relative to the pinned `h_fd` with `O_NOFOLLOW`.
+    let Ok(lock_fd) = openat(
+        &h_fd,
+        ".cas.lock",
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW,
+        Mode::from_raw_mode(0o600),
+    ) else {
+        return 0;
+    };
+    let lock_file = fs::File::from(lock_fd);
+    if lock_file.lock().is_err() {
+        return 0;
+    }
+
     let now = SystemTime::now();
     let mut removed = 0usize;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        // `.tmp` files are leftovers of writes interrupted before their rename.
-        if !matches!(
-            path.extension().and_then(|s| s.to_str()),
-            Some("log" | "tmp")
-        ) {
+    let Ok(mut entries) = Dir::read_from(&h_fd) else {
+        let _ = lock_file.unlock();
+        return 0;
+    };
+    let mut candidates: Vec<String> = Vec::new();
+    while let Some(Ok(entry)) = entries.next() {
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if is_cas_owned_file_name(name) {
+            candidates.push(name.to_string());
+        }
+    }
+    drop(entries);
+
+    for name in candidates {
+        let Ok(st) = statat(&h_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
             continue;
         }
-        if let Ok(meta) = entry.metadata()
+        let Ok(secs) = u64::try_from(st.st_mtime) else {
+            continue;
+        };
+        let nanos = u32::try_from(st.st_mtime_nsec).unwrap_or(0);
+        let modified = SystemTime::UNIX_EPOCH + Duration::new(secs, nanos);
+        if let Ok(age) = now.duration_since(modified)
+            && age > max_age
+            && unlinkat(&h_fd, name.as_str(), AtFlags::empty()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    let _ = lock_file.unlock();
+    removed
+}
+
+#[cfg(windows)]
+fn gc_dir_older_than(dir: &Path, max_age: Duration, _require_uid_match: bool) -> usize {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_SHARE_READ: u32 = 0x0001;
+    const FILE_SHARE_WRITE: u32 = 0x0002;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let open_pinned_dir = |p: &Path| -> Option<fs::File> {
+        let h = OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(p)
+            .ok()?;
+        let m = h.metadata().ok()?;
+        if !m.is_dir() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+        Some(h)
+    };
+
+    let Some(parent) = dir.parent() else {
+        return 0;
+    };
+    // Pin both `<parent>` and `<parent>/h` without `FILE_SHARE_DELETE` so neither can be renamed
+    // or swapped for a directory junction during the GC scan and unlink pass.
+    let Some(_pinned_parent) = open_pinned_dir(parent) else {
+        return 0;
+    };
+    let Some(_pinned_dir) = open_pinned_dir(dir) else {
+        return 0;
+    };
+    let Ok(_cross) = FileLock::acquire(&dir.join(".cas.lock")) else {
+        return 0;
+    };
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in read_dir.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_cas_owned_file_name(name) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_file()
+            && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
             && let Ok(modified) = meta.modified()
             && let Ok(age) = now.duration_since(modified)
             && age > max_age
@@ -262,7 +449,48 @@ fn gc_dir_older_than(dir: &Path, max_age: Duration) -> Result<usize> {
             removed += 1;
         }
     }
-    Ok(removed)
+    removed
+}
+
+#[cfg(not(any(unix, windows)))]
+fn gc_dir_older_than(dir: &Path, max_age: Duration, _require_uid_match: bool) -> usize {
+    let Some(parent) = dir.parent() else {
+        return 0;
+    };
+    if !is_real_dir(parent) || !is_real_dir(dir) {
+        return 0;
+    }
+    let Ok(_cross) = FileLock::acquire(&dir.join(".cas.lock")) else {
+        return 0;
+    };
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in read_dir.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_cas_owned_file_name(name) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_file()
+            && let Ok(modified) = meta.modified()
+            && let Ok(age) = now.duration_since(modified)
+            && age > max_age
+            && fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Appends `.carnot/` to the repo's exact git exclude file in pure Rust (0 subprocesses!)
@@ -413,6 +641,82 @@ mod tests {
     }
 
     #[test]
+    fn gc_expired_prunes_only_blobs_past_retention_and_never_creates_the_store() {
+        let dir = std::env::temp_dir().join(format!("carnot-cas-gc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let age = |path: &Path, by: Duration| {
+            open_for_mtime_refresh(path)
+                .and_then(|f| f.set_modified(SystemTime::now() - by))
+                .expect("age blob");
+        };
+
+        let store = CasStore::open(&dir).expect("open cas");
+        assert_eq!(store.gc_expired().expect("gc on a clean workspace"), 0);
+        assert!(
+            !dir.join(".carnot").exists(),
+            "gc must not create the store"
+        );
+
+        let stale = store.put_text("token=old-secret\n").expect("put stale");
+        let recent = store.put_text("recent output\n").expect("put recent");
+        age(&stale.path, CAS_RETENTION + Duration::from_secs(3600));
+        age(&recent.path, CAS_RETENTION / 2);
+        assert_eq!(store.gc_expired().expect("gc"), 1);
+        assert!(!stale.path.exists(), "a blob past retention is removed");
+        assert!(recent.path.is_file(), "a blob inside retention is kept");
+
+        // A later session that never spills still prunes what it finds on disk.
+        age(&recent.path, CAS_RETENTION + Duration::from_secs(3600));
+        let idle_session = CasStore::open(&dir).expect("reopen cas");
+        assert_eq!(idle_session.gc_expired().expect("gc without a spill"), 1);
+        assert!(!recent.path.exists());
+
+        // Non-CAS `.log`/`.tmp` files and symlinks inside `.carnot/h` must never be removed.
+        let h_dir = dir.join(".carnot").join("h");
+        let foreign_log = h_dir.join("app.log");
+        let foreign_tmp = h_dir.join("notes.tmp");
+        let cas_tmp = h_dir.join(format!(".{}.log.1234.5678.0.tmp", "a".repeat(64)));
+        fs::write(&foreign_log, "keep").expect("write foreign log");
+        fs::write(&foreign_tmp, "keep").expect("write foreign tmp");
+        fs::write(&cas_tmp, "leftover").expect("write cas tmp");
+        age(&foreign_log, CAS_RETENTION + Duration::from_secs(3600));
+        age(&foreign_tmp, CAS_RETENTION + Duration::from_secs(3600));
+        age(&cas_tmp, CAS_RETENTION + Duration::from_secs(3600));
+        assert_eq!(
+            idle_session.gc_expired().expect("gc filters names"),
+            1,
+            "only the Carnot CAS temp sibling is eligible"
+        );
+        assert!(foreign_log.is_file(), "foreign .log must stay");
+        assert!(foreign_tmp.is_file(), "foreign .tmp must stay");
+        assert!(!cas_tmp.exists(), "expired CAS .tmp sibling is removed");
+
+        #[cfg(unix)]
+        {
+            // A symlinked `.carnot/h` directory must never be traversed or pruned.
+            let outside =
+                std::env::temp_dir().join(format!("carnot-cas-outside-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&outside).expect("mkdir outside");
+            let victim = outside.join(format!("{}.log", "b".repeat(64)));
+            fs::write(&victim, "outside").expect("write victim");
+            age(&victim, CAS_RETENTION + Duration::from_secs(3600));
+
+            let sym_ws =
+                std::env::temp_dir().join(format!("carnot-cas-symws-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(sym_ws.join(".carnot")).expect("mkdir .carnot");
+            std::os::unix::fs::symlink(&outside, sym_ws.join(".carnot").join("h"))
+                .expect("symlink h");
+            let sym_store = CasStore::open(&sym_ws).expect("open sym store");
+            assert_eq!(sym_store.gc_expired().expect("gc ignores symlink dir"), 0);
+            assert!(victim.is_file(), "file behind symlinked dir must stay");
+            let _ = fs::remove_dir_all(&sym_ws);
+            let _ = fs::remove_dir_all(&outside);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn open_is_lazy_and_does_not_pollute_clean_workspace() {
         let dir = std::env::temp_dir().join(format!("carnot-cas-lazy-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("mkdir");
@@ -458,6 +762,6 @@ mod tests {
 
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
         let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(store.root().parent().unwrap_or(store.root()));
+        let _ = fs::remove_dir_all(store.root().parent().unwrap_or_else(|| store.root()));
     }
 }

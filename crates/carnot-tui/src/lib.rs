@@ -13,10 +13,10 @@ mod render;
 mod state;
 mod theme;
 
-use crate::format::{fmt_tokens, summarize_tool_call};
 use crate::state::{
     NoticeKind, PendingPermission, PendingQuestion, PermissionReply, TuiApp, UiMsg,
 };
+use carnot::display::{fmt_tokens, summarize_tool_call};
 use carnot::{
     Agent, PermissionBroker, ToolGateDecision, UserQuestion, UserQuestionAnswer, UserQuestionBroker,
 };

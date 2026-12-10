@@ -165,44 +165,36 @@ pub struct Agent {
     last_emitted_date: Mutex<Option<String>>,
 }
 
+/// Where a constructor takes its session from.
+enum SessionSource<'a> {
+    /// A new, empty session.
+    Fresh { persist: bool },
+    /// A JSONL session on disk, continued in place or (`fork_persist`) copied into a new session.
+    Disk {
+        path: &'a Path,
+        fork_persist: Option<bool>,
+    },
+    /// An in-memory snapshot of a parent agent's conversation.
+    Snapshot {
+        persist: bool,
+        parent_messages: &'a [Arc<Message>],
+        checkpoint_index: Option<usize>,
+        cache_key_id: Option<String>,
+    },
+}
+
 impl Agent {
     pub fn new(
         config: CarnotConfig,
         provider: Arc<dyn Provider>,
-        mut tools: ToolRegistry,
-        mut modules: Vec<Arc<dyn Module>>,
+        tools: ToolRegistry,
+        modules: Vec<Arc<dyn Module>>,
         persist_session: bool,
     ) -> Result<Self> {
-        let question_broker = register_agent_tools(&config, &mut tools, &mut modules);
-
-        let tool_specs = tool_search::effective_tools_for_provider(
-            &tools.specs(),
-            provider.supports_native_tool_search(),
-        );
-        let static_prompt = effective_static_system_prompt(&config);
-        let wire_prefix_hash = carnot_session::compute_wire_prefix_hash(
-            &static_prompt,
-            &tool_specs,
-            &config.native_web,
-        );
-        let session_dir = persist_session.then_some(config.session_dir.as_path());
-        let session = SessionStore::create_with_wire_prefix(
-            session_dir,
-            Some(config.workspace_root.clone()),
-            config.model.clone(),
-            static_prompt,
-            tool_specs,
-            wire_prefix_hash,
-        )?;
-        Ok(Self::from_session(
-            config,
-            provider,
-            tools,
-            modules,
-            session,
-            false,
-            question_broker,
-        ))
+        let source = SessionSource::Fresh {
+            persist: persist_session,
+        };
+        Self::open(config, provider, tools, modules, source)
     }
 
     /// Resumes an existing crash-safe JSONL v2 session from disk (`carnot --resume` & ACP `session/load`).
@@ -210,26 +202,14 @@ impl Agent {
         session_path: &Path,
         config: CarnotConfig,
         provider: Arc<dyn Provider>,
-        mut tools: ToolRegistry,
-        mut modules: Vec<Arc<dyn Module>>,
+        tools: ToolRegistry,
+        modules: Vec<Arc<dyn Module>>,
     ) -> Result<Self> {
-        let question_broker = register_agent_tools(&config, &mut tools, &mut modules);
-        let mut session = SessionStore::load(session_path)?;
-        let _ = session.repair_dangling_tool_uses()?;
-        let already_started = !session.active_messages().is_empty();
-        let mut agent = Self::from_session(
-            config,
-            provider,
-            tools,
-            modules,
-            session,
-            already_started,
-            question_broker,
-        );
-        if already_started {
-            agent.active_segment.get_mut().sensors.mark_resumed();
-        }
-        Ok(agent)
+        let source = SessionSource::Disk {
+            path: session_path,
+            fork_persist: None,
+        };
+        Self::open(config, provider, tools, modules, source)
     }
 
     /// Forks a saved JSONL v2 session from disk into a brand-new session (`carnot --resume <id> --fork`),
@@ -238,29 +218,15 @@ impl Agent {
         session_path: &Path,
         config: CarnotConfig,
         provider: Arc<dyn Provider>,
-        mut tools: ToolRegistry,
-        mut modules: Vec<Arc<dyn Module>>,
+        tools: ToolRegistry,
+        modules: Vec<Arc<dyn Module>>,
         persist_session: bool,
     ) -> Result<Self> {
-        let question_broker = register_agent_tools(&config, &mut tools, &mut modules);
-        let original = SessionStore::load_readonly(session_path)?;
-        let session_dir = persist_session.then_some(config.session_dir.as_path());
-        let mut forked = original.fork(session_dir)?;
-        let _ = forked.repair_dangling_tool_uses()?;
-        let already_started = !forked.active_messages().is_empty();
-        let mut agent = Self::from_session(
-            config,
-            provider,
-            tools,
-            modules,
-            forked,
-            already_started,
-            question_broker,
-        );
-        if already_started {
-            agent.active_segment.get_mut().sensors.mark_resumed();
-        }
-        Ok(agent)
+        let source = SessionSource::Disk {
+            path: session_path,
+            fork_persist: Some(persist_session),
+        };
+        Self::open(config, provider, tools, modules, source)
     }
 
     /// Creates a new `Agent` initialized from a parent conversation snapshot (zero-copy `Arc<Message>`
@@ -295,39 +261,97 @@ impl Agent {
     pub fn new_forked_with_cache_key(
         config: CarnotConfig,
         provider: Arc<dyn Provider>,
-        mut tools: ToolRegistry,
-        mut modules: Vec<Arc<dyn Module>>,
+        tools: ToolRegistry,
+        modules: Vec<Arc<dyn Module>>,
         persist_session: bool,
         parent_messages: &[Arc<Message>],
         checkpoint_index: Option<usize>,
         inherited_cache_key_id: Option<String>,
     ) -> Result<Self> {
-        let question_broker = register_agent_tools(&config, &mut tools, &mut modules);
-        let tool_specs = tool_search::effective_tools_for_provider(
-            &tools.specs(),
-            provider.supports_native_tool_search(),
-        );
-        let static_prompt = effective_static_system_prompt(&config);
-        let wire_prefix_hash = carnot_session::compute_wire_prefix_hash(
-            &static_prompt,
-            &tool_specs,
-            &config.native_web,
-        );
-        let session_dir = persist_session.then_some(config.session_dir.as_path());
-        let session = SessionStore::from_forked_snapshot_with_wire_prefix(
-            session_dir,
-            Some(config.workspace_root.clone()),
-            config.model.clone(),
-            static_prompt,
-            tool_specs,
+        let source = SessionSource::Snapshot {
+            persist: persist_session,
             parent_messages,
             checkpoint_index,
-            inherited_cache_key_id,
-            Some(wire_prefix_hash),
-        )?;
-        let inherited_tail = session.active_messages().len().checked_sub(1);
-        let already_started = inherited_tail.is_some();
-        let agent = Self::from_session(
+            cache_key_id: inherited_cache_key_id,
+        };
+        Self::open(config, provider, tools, modules, source)
+    }
+
+    /// Shared body of every constructor: registers the agent-level tools, opens the session
+    /// `source` describes and builds the agent around it.
+    fn open(
+        config: CarnotConfig,
+        provider: Arc<dyn Provider>,
+        mut tools: ToolRegistry,
+        mut modules: Vec<Arc<dyn Module>>,
+        source: SessionSource<'_>,
+    ) -> Result<Self> {
+        let question_broker = register_agent_tools(&config, &mut tools, &mut modules);
+        let session_dir = |persist: bool| persist.then_some(config.session_dir.as_path());
+        // What a new session header freezes: static prompt, wire tool specs and their hash.
+        let frozen_prefix = || {
+            let tool_specs = tool_search::effective_tools_for_provider(
+                &tools.specs(),
+                provider.supports_native_tool_search(),
+            );
+            let static_prompt = effective_static_system_prompt(&config);
+            let wire_prefix_hash = carnot_session::compute_wire_prefix_hash(
+                &static_prompt,
+                &tool_specs,
+                &config.native_web,
+            );
+            (static_prompt, tool_specs, wire_prefix_hash)
+        };
+        let from_disk = matches!(source, SessionSource::Disk { .. });
+        let from_snapshot = matches!(source, SessionSource::Snapshot { .. });
+
+        let mut session = match source {
+            SessionSource::Fresh { persist } => {
+                let (static_prompt, tool_specs, wire_prefix_hash) = frozen_prefix();
+                SessionStore::create_with_wire_prefix(
+                    session_dir(persist),
+                    Some(config.workspace_root.clone()),
+                    config.model.clone(),
+                    static_prompt,
+                    tool_specs,
+                    wire_prefix_hash,
+                )?
+            }
+            SessionSource::Disk {
+                path,
+                fork_persist: None,
+            } => SessionStore::load(path)?,
+            SessionSource::Disk {
+                path,
+                fork_persist: Some(persist),
+            } => SessionStore::load_readonly(path)?.fork(session_dir(persist))?,
+            SessionSource::Snapshot {
+                persist,
+                parent_messages,
+                checkpoint_index,
+                cache_key_id,
+            } => {
+                let (static_prompt, tool_specs, wire_prefix_hash) = frozen_prefix();
+                SessionStore::from_forked_snapshot_with_wire_prefix(
+                    session_dir(persist),
+                    Some(config.workspace_root.clone()),
+                    config.model.clone(),
+                    static_prompt,
+                    tool_specs,
+                    parent_messages,
+                    checkpoint_index,
+                    cache_key_id,
+                    Some(wire_prefix_hash),
+                )?
+            }
+        };
+        if from_disk {
+            let _ = session.repair_dangling_tool_uses()?;
+        }
+        let last_message = session.active_messages().len().checked_sub(1);
+        let already_started = last_message.is_some();
+
+        let mut agent = Self::from_session(
             config,
             provider,
             tools,
@@ -336,9 +360,12 @@ impl Agent {
             already_started,
             question_broker,
         );
-        *agent.inherited_tail.try_lock().map_err(|_| {
-            carnot_core::CarnotError::Session("fresh agent state is locked".into())
-        })? = inherited_tail;
+        if from_disk && already_started {
+            agent.active_segment.get_mut().sensors.mark_resumed();
+        }
+        if from_snapshot {
+            *agent.inherited_tail.get_mut() = last_message;
+        }
         Ok(agent)
     }
 

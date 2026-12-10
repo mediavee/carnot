@@ -17,19 +17,19 @@ use crate::{
     BoundaryAction, BoxFuture, CompactionHookAction, CompactionHookContext, Module,
     ToolGateDecision, TurnBoundarySnapshot,
 };
+use carnot_core::jsonrpc::{DEFAULT_MAX_MESSAGE_BYTES, Framing, JsonRpcPeer, PeerError};
 use carnot_core::{CarnotConfig, CarnotError, Result, ToolEffects, ToolOutput, ToolSpec};
 use carnot_sandbox::apply_safe_env;
 use carnot_tools::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_EXT_TIMEOUT_MS: u64 = 5_000;
@@ -243,24 +243,13 @@ pub async fn load_dropin_extensions(
     Ok(modules)
 }
 
-/// Lock-free multiplexed JSON-RPC 2.0 stdio connection to one extension child process.
+/// Multiplexed JSON-RPC 2.0 stdio connection to one extension child process.
+#[derive(Debug)]
 struct ExtConn {
     ext_name: String,
-    write_tx: mpsc::Sender<Vec<u8>>,
-    pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
-    closed: Arc<AtomicBool>,
-    next_id: AtomicU64,
+    peer: JsonRpcPeer,
     timeout: Duration,
     _child: Mutex<Child>,
-}
-
-impl std::fmt::Debug for ExtConn {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExtConn")
-            .field("ext_name", &self.ext_name)
-            .field("closed", &self.closed.load(Ordering::Relaxed))
-            .finish_non_exhaustive()
-    }
 }
 
 impl ExtConn {
@@ -277,7 +266,7 @@ impl ExtConn {
             message: format!("failed to spawn `{}`: {e}", spec.command),
         })?;
 
-        let mut stdin = child.stdin.take().ok_or_else(|| CarnotError::Extension {
+        let stdin = child.stdin.take().ok_or_else(|| CarnotError::Extension {
             extension: spec.name.clone(),
             message: "missing stdin".into(),
         })?;
@@ -286,72 +275,17 @@ impl ExtConn {
             message: "missing stdout".into(),
         })?;
 
-        let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(256);
-        let pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value>>>>> =
-            Arc::new(StdMutex::new(HashMap::new()));
-        let closed = Arc::new(AtomicBool::new(false));
-
-        let closed_w = Arc::clone(&closed);
-        tokio::spawn(async move {
-            while let Some(bytes) = write_rx.recv().await {
-                if stdin.write_all(&bytes).await.is_err() || stdin.flush().await.is_err() {
-                    break;
-                }
-            }
-            closed_w.store(true, Ordering::Release);
-        });
-
-        let pending_r = Arc::clone(&pending);
-        let closed_r = Arc::clone(&closed);
-        let name_r = spec.name.clone();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout);
-            let mut buf = String::new();
-            loop {
-                buf.clear();
-                match reader.read_line(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let Ok(v) = serde_json::from_str::<Value>(&buf) else {
-                            continue;
-                        };
-                        if let Some(id) = v.get("id").and_then(Value::as_u64)
-                            && let Some(tx) = pending_r
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .remove(&id)
-                        {
-                            let res = if let Some(err) = v.get("error") {
-                                Err(CarnotError::Extension {
-                                    extension: name_r.clone(),
-                                    message: err.to_string(),
-                                })
-                            } else {
-                                Ok(v.get("result").cloned().unwrap_or(Value::Null))
-                            };
-                            let _ = tx.send(res);
-                        }
-                    }
-                }
-            }
-            closed_r.store(true, Ordering::Release);
-            let mut map = pending_r
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (_, tx) in map.drain() {
-                let _ = tx.send(Err(CarnotError::Extension {
-                    extension: name_r.clone(),
-                    message: "extension process closed stdout".into(),
-                }));
-            }
-        });
-
+        // Extensions only answer: a request one sends is refused, a notification dropped.
+        let peer = JsonRpcPeer::spawn(
+            stdout,
+            stdin,
+            Framing::Lines,
+            DEFAULT_MAX_MESSAGE_BYTES,
+            Arc::new(()),
+        );
         let mut conn = Self {
             ext_name: spec.name.clone(),
-            write_tx,
-            pending,
-            closed,
-            next_id: AtomicU64::new(1),
+            peer,
             timeout: Duration::from_millis(DEFAULT_EXT_TIMEOUT_MS),
             _child: Mutex::new(child),
         };
@@ -367,7 +301,7 @@ impl ExtConn {
     }
 
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.peer.is_closed()
     }
 
     async fn call_raw(
@@ -376,76 +310,32 @@ impl ExtConn {
         params: Value,
         cancel: Option<&CancellationToken>,
     ) -> Result<Value> {
+        let fail = |message: String| CarnotError::Extension {
+            extension: self.ext_name.clone(),
+            message,
+        };
         if self.is_closed() {
-            return Err(CarnotError::Extension {
-                extension: self.ext_name.clone(),
-                message: "extension process is closed".into(),
-            });
+            return Err(fail("extension process is closed".into()));
         }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, tx);
-
-        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let mut line = serde_json::to_vec(&req)?;
-        line.push(b'\n');
-
-        if self.write_tx.send(line).await.is_err() {
-            self.closed.store(true, Ordering::Release);
-            self.pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
-            return Err(CarnotError::Extension {
-                extension: self.ext_name.clone(),
-                message: "extension process closed stdin".into(),
-            });
-        }
-
-        let timed = async {
+        let cancelled = async {
             match cancel {
-                Some(tok) => tokio::select! {
-                    () = tok.cancelled() => Err(CarnotError::Cancelled),
-                    r = tokio::time::timeout(self.timeout, rx) => match r {
-                        Ok(Ok(val)) => val,
-                        Ok(Err(_)) => Err(CarnotError::Extension {
-                            extension: self.ext_name.clone(),
-                            message: "extension disconnected before replying".into(),
-                        }),
-                        Err(_) => Err(CarnotError::Extension {
-                            extension: self.ext_name.clone(),
-                            message: format!("hook `{method}` timed out after {}ms", self.timeout.as_millis()),
-                        }),
-                    }
-                },
-                None => match tokio::time::timeout(self.timeout, rx).await {
-                    Ok(Ok(val)) => val,
-                    Ok(Err(_)) => Err(CarnotError::Extension {
-                        extension: self.ext_name.clone(),
-                        message: "extension disconnected before replying".into(),
-                    }),
-                    Err(_) => Err(CarnotError::Extension {
-                        extension: self.ext_name.clone(),
-                        message: format!(
-                            "hook `{method}` timed out after {}ms",
-                            self.timeout.as_millis()
-                        ),
-                    }),
-                },
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
             }
-        }
-        .await;
-
-        if timed.is_err() {
-            self.pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
-        }
-        timed
+        };
+        self.peer
+            .request(method, params, self.timeout, cancelled)
+            .await
+            .map_err(|e| match e {
+                PeerError::Rpc(error) => fail(error.to_string()),
+                PeerError::Cancelled => CarnotError::Cancelled,
+                PeerError::Timeout => fail(format!(
+                    "hook `{method}` timed out after {}ms",
+                    self.timeout.as_millis()
+                )),
+                PeerError::WriteClosed => fail("extension process closed stdin".into()),
+                PeerError::ReadClosed => fail("extension process closed stdout".into()),
+            })
     }
 }
 

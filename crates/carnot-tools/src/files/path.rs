@@ -1,42 +1,12 @@
-//! Workspace path confinement, magic-byte image detection, and atomic permission-preserving writes.
+//! Workspace path confinement and atomic permission-preserving writes.
 
 use carnot_core::Result;
+use carnot_core::fsutil::{Durability, FileMode, atomic_write, normalize_lexical};
 use carnot_sandbox::WorkspaceDenyPolicy;
 use serde_json::Value;
 use std::fs;
-use std::io::{Read as _, Write};
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
-
-/// Detects binary raster image formats by magic bytes (PNG, JPEG, GIF87a/89a, WebP).
-/// SVG stays plain UTF-8 text so models can inspect and edit it directly.
-pub(super) fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
-        Some("image/png")
-    } else if bytes.len() >= 3 && &bytes[..3] == b"\xFF\xD8\xFF" {
-        Some("image/jpeg")
-    } else if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
-}
-
-/// Lexically normalizes `.` and `..` without hitting the filesystem.
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
 
 /// Resolves a candidate path while following existing AND dangling symlinks up to 16 hops
 /// so a dangling symlink (`workspace/escape -> /etc/nonexistent`) can never bypass confinement.
@@ -445,53 +415,25 @@ pub(super) fn atomic_write_confined(
     reject_protected_git_write(workspace_root, &target)?;
     reject_denied_workspace_path(workspace_root, deny, &path.to_string_lossy(), &target)?;
 
-    let existing_perms = fs::metadata(&target).ok().map(|m| m.permissions());
-
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
     }
-
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let tmp = target.with_file_name(format!(".{file_name}.carnot-tmp-{}", uuid::Uuid::new_v4()));
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        carnot_core::fast_fsync(&f)?;
-        if let Some(perms) = existing_perms {
-            fs::set_permissions(&tmp, perms)?;
-        }
-        fs::rename(&tmp, &target)?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("atomic write {}: {e}", target.display()));
-    }
-    Ok(())
+    atomic_write(
+        &target,
+        content.as_bytes(),
+        FileMode::PreserveExisting,
+        Durability::Fast,
+    )
+    .map_err(|e| format!("atomic write {}: {e}", target.display()))
 }
 
 /// Atomic byte write (`tmp + fsync + rename`) preserving permissions (used by CAS undo).
 pub(crate) fn atomic_write_raw_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
-    let tmp = parent.join(format!(".carnot-undo-{}.tmp", uuid::Uuid::new_v4()));
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        carnot_core::fast_fsync(&f)?;
-    }
-    if let Some(p) = existing_perms {
-        let _ = fs::set_permissions(&tmp, p);
-    }
-    if let Err(e) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(())
+    Ok(atomic_write(
+        target,
+        bytes,
+        FileMode::PreserveExisting,
+        Durability::Fast,
+    )?)
 }

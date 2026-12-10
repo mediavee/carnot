@@ -1,11 +1,11 @@
 //! Slash command dispatch, autocomplete matching, model picker population, and prompt launch.
 
 use crate::TuiPermissionBroker;
-use crate::format::{fmt_tokens, parse_effort, shorten_path};
 use crate::state::{
     ModelChoice, ModelPicker, NoticeKind, SLASH_COMMANDS, SlashSpec, TranscriptItem, TuiApp, UiMsg,
 };
-use carnot::ProviderRegistry;
+use carnot::display::{fmt_tokens, shorten_path};
+use carnot::{ProviderRegistry, ReasoningEffort};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
@@ -85,23 +85,18 @@ impl TuiApp {
     pub(crate) async fn switch_model(&mut self, model_spec: &str, provider_override: Option<&str>) {
         match self.load_registry() {
             Ok(reg) => {
-                let (prov_id, model_id) = reg
-                    .resolve_model_spec(model_spec, provider_override)
-                    .unwrap_or_else(|| {
-                        (
-                            provider_override
-                                .unwrap_or(&self.launch.default_provider)
-                                .to_string(),
-                            model_spec.trim().to_string(),
-                        )
-                    });
-                match reg.build_provider(&prov_id, Some(&model_id)) {
-                    Ok(provider) => {
-                        let cw = reg.context_window_for_model(&model_id);
-                        let max_out = reg.max_output_tokens_for_model(&model_id);
+                let fallback = provider_override.unwrap_or(&self.launch.default_provider);
+                match reg.resolve_spec_and_build(model_spec, provider_override, fallback) {
+                    Ok(target) => {
+                        let (model_id, prov_id) = (target.model_id.clone(), target.provider_id);
                         match self
                             .agent
-                            .set_model(model_id.clone(), provider, cw, max_out)
+                            .set_model(
+                                target.model_id,
+                                target.provider,
+                                target.context_window,
+                                target.max_output_tokens,
+                            )
                             .await
                         {
                             Ok(()) => {
@@ -189,7 +184,7 @@ impl TuiApp {
                         format!("Current effort: {:?}", self.effort),
                         None,
                     );
-                } else if let Some(eff) = parse_effort(rest) {
+                } else if let Some(eff) = ReasoningEffort::parse(rest) {
                     self.agent.set_effort(eff).await;
                     self.effort = eff;
                     self.push_notice(NoticeKind::Success, format!("Effort → {eff:?}"), None);

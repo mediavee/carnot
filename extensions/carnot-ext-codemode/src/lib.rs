@@ -216,9 +216,8 @@ impl CodeModeTool {
         // Spill oversized output losslessly into Carnot's BLAKE3 CAS and return head+tail preview.
         let head_budget = self.config.max_output_bytes / 2;
         let tail_budget = self.config.max_output_bytes.saturating_sub(head_budget);
-        let head_end = floor_char_boundary(&safe_text, head_budget);
-        let tail_start =
-            ceil_char_boundary(&safe_text, safe_text.len().saturating_sub(tail_budget));
+        let head = carnot_core::clip_utf8(&safe_text, head_budget);
+        let tail = carnot_core::clip_utf8_tail(&safe_text, tail_budget);
         let spill_note = if self.cas_handles
             && let Ok(handle) = self.cas.put_bytes(safe_text.as_bytes())
         {
@@ -233,35 +232,8 @@ impl CodeModeTool {
                 safe_text.len()
             )
         };
-        format!(
-            "{}{}{}",
-            &safe_text[..head_end],
-            spill_note,
-            &safe_text[tail_start..]
-        )
+        format!("{head}{spill_note}{tail}")
     }
-}
-
-fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
-    if max_bytes >= s.len() {
-        return s.len();
-    }
-    let mut i = max_bytes;
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-fn ceil_char_boundary(s: &str, min_bytes: usize) -> usize {
-    if min_bytes >= s.len() {
-        return s.len();
-    }
-    let mut i = min_bytes;
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
 }
 
 impl Tool for CodeModeTool {

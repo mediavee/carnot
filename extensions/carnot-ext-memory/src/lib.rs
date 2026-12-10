@@ -14,6 +14,7 @@
 //!     - Crash-safe atomic persistence (`tmp` + `rename`) + human-readable synced `MEMORY.md`.
 
 use carnot_cas::redact_secrets;
+use carnot_core::fsutil::{Durability, FileMode, atomic_write};
 use carnot_core::{CarnotConfig, CarnotError, Result, ToolEffects, ToolOutput, ToolSpec};
 use carnot_ext::{BoxFuture, CompactionHookAction, CompactionHookContext, Module};
 use carnot_tools::{BoxFuture as ToolFuture, Tool};
@@ -212,20 +213,15 @@ fn tokenize(text: &str) -> Vec<String> {
 }
 
 fn atomic_write_file(path: &Path, content: &[u8]) -> Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    std::fs::write(&tmp, content)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(())
+    Ok(atomic_write(
+        path,
+        content,
+        FileMode::PreserveExisting,
+        Durability::None,
+    )?)
 }
 
 fn render_markdown_index(scope_label: &str, entries: &[MemoryEntry]) -> String {

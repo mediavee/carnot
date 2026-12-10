@@ -2,6 +2,7 @@
 
 use super::PendingReplies;
 use super::mapping::{acp_tool_kind, format_tool_title};
+use crate::jsonrpc::{rpc_request, write_frame};
 use carnot_core::{CarnotError, Result, UserQuestion, UserQuestionAnswer};
 use carnot_ext::{BoxFuture, PermissionBroker, ToolGateDecision, UserQuestionBroker};
 use serde_json::{Value, json};
@@ -9,19 +10,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, oneshot};
-
-pub(super) async fn write_frame(
-    stdout: &Arc<Mutex<tokio::io::Stdout>>,
-    frame: &Value,
-) -> std::io::Result<()> {
-    let mut s = serde_json::to_string(frame).unwrap_or_else(|_| "{}".into());
-    s.push('\n');
-    let mut w = stdout.lock().await;
-    w.write_all(s.as_bytes()).await?;
-    w.flush().await
-}
 
 /// Per-session bidirectional ACP `session/request_permission` broker with `allow_always` session cache.
 #[derive(Debug)]
@@ -83,11 +72,10 @@ impl PermissionBroker for AcpPermissionBroker {
             let (tx, rx) = oneshot::channel();
             self.pending.lock().await.insert(req_id, tx);
 
-            let frame = json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": "session/request_permission",
-                "params": {
+            let frame = rpc_request(
+                req_id,
+                "session/request_permission",
+                json!({
                     "sessionId": sid,
                     "toolCall": {
                         "toolCallId": call_id,
@@ -100,8 +88,8 @@ impl PermissionBroker for AcpPermissionBroker {
                         { "optionId": "allow_always", "name": format!("Always allow {effective_tool} in session"), "kind": "allow_always" },
                         { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
                     ]
-                }
-            });
+                }),
+            );
             if let Err(e) = write_frame(&self.stdout, &frame).await {
                 self.pending.lock().await.remove(&req_id);
                 return Ok(ToolGateDecision::Deny {
@@ -177,16 +165,15 @@ impl UserQuestionBroker for AcpQuestionBroker {
             let (tx, rx) = oneshot::channel();
             self.pending.lock().await.insert(rpc_id, tx);
 
-            let frame = json!({
-                "jsonrpc": "2.0",
-                "id": rpc_id,
-                "method": "carnot/ask_user",
-                "params": {
+            let frame = rpc_request(
+                rpc_id,
+                "carnot/ask_user",
+                json!({
                     "sessionId": sid,
                     "requestId": req_tag,
                     "questions": qs,
-                }
-            });
+                }),
+            );
             if let Err(e) = write_frame(&self.stdout, &frame).await {
                 self.pending.lock().await.remove(&rpc_id);
                 return Err(CarnotError::Tool {
@@ -235,11 +222,10 @@ impl UserQuestionBroker for AcpQuestionBroker {
                             })
                         })
                         .collect();
-                    let fb_frame = json!({
-                        "jsonrpc": "2.0",
-                        "id": fb_id,
-                        "method": "session/request_permission",
-                        "params": {
+                    let fb_frame = rpc_request(
+                        fb_id,
+                        "session/request_permission",
+                        json!({
                             "sessionId": sid,
                             "toolCall": {
                                 "toolCallId": req_tag,
@@ -248,8 +234,8 @@ impl UserQuestionBroker for AcpQuestionBroker {
                                 "rawInput": { "questions": qs },
                             },
                             "options": opts,
-                        }
-                    });
+                        }),
+                    );
                     if write_frame(&self.stdout, &fb_frame).await.is_ok()
                         && let Ok(Ok(fb_resp)) =
                             tokio::time::timeout(Duration::from_secs(300), frx).await

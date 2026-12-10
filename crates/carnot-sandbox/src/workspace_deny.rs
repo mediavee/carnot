@@ -8,6 +8,7 @@
 //! - Patterns prefixed with `!` (e.g. `!.env.example`) re-allow previously matched paths.
 //! - On case-insensitive filesystems (macOS, Windows), matching is ASCII case-insensitive.
 
+use carnot_core::fsutil::normalize_lexical;
 use globset::{GlobBuilder, GlobMatcher};
 use std::collections::HashSet;
 use std::fs;
@@ -496,20 +497,6 @@ fn push_escaped_ere_char(out: &mut String, c: char, ascii_case_insensitive: bool
     } else {
         out.push(c);
     }
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 fn path_to_forward_slash(path: &Path) -> String {

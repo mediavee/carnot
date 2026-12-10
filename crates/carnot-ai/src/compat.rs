@@ -4,8 +4,8 @@
 //! ZERO provider names or URLs live in this module.
 
 use crate::catalog::UsageMap;
-use carnot_core::{ContentOrigin, RateLimitWindow, Usage};
-use serde_json::{Map, Value};
+use carnot_core::{ContentOrigin, RateLimitWindow, ReasoningEffort, Usage};
+use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
 /// RFC 7396 JSON Merge Patch applied deterministically to a request body.
@@ -271,6 +271,35 @@ fn fnv1a_u128(parts: &[&[u8]]) -> u128 {
 
 fn fnv1a_hex(parts: &[&[u8]]) -> String {
     format!("{:032x}", fnv1a_u128(parts))
+}
+
+/// Parses the argument JSON a model streamed for a tool call, repairing truncation where it can.
+/// Unparseable arguments yield `{}` plus the error text the agent returns as the tool result.
+pub fn parse_tool_args(args: &str) -> (Value, Option<String>) {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        (json!({}), None)
+    } else if let Some(v) = repair_json(trimmed) {
+        (v, None)
+    } else {
+        let err = serde_json::from_str::<Value>(trimmed)
+            .err()
+            .map_or_else(|| "invalid JSON".into(), |e| e.to_string());
+        (
+            json!({}),
+            Some(format!("malformed tool JSON ({err}): {trimmed}")),
+        )
+    }
+}
+
+/// `OpenAI`-style effort value: `xhigh` and `max` are sent as `xhigh` where the model accepts
+/// it, as `high` elsewhere.
+pub(crate) fn openai_effort_label(effort: ReasoningEffort, allow_xhigh: bool) -> &'static str {
+    match effort {
+        ReasoningEffort::Xhigh | ReasoningEffort::Max if allow_xhigh => "xhigh",
+        ReasoningEffort::Xhigh | ReasoningEffort::Max => "high",
+        other => other.as_str(),
+    }
 }
 
 /// Sanitizes foreign tool call IDs to `[a-zA-Z0-9_-]{1,64}` deterministically for cross-provider replay.

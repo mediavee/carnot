@@ -111,7 +111,8 @@ pub fn clip_anchor_text(text: &str, max_chars: usize) -> String {
 
 fn extract_carnot_section<'a>(doc: &'a str, marker: &str) -> Option<&'a str> {
     let start = doc.find(marker)? + marker.len();
-    let rest = doc[start..].strip_prefix('\n').unwrap_or(&doc[start..]);
+    let rest = &doc[start..];
+    let rest = rest.strip_prefix('\n').unwrap_or(rest);
     let end = rest.find("\n[carnot:").unwrap_or(rest.len());
     let body = rest[..end].trim();
     (!body.is_empty()).then_some(body)

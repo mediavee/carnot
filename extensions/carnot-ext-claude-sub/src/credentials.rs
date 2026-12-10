@@ -12,6 +12,7 @@
 
 use carnot_ai::catalog::DynamicAuthSource;
 use carnot_ai::{BoxFuture, build_http_client_for_url};
+use carnot_core::fsutil::{Durability, FileLock, FileMode, atomic_write};
 use carnot_core::{CarnotError, Result};
 use serde_json::Value;
 use std::fmt;
@@ -20,7 +21,6 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::sync::Mutex;
-use uuid::Uuid;
 
 const PROVIDER: &str = "claude-sub";
 
@@ -270,7 +270,7 @@ impl ClaudeCodeSource {
         Ok(renewed.access_token)
     }
 
-    async fn acquire_refresh_lock(&self) -> Result<Option<FileLockGuard>> {
+    async fn acquire_refresh_lock(&self) -> Result<Option<FileLock>> {
         let Some(ref creds_path) = self.credentials_file else {
             return Ok(None);
         };
@@ -562,17 +562,7 @@ pub(crate) fn update_credential_blob(existing: &str, new: &ClaudeCredentials) ->
     serde_json::to_string(&parsed).ok()
 }
 
-struct FileLockGuard {
-    file: std::fs::File,
-}
-
-impl Drop for FileLockGuard {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
-}
-
-fn acquire_file_lock(lock_path: &Path) -> Result<FileLockGuard> {
+fn acquire_file_lock(lock_path: &Path) -> Result<FileLock> {
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             oauth_err(
@@ -581,78 +571,19 @@ fn acquire_file_lock(lock_path: &Path) -> Result<FileLockGuard> {
             )
         })?;
     }
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open(lock_path)
-    }
-    .map_err(|e| {
-        oauth_err(
-            PROVIDER,
-            format!("failed to open lock file {}: {e}", lock_path.display()),
-        )
-    })?;
-    #[cfg(not(unix))]
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path)
-        .map_err(|e| {
-            oauth_err(
-                PROVIDER,
-                format!("failed to open lock file {}: {e}", lock_path.display()),
-            )
-        })?;
-
-    file.lock().map_err(|e| {
+    FileLock::acquire(lock_path).map_err(|e| {
         oauth_err(
             PROVIDER,
             format!("failed to lock {}: {e}", lock_path.display()),
         )
-    })?;
-    Ok(FileLockGuard { file })
+    })
 }
 
 fn write_atomic_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        if let Err(e) = f.write_all(bytes) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        let _ = f.sync_all();
-    }
-    #[cfg(not(unix))]
-    {
-        if let Err(e) = std::fs::write(&tmp, bytes) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    atomic_write(path, bytes, FileMode::Private, Durability::Full)
 }
 
 async fn write_back_file(path: &Path, credentials: &ClaudeCredentials) -> Option<()> {
@@ -851,6 +782,7 @@ mod tests {
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use uuid::Uuid;
 
     fn blob(access: &str, expires_at: i64) -> String {
         json!({

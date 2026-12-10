@@ -11,7 +11,7 @@ description = "Language Server Protocol (LSP) diagnostics and symbol navigation 
 workspace = true
 
 [dependencies]
-carnot-core.workspace = true
+carnot-core = { workspace = true, features = ["rt"] }
 carnot-ext.workspace = true
 carnot-sandbox.workspace = true
 carnot-tools.workspace = true

@@ -6,6 +6,7 @@
 //! RPC control plane — zero extra ports, zero auth tokens, and 100% frozen before Turn 1 for
 //! BLAKE3 prompt-cache invariance.
 
+use crate::jsonrpc::{rpc_notify, rpc_request, write_frame};
 use carnot_core::{
     CarnotError, ReasoningEffort, Result, ToolOutput, ToolResultBlock, ToolSpec, canonicalize_json,
 };
@@ -20,7 +21,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -104,16 +104,8 @@ impl Drop for PendingCallGuard {
             handle.spawn(async move {
                 let was_pending = pending.lock().await.remove(&id).is_some();
                 if was_pending {
-                    let frame = json!({
-                        "jsonrpc": "2.0",
-                        "method": "host/cancel",
-                        "params": { "id": id },
-                    });
-                    let mut s = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".into());
-                    s.push('\n');
-                    let mut w = stdout.lock().await;
-                    let _ = w.write_all(s.as_bytes()).await;
-                    let _ = w.flush().await;
+                    let frame = rpc_notify("host/cancel", json!({ "id": id }));
+                    let _ = write_frame(&stdout, &frame).await;
                 }
             });
         }
@@ -175,22 +167,8 @@ impl HostRpcBridge {
             armed: true,
         };
 
-        let frame = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let write_res = {
-            let mut s = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".into());
-            s.push('\n');
-            let mut w = self.stdout.lock().await;
-            match w.write_all(s.as_bytes()).await {
-                Ok(()) => w.flush().await,
-                Err(e) => Err(e),
-            }
-        };
-        if let Err(e) = write_res {
+        let frame = rpc_request(id.clone(), method, params);
+        if let Err(e) = write_frame(&self.stdout, &frame).await {
             guard.disarm();
             self.pending.lock().await.remove(&id);
             return Err(CarnotError::Extension {
@@ -402,17 +380,6 @@ fn parse_host_tool_output(val: &Value) -> ToolOutput {
     }
 }
 
-fn parse_effort(s: &str) -> Option<ReasoningEffort> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "low" => Some(ReasoningEffort::Low),
-        "medium" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        "xhigh" => Some(ReasoningEffort::Xhigh),
-        "max" => Some(ReasoningEffort::Max),
-        _ => None,
-    }
-}
-
 /// Carnot `Module` backed by bidirectional JSON-RPC callbacks into the parent host process.
 #[derive(Debug)]
 pub struct HostRpcModule {
@@ -557,7 +524,7 @@ impl Module for HostRpcModule {
             Ok(val
                 .get("effort")
                 .and_then(Value::as_str)
-                .and_then(parse_effort))
+                .and_then(ReasoningEffort::parse))
         })
     }
 

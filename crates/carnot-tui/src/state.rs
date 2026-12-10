@@ -2,11 +2,9 @@
 
 use crate::TuiLaunchInfo;
 use crate::editor::PromptEditor;
-use crate::format::{
-    clip_one_line, detect_git_branch, extract_edit_diff, fmt_tokens, shorten_path,
-    summarize_tool_call,
-};
+use crate::format::{detect_git_branch, extract_edit_diff};
 use crate::theme::Palette;
+use carnot::display::{clip_one_line, fmt_tokens, shorten_path, summarize_tool_call};
 use carnot::{Agent, AgentEvent, ReasoningEffort, RunOutcome, UserQuestion, UserQuestionAnswer};
 use crossterm::event::Event;
 use ratatui::text::Line;

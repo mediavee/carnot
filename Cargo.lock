@@ -289,7 +289,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "webpki-root-certs",
 ]
 
 [[package]]
@@ -299,6 +298,7 @@ dependencies = [
  "blake3",
  "carnot-core",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "uuid",
@@ -342,10 +342,13 @@ dependencies = [
 name = "carnot-core"
 version = "0.1.4"
 dependencies = [
+ "reqwest",
  "rustix",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
+ "webpki-root-certs",
 ]
 
 [[package]]
@@ -449,7 +452,6 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
- "webpki-root-certs",
 ]
 
 [[package]]
@@ -519,7 +521,6 @@ dependencies = [
  "tokio-util",
  "url",
  "uuid",
- "webpki-root-certs",
 ]
 
 [[package]]
@@ -541,7 +542,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "webpki-root-certs",
 ]
 
 [[package]]

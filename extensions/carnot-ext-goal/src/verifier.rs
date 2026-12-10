@@ -629,16 +629,9 @@ fn extract_json_object(s: &str) -> Option<&str> {
 }
 
 pub(crate) fn clip_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
+    let head = carnot_core::clip_utf8(s, max_bytes);
+    if head.len() == s.len() {
         return s.to_string();
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!(
-        "{}\n[... truncated ({} bytes total) ...]",
-        &s[..end],
-        s.len()
-    )
+    format!("{head}\n[... truncated ({} bytes total) ...]", s.len())
 }

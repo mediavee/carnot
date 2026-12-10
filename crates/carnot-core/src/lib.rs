@@ -1,6 +1,18 @@
 //! Leaf vocabulary crate for Carnot.
 //!
-//! Zero workspace dependencies. Every other crate speaks only these wire and domain types.
+//! Zero workspace dependencies. Every other crate speaks only these wire and domain types, plus
+//! the small primitives they would otherwise each re-implement. The Tokio and `reqwest` helpers
+//! are opt-in (`rt`, `http`) so the default build stays `serde` + `thiserror`.
+
+pub mod display;
+pub mod fsutil;
+#[cfg(feature = "http")]
+pub mod http;
+pub mod jsonrpc;
+pub mod sse;
+mod text;
+
+pub use text::{clip_utf8, clip_utf8_tail, parse_frontmatter};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -598,6 +610,15 @@ impl CacheTtl {
     }
 }
 
+/// Rolling prompt-cache lifetime in milliseconds a provider without its own retention rule keeps
+/// conversation turns for under `ttl`: the `1h` or `5m` tier plus a 10 s margin.
+pub const fn default_rolling_cache_ttl_ms(ttl: CacheTtl) -> u64 {
+    match ttl {
+        CacheTtl::Long => 3_610_000,
+        CacheTtl::Short | CacheTtl::Hybrid => 310_000,
+    }
+}
+
 /// Reasoning effort setting passed via Anthropic `output_config.effort` / `OpenAI` `reasoning_effort`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -608,6 +629,33 @@ pub enum ReasoningEffort {
     High,
     Xhigh,
     Max,
+}
+
+impl ReasoningEffort {
+    /// Parses an effort level or one of its aliases (`med`, `extra-high`, `ultrathink`),
+    /// case-insensitively.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" | "extra_high" | "extra-high" => Some(Self::Xhigh),
+            "max" | "ultrathink" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    /// Canonical wire/display name (`"low"` … `"max"`).
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
 }
 
 /// Exact per-model pricing table ($/`MTok`) with cache-efficiency helpers.
@@ -1669,6 +1717,44 @@ mod tests {
             serde_json::from_str::<CacheTtl>("\"24h\"").expect("alias 24h"),
             CacheTtl::Long
         );
+    }
+
+    #[test]
+    fn reasoning_effort_roundtrips_and_accepts_aliases() {
+        for effort in [
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Xhigh,
+            ReasoningEffort::Max,
+        ] {
+            assert_eq!(ReasoningEffort::parse(effort.as_str()), Some(effort));
+            assert_eq!(
+                serde_json::to_value(effort).expect("serialize"),
+                serde_json::json!(effort.as_str()),
+                "as_str must match the serde wire name"
+            );
+        }
+        assert_eq!(
+            ReasoningEffort::parse(" MED "),
+            Some(ReasoningEffort::Medium)
+        );
+        assert_eq!(
+            ReasoningEffort::parse("extra-high"),
+            Some(ReasoningEffort::Xhigh)
+        );
+        assert_eq!(
+            ReasoningEffort::parse("ultrathink"),
+            Some(ReasoningEffort::Max)
+        );
+        assert_eq!(ReasoningEffort::parse("turbo"), None);
+    }
+
+    #[test]
+    fn default_rolling_ttl_follows_the_conversation_tier() {
+        assert_eq!(default_rolling_cache_ttl_ms(CacheTtl::Short), 310_000);
+        assert_eq!(default_rolling_cache_ttl_ms(CacheTtl::Hybrid), 310_000);
+        assert_eq!(default_rolling_cache_ttl_ms(CacheTtl::Long), 3_610_000);
     }
 
     #[test]

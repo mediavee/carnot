@@ -95,6 +95,14 @@ pub(crate) fn run_doctor(cli: &Cli, cwd: &std::path::Path) -> i32 {
         .filter(|(p, _)| p.is_file())
         .map(|(p, _)| p);
 
+    let cas_info = match CasStore::open(cwd).and_then(|cas| cas.gc_expired()) {
+        Ok(pruned) => json!({
+            "retention_days": carnot::CAS_RETENTION.as_secs() / 86_400,
+            "pruned_blobs": pruned,
+        }),
+        Err(e) => json!({ "error": e.to_string() }),
+    };
+
     let out = json!({
         "status": if prefix.is_ok() { "ok" } else { "degraded" },
         "version": env!("CARGO_PKG_VERSION"),
@@ -108,6 +116,7 @@ pub(crate) fn run_doctor(cli: &Cli, cwd: &std::path::Path) -> i32 {
         "context_window": context_window,
         "sandbox": sandbox_backend,
         "mcp": mcp_info,
+        "cas": cas_info,
         "extensions": {
             "compiled": compiled_extensions(),
             "dropin": dropin_exts.iter().map(|e| json!({"name": e.name, "source": e.source})).collect::<Vec<_>>(),

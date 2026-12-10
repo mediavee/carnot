@@ -435,98 +435,60 @@ pub struct CompatFlags {
     pub empty_assistant_content_as_empty_string: Option<bool>,
 }
 
+/// Layers the `Option` fields of an override on a base: a set override wins, the base fills
+/// the rest.
+macro_rules! merge_opt {
+    // Builds the merged struct from two borrowed layers; the literal forces every field to be
+    // listed, so a new flag cannot silently skip the merge.
+    ($ty:ident { $base:expr, $over:expr; $($field:ident),+ $(,)? }) => {
+        $ty {
+            $($field: Clone::clone(&$over.$field).or_else(|| Clone::clone(&$base.$field)),)+
+        }
+    };
+    // Fills the unset fields of `$over` in place.
+    ($over:ident <- $base:expr; $($field:ident),+ $(,)?) => {
+        $(if $over.$field.is_none() {
+            $over.$field.clone_from(&$base.$field);
+        })+
+    };
+}
+
 impl CompatFlags {
     #[must_use]
     pub fn merge_override(&self, ov: &CompatFlags) -> Self {
-        Self {
-            max_tokens_field: ov
-                .max_tokens_field
-                .clone()
-                .or_else(|| self.max_tokens_field.clone()),
-            supports_developer_role: ov.supports_developer_role.or(self.supports_developer_role),
-            supports_reasoning_effort: ov
-                .supports_reasoning_effort
-                .or(self.supports_reasoning_effort),
-            reasoning_object_effort: ov.reasoning_object_effort.or(self.reasoning_object_effort),
-            requires_reasoning_content_on_assistant_messages: ov
-                .requires_reasoning_content_on_assistant_messages
-                .or(self.requires_reasoning_content_on_assistant_messages),
-            supports_prompt_cache_key: ov
-                .supports_prompt_cache_key
-                .or(self.supports_prompt_cache_key),
-            supports_prompt_cache_retention: ov
-                .supports_prompt_cache_retention
-                .or(self.supports_prompt_cache_retention),
-            supports_xhigh_reasoning: ov
-                .supports_xhigh_reasoning
-                .or(self.supports_xhigh_reasoning),
-            supports_eager_input_streaming: ov
-                .supports_eager_input_streaming
-                .or(self.supports_eager_input_streaming),
-            requires_thinking_signature: ov
-                .requires_thinking_signature
-                .or(self.requires_thinking_signature),
-            send_stream_options: ov.send_stream_options.or(self.send_stream_options),
-            session_id_header: ov
-                .session_id_header
-                .clone()
-                .or_else(|| self.session_id_header.clone()),
-            store: ov.store.or(self.store),
-            include_encrypted_reasoning: ov
-                .include_encrypted_reasoning
-                .or(self.include_encrypted_reasoning),
-            thinking_style: ov
-                .thinking_style
-                .clone()
-                .or_else(|| self.thinking_style.clone()),
-            include_thoughts: ov.include_thoughts.or(self.include_thoughts),
-            sanitize_tool_schemas: ov.sanitize_tool_schemas.or(self.sanitize_tool_schemas),
-            envelope_request_type: ov
-                .envelope_request_type
-                .clone()
-                .or_else(|| self.envelope_request_type.clone()),
-            envelope_user_agent: ov
-                .envelope_user_agent
-                .clone()
-                .or_else(|| self.envelope_user_agent.clone()),
-            system_preamble: ov
-                .system_preamble
-                .clone()
-                .or_else(|| self.system_preamble.clone()),
-            supports_native_web_search: ov
-                .supports_native_web_search
-                .or(self.supports_native_web_search),
-            supports_native_web_fetch: ov
-                .supports_native_web_fetch
-                .or(self.supports_native_web_fetch),
-            native_web_search_type: ov
-                .native_web_search_type
-                .clone()
-                .or_else(|| self.native_web_search_type.clone()),
-            native_web_fetch_type: ov
-                .native_web_fetch_type
-                .clone()
-                .or_else(|| self.native_web_fetch_type.clone()),
-            native_web_fetch_beta: ov
-                .native_web_fetch_beta
-                .clone()
-                .or_else(|| self.native_web_fetch_beta.clone()),
-            supports_cache_control: ov.supports_cache_control.or(self.supports_cache_control),
-            cache_control_model_prefixes: ov
-                .cache_control_model_prefixes
-                .clone()
-                .or_else(|| self.cache_control_model_prefixes.clone()),
-            supports_cache_control_1h_ttl: ov
-                .supports_cache_control_1h_ttl
-                .or(self.supports_cache_control_1h_ttl),
-            tool_call_id_format: ov
-                .tool_call_id_format
-                .clone()
-                .or_else(|| self.tool_call_id_format.clone()),
-            empty_assistant_content_as_empty_string: ov
-                .empty_assistant_content_as_empty_string
-                .or(self.empty_assistant_content_as_empty_string),
-        }
+        merge_opt!(Self {
+            self, ov;
+            max_tokens_field,
+            supports_developer_role,
+            supports_reasoning_effort,
+            reasoning_object_effort,
+            requires_reasoning_content_on_assistant_messages,
+            supports_prompt_cache_key,
+            supports_prompt_cache_retention,
+            supports_xhigh_reasoning,
+            supports_eager_input_streaming,
+            requires_thinking_signature,
+            send_stream_options,
+            session_id_header,
+            store,
+            include_encrypted_reasoning,
+            thinking_style,
+            include_thoughts,
+            sanitize_tool_schemas,
+            envelope_request_type,
+            envelope_user_agent,
+            system_preamble,
+            supports_native_web_search,
+            supports_native_web_fetch,
+            native_web_search_type,
+            native_web_fetch_type,
+            native_web_fetch_beta,
+            supports_cache_control,
+            cache_control_model_prefixes,
+            supports_cache_control_1h_ttl,
+            tool_call_id_format,
+            empty_assistant_content_as_empty_string,
+        })
     }
 }
 
@@ -680,6 +642,59 @@ fn is_route_prefix_match(model: &str, prefix: &str) -> bool {
 }
 
 impl ResolvedProviderSpec {
+    /// Bare spec for direct embedding: an explicit endpoint and credential, the embedded model
+    /// table, and no provider-entry data.
+    pub fn direct(
+        provider_id: impl Into<String>,
+        api: &str,
+        base_url: impl Into<String>,
+        auth: ResolvedAuth,
+    ) -> Self {
+        let mut base_url = base_url.into();
+        base_url.truncate(base_url.trim_end_matches('/').len());
+        Self {
+            provider_id: provider_id.into(),
+            api: api.to_owned(),
+            base_url,
+            fallback_base_urls: Vec::new(),
+            project_id: None,
+            auth,
+            headers: BTreeMap::new(),
+            query_params: BTreeMap::new(),
+            betas: Vec::new(),
+            cache_diagnosis_beta: None,
+            native_tool_search: false,
+            compat: CompatFlags::default(),
+            usage_map: UsageMap::default(),
+            body_patch: None,
+            subprocess: None,
+            catalog_models: ProviderCatalog::embedded_arc()
+                .map(|c| c.models.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// [`Self::direct`] plus the wire settings (headers, query parameters, compat flags, usage
+    /// map, body patch) of `provider_id`'s embedded catalog entry, when it has one.
+    pub fn from_catalog(
+        provider_id: impl Into<String>,
+        api: &str,
+        base_url: impl Into<String>,
+        auth: ResolvedAuth,
+    ) -> Self {
+        let mut spec = Self::direct(provider_id, api, base_url, auth);
+        if let Ok(catalog) = ProviderCatalog::embedded_arc()
+            && let Some((_, entry)) = catalog.find_provider(&spec.provider_id)
+        {
+            spec.headers.clone_from(&entry.headers);
+            spec.query_params.clone_from(&entry.query_params);
+            spec.compat.clone_from(&entry.compat);
+            spec.usage_map.clone_from(&entry.usage_map);
+            spec.body_patch.clone_from(&entry.body_patch);
+        }
+        spec
+    }
+
     pub fn model_entry(&self, model: &str) -> Option<&ModelEntry> {
         self.catalog_models.get(model).or_else(|| {
             // Boundary-aware prefix match (e.g. `claude-sonnet-5-5-20260901` matches `claude-sonnet-5-5`)
@@ -769,6 +784,14 @@ impl ProviderCatalog {
     /// Loads the embedded default data catalog (`catalog/providers.json`), parsed once per process.
     pub fn embedded() -> Result<Self> {
         Ok((*Self::embedded_arc()?).clone())
+    }
+
+    /// Default endpoint of `provider` in the embedded catalog, empty when it has none.
+    pub fn embedded_base_url(provider: &str) -> String {
+        Self::embedded_arc()
+            .ok()
+            .and_then(|c| c.find_provider(provider).map(|(_, e)| e.base_url.clone()))
+            .unwrap_or_default()
     }
 
     /// Loads embedded defaults as a shared `Arc`, avoiding any catalog clone when neither
@@ -866,12 +889,16 @@ impl ProviderCatalog {
                 if v.base_url_envs.is_empty() {
                     v.base_url_envs.clone_from(&base.base_url_envs);
                 }
-                if v.project_env.is_none() {
-                    v.project_env.clone_from(&base.project_env);
-                }
-                if v.default_model.is_none() {
-                    v.default_model.clone_from(&base.default_model);
-                }
+                merge_opt!(
+                    v <- base;
+                    project_env,
+                    default_model,
+                    cache_diagnosis_beta,
+                    native_tool_search,
+                    body_patch,
+                    subprocess,
+                    oauth,
+                );
                 if v.auth_chain.is_empty() {
                     v.auth_chain.clone_from(&base.auth_chain);
                 }
@@ -888,21 +915,7 @@ impl ProviderCatalog {
                 if v.betas.is_empty() {
                     v.betas.clone_from(&base.betas);
                 }
-                if v.cache_diagnosis_beta.is_none() {
-                    v.cache_diagnosis_beta
-                        .clone_from(&base.cache_diagnosis_beta);
-                }
-                v.native_tool_search = v.native_tool_search.or(base.native_tool_search);
                 v.compat = base.compat.merge_override(&v.compat);
-                if v.body_patch.is_none() {
-                    v.body_patch.clone_from(&base.body_patch);
-                }
-                if v.subprocess.is_none() {
-                    v.subprocess.clone_from(&base.subprocess);
-                }
-                if v.oauth.is_none() {
-                    v.oauth.clone_from(&base.oauth);
-                }
                 if v.model_routes.is_empty() && v.base_url == base.base_url {
                     v.model_routes.clone_from(&base.model_routes);
                 }
@@ -911,21 +924,23 @@ impl ProviderCatalog {
         }
         for (k, mut v) in other.models {
             if let Some(base) = self.models.get(&k) {
-                v.provider = v.provider.or_else(|| base.provider.clone());
-                v.label = v.label.or_else(|| base.label.clone());
-                v.order = v.order.or(base.order);
-                v.api = v.api.or_else(|| base.api.clone());
-                v.pricing = v.pricing.or(base.pricing);
-                v.context_window = v.context_window.or(base.context_window);
-                v.max_output_tokens = v.max_output_tokens.or(base.max_output_tokens);
-                v.supports_mid_system_role =
-                    v.supports_mid_system_role.or(base.supports_mid_system_role);
-                v.supports_effort = v.supports_effort.or(base.supports_effort);
-                v.supports_xhigh = v.supports_xhigh.or(base.supports_xhigh);
-                v.needs_adaptive_thinking =
-                    v.needs_adaptive_thinking.or(base.needs_adaptive_thinking);
-                v.thinking_mode = v.thinking_mode.or_else(|| base.thinking_mode.clone());
-                v.native_tool_search = v.native_tool_search.or(base.native_tool_search);
+                merge_opt!(
+                    v <- base;
+                    provider,
+                    label,
+                    order,
+                    api,
+                    pricing,
+                    context_window,
+                    max_output_tokens,
+                    supports_mid_system_role,
+                    supports_effort,
+                    supports_xhigh,
+                    needs_adaptive_thinking,
+                    thinking_mode,
+                    native_tool_search,
+                    body_patch,
+                );
                 v.compat_override = match (&base.compat_override, &v.compat_override) {
                     (Some(b), Some(o)) => Some(b.merge_override(o)),
                     (Some(b), None) => Some(b.clone()),
@@ -933,9 +948,6 @@ impl ProviderCatalog {
                 };
                 if v.effort_map.is_empty() {
                     v.effort_map = base.effort_map.clone();
-                }
-                if v.body_patch.is_none() {
-                    v.body_patch.clone_from(&base.body_patch);
                 }
             }
             self.models.insert(k, v);

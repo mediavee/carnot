@@ -339,7 +339,7 @@ impl carnot_ai::Provider for StepProvider {
             .lock()
             .expect("steps")
             .pop_front()
-            .unwrap_or(Step::Reply(ScriptedTurn::text("Done.")));
+            .unwrap_or_else(|| Step::Reply(ScriptedTurn::text("Done.")));
         let streaming = Arc::clone(&self.streaming);
         Box::pin(async move {
             let (tx, rx) = tokio::sync::mpsc::channel(32);

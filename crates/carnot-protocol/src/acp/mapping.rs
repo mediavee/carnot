@@ -2,33 +2,13 @@
 //! session path resolution.
 
 use super::AcpModelInfo;
+use crate::jsonrpc::rpc_notify;
 use carnot_core::{
     AgentEvent, CacheTtl, CarnotError, ContentBlock, EventEnvelope, ReasoningEffort, Result,
 };
 use carnot_session::read_session_header;
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
-
-pub(super) fn effort_to_acp_str(e: ReasoningEffort) -> &'static str {
-    match e {
-        ReasoningEffort::Low => "low",
-        ReasoningEffort::Medium => "medium",
-        ReasoningEffort::High => "high",
-        ReasoningEffort::Xhigh => "xhigh",
-        ReasoningEffort::Max => "max",
-    }
-}
-
-pub(super) fn parse_acp_effort(s: &str) -> Option<ReasoningEffort> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "low" => Some(ReasoningEffort::Low),
-        "medium" | "med" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        "xhigh" | "extra_high" | "extra-high" => Some(ReasoningEffort::Xhigh),
-        "max" | "ultrathink" => Some(ReasoningEffort::Max),
-        _ => None,
-    }
-}
 
 pub(super) fn build_config_options(
     current_model: &str,
@@ -94,7 +74,7 @@ pub(super) fn build_config_options(
             "description": "Thinking / reasoning effort level.",
             "category": "thought_level",
             "type": "select",
-            "currentValue": effort_to_acp_str(current_effort),
+            "currentValue": current_effort.as_str(),
             "options": [
                 { "value": "low", "name": "Low" },
                 { "value": "medium", "name": "Medium" },
@@ -127,10 +107,9 @@ pub(super) fn build_config_options(
 }
 
 pub(super) fn available_commands_frame(session_id: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "method": "session/update",
-        "params": {
+    rpc_notify(
+        "session/update",
+        json!({
             "sessionId": session_id,
             "update": {
                 "sessionUpdate": "available_commands_update",
@@ -142,8 +121,8 @@ pub(super) fn available_commands_frame(session_id: &str) -> Value {
                     }
                 ]
             }
-        }
-    })
+        }),
+    )
 }
 
 pub(super) fn map_acp_stop_reason(halted_reason: Option<&str>) -> &'static str {
@@ -339,12 +318,7 @@ pub(super) fn acp_tool_kind(tool: &str) -> &'static str {
 }
 
 pub(super) fn format_tool_title(tool: &str, input: &Value) -> String {
-    let worker_prefix = input
-        .get("_carnot_worker")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(|w| format!("[worker:{w}] "))
-        .unwrap_or_default();
+    let worker_prefix = carnot_core::display::worker_prefix(input);
     let base = match tool {
         "Read" | "Edit" | "Write" => {
             if let Some(fp) = input.get("file_path").and_then(Value::as_str) {
@@ -467,13 +441,12 @@ pub(super) fn acp_update_frame(session_id: &str, env: &EventEnvelope) -> Option<
         _ => return None,
     };
 
-    Some(json!({
-        "jsonrpc": "2.0",
-        "method": "session/update",
-        "params": {
+    Some(rpc_notify(
+        "session/update",
+        json!({
             "sessionId": session_id,
             "seq": env.seq,
             "update": update,
-        }
-    }))
+        }),
+    ))
 }

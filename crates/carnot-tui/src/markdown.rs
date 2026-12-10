@@ -219,11 +219,8 @@ fn is_table_separator(trimmed: &str) -> bool {
 }
 
 fn split_table_row(trimmed: &str) -> Vec<String> {
-    let stripped = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or(trimmed.strip_prefix('|').unwrap_or(trimmed));
+    let stripped = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let stripped = stripped.strip_suffix('|').unwrap_or(stripped);
     stripped
         .split('|')
         .map(|cell| cell.trim().to_string())

@@ -1,8 +1,6 @@
 //! Canonical `Read` tool: numbered slices, multimodal images, symbol/outline, and diff-on-reread.
 
-use super::path::{
-    detect_image_mime, effect_key_path, reject_denied_workspace_path, resolve_confined_path,
-};
+use super::path::{effect_key_path, reject_denied_workspace_path, resolve_confined_path};
 use crate::syntax::{find_symbol_ranges, structural_outline};
 use crate::tracker::{ReadDelta, ReadTracker, is_read_tracking_suppressed};
 use crate::{BoxFuture, Tool};
@@ -164,7 +162,7 @@ impl Tool for ReadTool {
                         )));
                     }
                 };
-                if let Some(mime) = detect_image_mime(&raw_bytes) {
+                if let Some(mime) = carnot_core::fsutil::image_mime_from_magic(&raw_bytes) {
                     if raw_bytes.len() as u64 > MAX_IMAGE_BYTES {
                         return Ok(ToolOutput::err_text(format!(
                             "Image {} is {} bytes (exceeds 5 MiB provider image cap); resize before reading.",

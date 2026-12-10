@@ -1,5 +1,7 @@
 use super::*;
-use carnot_core::{CacheTtl, ContentBlock, ReasoningEffort, ToolResultBlock, ToolSpec};
+use carnot_core::{
+    CacheTtl, ContentBlock, Message, ReasoningEffort, Role, ToolResultBlock, ToolSpec,
+};
 use serde_json::{Value, json};
 
 #[test]

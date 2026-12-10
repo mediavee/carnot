@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 carnot-cas.workspace = true
-carnot-core.workspace = true
+carnot-core = { workspace = true, features = ["http"] }
 carnot-ext.workspace = true
 carnot-mcp.workspace = true
 carnot-tools.workspace = true
@@ -26,7 +26,3 @@ url.workspace = true
 
 [dev-dependencies]
 uuid.workspace = true
-
-# Fallback roots for Linux images without a CA bundle; Apple and Windows use the system store.
-[target.'cfg(not(any(target_vendor = "apple", windows)))'.dependencies]
-webpki-root-certs.workspace = true

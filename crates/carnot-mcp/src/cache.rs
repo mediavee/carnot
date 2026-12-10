@@ -13,11 +13,11 @@
 
 use crate::config::McpServerConfig;
 use carnot_core::canonicalize_json;
+use carnot_core::fsutil::{Durability, FileMode, atomic_write};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -274,14 +274,12 @@ pub fn minify_and_canonicalize_schema(schema: &Value) -> Value {
 
 /// Truncates a top-level tool description cleanly at UTF-8 char boundary.
 pub fn truncate_description(desc: &str, max_bytes: usize) -> String {
-    if desc.len() <= max_bytes {
-        return desc.to_string();
+    let head = carnot_core::clip_utf8(desc, max_bytes);
+    if head.len() == desc.len() {
+        desc.to_string()
+    } else {
+        format!("{head}…")
     }
-    let mut end = max_bytes;
-    while end > 0 && !desc.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &desc[..end])
 }
 
 fn prune_schema(v: &Value, inside_name_map: bool) -> Value {
@@ -416,26 +414,8 @@ pub fn save_cached_schema(cache_key: &str, mut schema: CachedServerSchema) {
         .sort_unstable_by(|a, b| a.wire_name.cmp(&b.wire_name));
     schema.cached_at_ms = now_ms();
     let target = dir.join(format!("{cache_key}.json"));
-    let tmp = dir.join(format!(".{cache_key}.tmp-{}", uuid::Uuid::new_v4()));
-
-    let open_res = {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        opts.open(&tmp)
-    };
-    if let Ok(bytes) = serde_json::to_vec(&schema)
-        && let Ok(mut f) = open_res
-        && f.write_all(&bytes).is_ok()
-        && f.sync_data().is_ok()
-    {
-        let _ = fs::rename(&tmp, &target);
-    } else {
-        let _ = fs::remove_file(&tmp);
+    if let Ok(bytes) = serde_json::to_vec(&schema) {
+        let _ = atomic_write(&target, &bytes, FileMode::Private, Durability::Fast);
     }
 }
 

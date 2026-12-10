@@ -311,11 +311,8 @@ impl Provider for ReplayProvider {
     }
 
     fn rolling_cache_ttl_ms(&self, model: &str, ttl: CacheTtl) -> u64 {
-        self.live_provider.as_ref().map_or(
-            match ttl {
-                CacheTtl::Long => 3_610_000,
-                CacheTtl::Short | CacheTtl::Hybrid => 310_000,
-            },
+        self.live_provider.as_ref().map_or_else(
+            || carnot_core::default_rolling_cache_ttl_ms(ttl),
             |p| p.rolling_cache_ttl_ms(model, ttl),
         )
     }
@@ -326,11 +323,8 @@ impl Provider for ReplayProvider {
         model: &str,
         ttl: CacheTtl,
     ) -> u64 {
-        self.live_provider.as_ref().map_or(
-            match ttl {
-                CacheTtl::Long => 3_610_000,
-                CacheTtl::Short | CacheTtl::Hybrid => 310_000,
-            },
+        self.live_provider.as_ref().map_or_else(
+            || carnot_core::default_rolling_cache_ttl_ms(ttl),
             |p| p.rolling_cache_ttl_ms_for_session(session_id, model, ttl),
         )
     }

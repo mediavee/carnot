@@ -164,20 +164,7 @@ pub fn build_ssrf_safe_client_with_timeout(
         }
         b
     };
-    if let Ok(client) = make_builder().build() {
-        return Ok(client);
-    }
-    // Apple and Windows always have a system root store; minimal Linux images may not.
-    #[cfg(not(any(target_vendor = "apple", windows)))]
-    let make_builder = || {
-        let certs: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-            .iter()
-            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
-            .collect();
-        make_builder().tls_certs_only(certs)
-    };
-    make_builder()
-        .build()
+    carnot_core::http::build_client(make_builder)
         .map_err(|e| format!("failed to build SSRF-safe HTTP client: {e}"))
 }
 
