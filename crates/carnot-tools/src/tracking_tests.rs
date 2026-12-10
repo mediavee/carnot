@@ -635,13 +635,22 @@ async fn read_truncating_long_lines_blocks_line_range_edit_but_allows_untruncate
         huge_range.text_only()
     );
 
-    // `parse_numbered_lines` keeps literal JSON containing `[... line truncated;` while skipping
-    // actual Read truncation renderings.
+    // `parse_numbered_lines` keeps literal JSON containing `[... line truncated;` (even with
+    // non-numeric `past col` text) while skipping actual Read truncation renderings.
     let parsed: Vec<(usize, &str)> = crate::tracker::parse_numbered_lines(
-        "1\t[\"x [... line truncated; note\"]\n2\tabc [... line truncated; 2500 total chars]\n3\tdef [... line truncated; 2500 total chars; use Bash or Edit(old_string) past col 2000]",
+        "1\t[\"x [... line truncated; note\"]\n2\tabc [... line truncated; 2500 total chars]\n3\tdef [... line truncated; 2500 total chars; use Bash or Edit(old_string) past col 2000]\n4\tghi [... line truncated; 2500 total chars; use Bash or Edit(old_string) past col text]",
     )
     .collect();
-    assert_eq!(parsed, vec![(1, "[\"x [... line truncated; note\"]")]);
+    assert_eq!(
+        parsed,
+        vec![
+            (1, "[\"x [... line truncated; note\"]"),
+            (
+                4,
+                "ghi [... line truncated; 2500 total chars; use Bash or Edit(old_string) past col text]"
+            ),
+        ]
+    );
 
     // Resume rehydration ignores truncated renderings (both legacy and new suffix) so an earlier
     // full `Read(symbol=...)` anchor is never clobbered by a later truncated `Read`.

@@ -964,10 +964,11 @@ fn is_truncated_read_rendering(rest: &str) -> bool {
         return false;
     };
     let (digits, after_digits) = body.split_at(digits_end);
-    !digits.is_empty()
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && (after_digits == " total chars"
-            || after_digits.starts_with(" total chars; use Bash or Edit(old_string) past col "))
+    let valid_tail = after_digits == " total chars"
+        || after_digits
+            .strip_prefix(" total chars; use Bash or Edit(old_string) past col ")
+            .is_some_and(|cols| !cols.is_empty() && cols.bytes().all(|b| b.is_ascii_digit()));
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && valid_tail
 }
 
 /// Parses `N\ttext` lines as rendered by `Read` (skipping truncated renderings).

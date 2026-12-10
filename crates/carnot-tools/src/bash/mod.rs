@@ -558,7 +558,7 @@ impl BashTool {
                         (exit, String::new(), String::new(), true)
                     }
                 } else {
-                    let d = out_guard.take_delta();
+                    let d = out_guard.take_running_delta(job.is_pty);
                     job.append_yielded_raw(&d);
                     (None, d, String::new(), false)
                 }
@@ -900,12 +900,12 @@ impl BashTool {
                 }),
             })
         } else {
-            // Adaptive Yield: register background job + return any partial output already produced!
+            // Adaptive Yield: register background job + return any safe partial output already produced!
             let partial = job
                 .output
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take_delta();
+                .take_running_delta(job.is_pty);
             job.append_yielded_raw(&partial);
             let job_id = self.jobs.insert(Arc::clone(&job));
             let header = if partial.is_empty() {

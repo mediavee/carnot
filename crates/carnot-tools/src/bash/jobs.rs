@@ -81,18 +81,24 @@ impl BoundedOutput {
         s
     }
 
-    /// Drains complete newline-terminated lines for incremental running-job check-ins while
-    /// holding back both unterminated trailing lines and unclosed PEM private-key blocks so
-    /// secret redaction never runs on a split token or half-streamed key.
-    pub(super) fn take_complete_lines_delta(&mut self) -> String {
+    /// Drains incremental output from a still-running job while holding back unclosed PEM
+    /// private-key blocks (and, for non-PTY pipes, unterminated trailing lines) so secret
+    /// redaction never runs on a split token or half-streamed key.
+    pub(super) fn take_running_delta(&mut self, allow_unterminated_line: bool) -> String {
         use std::fmt::Write as _;
-        let Some(last_nl) = self.pending_bytes.iter().rposition(|&b| b == b'\n') else {
-            return String::new();
+        let mut drain_len = if allow_unterminated_line {
+            self.pending_bytes.len()
+        } else {
+            let Some(last_nl) = self.pending_bytes.iter().rposition(|&b| b == b'\n') else {
+                return String::new();
+            };
+            last_nl + 1
         };
-        let mut drain_len = last_nl + 1;
-        let prefix: Vec<u8> = self.pending_bytes.iter().take(drain_len).copied().collect();
-        if let Some(unclosed_pem_start) = find_unclosed_pem_private_key_start(&prefix) {
-            drain_len = unclosed_pem_start;
+        if drain_len > 0 {
+            let prefix: Vec<u8> = self.pending_bytes.iter().take(drain_len).copied().collect();
+            if let Some(unclosed_pem_start) = find_unclosed_pem_private_key_start(&prefix) {
+                drain_len = unclosed_pem_start;
+            }
         }
         let mut s = String::new();
         if self.omitted_bytes > 0 {
@@ -634,7 +640,7 @@ impl JobRegistry {
                         .output
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let delta = out_guard.take_complete_lines_delta();
+                    let delta = out_guard.take_running_delta(job.is_pty);
                     job.append_yielded_raw(&delta);
                     delta
                 };
@@ -847,26 +853,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn complete_lines_delta_holds_unterminated_tokens_and_unclosed_pem_blocks() {
+    fn running_delta_holds_unterminated_tokens_and_unclosed_pem_blocks() {
         let mut out = BoundedOutput::default();
         // Split API token without newline stays buffered until line completes.
         out.push_bytes(b"ok line\nsk-ant-api03-partial");
-        assert_eq!(out.take_complete_lines_delta(), "ok line\n");
-        assert_eq!(out.take_complete_lines_delta(), "");
+        assert_eq!(out.take_running_delta(false), "ok line\n");
+        assert_eq!(out.take_running_delta(false), "");
         out.push_bytes(b"1234567890abcdefghij\n");
-        let done_tok = out.take_complete_lines_delta();
+        let done_tok = out.take_running_delta(false);
         assert_eq!(done_tok, "sk-ant-api03-partial1234567890abcdefghij\n");
         assert_eq!(
             carnot_cas::redact_secrets(&done_tok),
             "[REDACTED:ANTHROPIC_KEY]\n"
         );
 
-        // Multi-line PEM private key stays buffered from `-----BEGIN` until `-----END`.
+        // Multi-line PEM private key stays buffered from `-----BEGIN` until `-----END` (pipe & PTY).
         out.push_bytes(b"before pem\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpart1\n");
-        assert_eq!(out.take_complete_lines_delta(), "before pem\n");
-        assert_eq!(out.take_complete_lines_delta(), "");
+        assert_eq!(out.take_running_delta(false), "before pem\n");
+        assert_eq!(out.take_running_delta(true), "");
         out.push_bytes(b"MIIEpart2\n-----END RSA PRIVATE KEY-----\nafter pem\n");
-        let done_pem = out.take_complete_lines_delta();
+        let done_pem = out.take_running_delta(false);
         assert_eq!(
             carnot_cas::redact_secrets(&done_pem),
             "[REDACTED:PRIVATE_KEY]\nafter pem\n"
