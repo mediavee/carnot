@@ -25,6 +25,51 @@ use std::sync::{Arc, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
+const MAX_EMPTY_REPLY_RETRIES: u8 = 3;
+const MAX_QUOTA_PARKS: u8 = 8;
+const QUOTA_PARK_MIN_DELAY_MS: u64 = 60_000;
+const QUOTA_RESUME_GRACE_MS: u64 = 30_000;
+
+/// Returns the bounded sleep duration when a provider reports a long quota reset (`> 60s`) inside
+/// the configured `quota_park_max_secs` window; `None` means fail fast instead of parking.
+pub(crate) fn quota_park_wait_ms(retry_after_ms: u64, max_park_secs: u64) -> Option<u64> {
+    if max_park_secs == 0 || retry_after_ms <= QUOTA_PARK_MIN_DELAY_MS {
+        return None;
+    }
+    let cap_ms = max_park_secs.saturating_mul(1_000);
+    if retry_after_ms > cap_ms {
+        return None;
+    }
+    Some(
+        retry_after_ms
+            .saturating_add(QUOTA_RESUME_GRACE_MS)
+            .min(cap_ms),
+    )
+}
+
+/// Detects silent context-window overflows reported as normal `EndTurn` / empty `MaxTokens` replies
+/// by providers/gateways that omit an explicit overflow error code.
+pub(crate) fn is_silent_context_overflow(
+    usage: &Usage,
+    stop_reason: StopReason,
+    context_window: u64,
+) -> bool {
+    if context_window == 0 {
+        return false;
+    }
+    let total_ctx = usage.total_context_tokens();
+    total_ctx > context_window
+        || (stop_reason == StopReason::MaxTokens
+            && usage.output_tokens == 0
+            && total_ctx.saturating_mul(100) >= context_window.saturating_mul(99))
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 impl Agent {
     /// Runs a user text prompt through the full multi-turn agent loop until completion or halt.
     /// Serialized per agent and guaranteed to always emit a terminal `RunSettled` or `Error` event.
@@ -369,7 +414,9 @@ impl Agent {
         let mut consecutive_max_tokens: u8 = 0;
         let mut consecutive_pause_turns: u8 = 0;
         let mut idle_turn_streak: u32 = 0;
-        let mut empty_reply_retried = false;
+        let mut empty_reply_retries: u8 = 0;
+        let mut quota_parks: u8 = 0;
+        let mut last_failed_gate_state: Option<([u8; 32], String, u32)> = None;
         // `(cached prefix tokens, request start, rolling TTL)` of the previous request when this
         // one should read at least that prefix back from the provider cache.
         let mut cache_baseline: Option<(u64, u64, u64)>;
@@ -667,6 +714,45 @@ impl Agent {
                     self.active_segment.lock().await.reset();
                     continue;
                 }
+                Err(CarnotError::Provider {
+                    retryable: true,
+                    retry_after_ms: Some(ms),
+                    provider,
+                    message,
+                }) if quota_parks < MAX_QUOTA_PARKS
+                    && quota_park_wait_ms(ms, eff_cfg.quota_park_max_secs).is_some() =>
+                {
+                    let wait_ms = quota_park_wait_ms(ms, eff_cfg.quota_park_max_secs).unwrap_or(ms);
+                    quota_parks = quota_parks.saturating_add(1);
+                    let wait_secs = wait_ms.div_ceil(1_000);
+                    let resume_at_ms = now_unix_ms().saturating_add(wait_ms);
+                    let park_start = Instant::now();
+                    let _ = self.session.lock().await.append_custom(
+                        "quota_park",
+                        serde_json::json!({
+                            "provider": provider,
+                            "wait_secs": wait_secs,
+                            "resume_at_ms": resume_at_ms,
+                            "reason": message,
+                        }),
+                    );
+                    self.events.push(AgentEvent::QuotaParked {
+                        provider: provider.clone(),
+                        wait_secs,
+                        resume_at_ms,
+                        reason: message,
+                    });
+                    tokio::select! {
+                        () = cancel.cancelled() => return Err(CarnotError::Cancelled),
+                        () = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
+                    }
+                    let waited_secs = park_start.elapsed().as_secs();
+                    self.events.push(AgentEvent::QuotaResumed {
+                        provider,
+                        waited_secs,
+                    });
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
 
@@ -829,8 +915,10 @@ impl Agent {
             }
             consecutive_stream_retries = 0;
 
-            // Context window overflow reported as stop_reason -> abort eager & compact at most once.
-            if stop_reason == StopReason::ContextWindowExceeded
+            // Context window overflow reported as stop_reason OR silent overflow (usage > window
+            // or zero-output MaxTokens at >= 99% window) -> abort eager & compact at most once.
+            if (stop_reason == StopReason::ContextWindowExceeded
+                || is_silent_context_overflow(&usage, stop_reason, eff_cfg.context_window))
                 && self.config.modules.compaction
                 && consecutive_emergency_compactions < 1
             {
@@ -914,8 +1002,9 @@ impl Agent {
             });
 
             let last_text = assistant_msg.text_concat();
-            if !last_text.is_empty() {
+            if !last_text.trim().is_empty() {
                 final_text = last_text.clone();
+                empty_reply_retries = 0;
             }
 
             // Never execute partial/truncated tool calls on MaxTokens or Refusal — AND pair any
@@ -1166,6 +1255,7 @@ impl Agent {
             }
 
             if had_tools {
+                empty_reply_retries = 0;
                 // Flush any untrusted/internal system notes queued by `on_turn_boundary`
                 // (e.g. worker inbox messages) so the next LLM turn sees them immediately.
                 let mut notes: Vec<String> = {
@@ -1204,19 +1294,37 @@ impl Agent {
                         .push_message(Message::system_note(notes.join("\n\n")))?;
                 }
             } else {
-                // Anthropic server-side `pause_turn` or module-requested continuation: continue loop!
-                if stop_reason == StopReason::PauseTurn || boundary_resume {
+                // Anthropic server-side `pause_turn` continues without counting as idle; module
+                // `ContinueRun` (e.g. GoalModule) continues WITHOUT resetting `idle_turn_streak`
+                // so a stuck model cannot loop forever without calling any tool.
+                if stop_reason == StopReason::PauseTurn {
                     idle_turn_streak = 0;
                     continue;
                 }
+                if boundary_resume {
+                    continue;
+                }
 
-                // Silent empty-reply guard: if the provider returned EndTurn
-                // with zero tool calls and empty visible text, retry once before settling empty.
+                // Silent empty-reply guard: retry up to 3 times; before retry #2 on a dense
+                // context (>= 50% window or >= 200k tokens), compact once to unblock empty replies.
                 if stop_reason == StopReason::EndTurn
                     && final_text.trim().is_empty()
-                    && !empty_reply_retried
+                    && empty_reply_retries < MAX_EMPTY_REPLY_RETRIES
                 {
-                    empty_reply_retried = true;
+                    empty_reply_retries += 1;
+                    if empty_reply_retries == 2 && eff_cfg.modules.compaction {
+                        let ctx_now = self.session.lock().await.effective_context_tokens();
+                        let dense_threshold = (eff_cfg.context_window / 2).min(200_000);
+                        if dense_threshold > 0 && ctx_now >= dense_threshold {
+                            last_compaction_turn = Some(turn_num);
+                            self.compact_with_mode(
+                                CompactionMode::EmergencyOverflow,
+                                cancel.clone(),
+                            )
+                            .await?;
+                            self.active_segment.lock().await.reset();
+                        }
+                    }
                     self.session
                         .lock()
                         .await
@@ -1263,18 +1371,27 @@ impl Agent {
                     continue;
                 }
 
-                // Check autonomous quality gates if configured
-                if !self.config.autonomous_gates.is_empty()
-                    && let Some(fail_msg) = {
+                // Check autonomous quality gates if configured (short-circuiting unchanged workspaces)
+                if !self.config.autonomous_gates.is_empty() {
+                    let gate_outcome = {
                         let _keep_warm = self.spawn_keep_warm_guard().await;
-                        self.run_autonomous_gates(&cancel).await?
+                        self.run_autonomous_gates(&cancel, &mut last_failed_gate_state)
+                            .await?
+                    };
+                    match gate_outcome {
+                        crate::turn_tools::AutonomousGateOutcome::Passed => {}
+                        crate::turn_tools::AutonomousGateOutcome::Continue(fail_msg) => {
+                            self.session
+                                .lock()
+                                .await
+                                .push_message(Message::user_text(fail_msg))?;
+                            continue;
+                        }
+                        crate::turn_tools::AutonomousGateOutcome::Halt(reason) => {
+                            halted_reason = Some(reason);
+                            break;
+                        }
                     }
-                {
-                    self.session
-                        .lock()
-                        .await
-                        .push_message(Message::user_text(fail_msg))?;
-                    continue;
                 }
 
                 // One nudge per prompt when the model stops on edits its last check does not

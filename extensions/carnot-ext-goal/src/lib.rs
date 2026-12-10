@@ -125,6 +125,8 @@ struct InnerGoalState {
     injected_revision: u64,
     iterations: u32,
     last_failure_fingerprint: Option<[u8; 32]>,
+    last_failed_det_state_hash: Option<[u8; 32]>,
+    last_failed_det_fingerprint: Option<[u8; 32]>,
     consecutive_same_failure: u32,
     last_feedback: Option<String>,
 }
@@ -143,6 +145,8 @@ impl InnerGoalState {
             injected_revision: 0,
             iterations: 0,
             last_failure_fingerprint: None,
+            last_failed_det_state_hash: None,
+            last_failed_det_fingerprint: None,
             consecutive_same_failure: 0,
             last_feedback: None,
         }
@@ -199,6 +203,8 @@ impl GoalHandle {
         g.revision = g.revision.saturating_add(1);
         g.iterations = 0;
         g.last_failure_fingerprint = None;
+        g.last_failed_det_state_hash = None;
+        g.last_failed_det_fingerprint = None;
         g.consecutive_same_failure = 0;
         g.last_feedback = None;
     }
@@ -214,6 +220,8 @@ impl GoalHandle {
         g.status = GoalStatus::Cleared;
         g.revision = g.revision.saturating_add(1);
         g.last_failure_fingerprint = None;
+        g.last_failed_det_state_hash = None;
+        g.last_failed_det_fingerprint = None;
         g.consecutive_same_failure = 0;
     }
 }
@@ -520,6 +528,34 @@ impl Module for GoalModule {
                 verifier::collect_workspace_evidence(&self.workspace_root, cfg.max_diff_bytes)
                     .await;
 
+            // Fast-path: never burn CPU re-running failed deterministic checks over an unchanged
+            // workspace; reuse the prior failure fingerprint so stagnation triggers immediately.
+            let has_verify_cmds = cfg.verify_commands.iter().any(|c| !c.trim().is_empty());
+            if has_verify_cmds {
+                let cached_unchanged_fp = {
+                    let g = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if g.revision == start_revision
+                        && g.status == GoalStatus::Running
+                        && g.last_failed_det_state_hash == Some(evidence.state_hash)
+                    {
+                        g.last_failed_det_fingerprint
+                    } else {
+                        None
+                    }
+                };
+                if let Some(prev_fp) = cached_unchanged_fp {
+                    return Ok(self.record_failure_and_decide(
+                        start_revision,
+                        prev_fp,
+                        "goal_check_failed",
+                        "Deterministic verification not rerun: workspace unchanged since previous failed check.",
+                    ));
+                }
+            }
+
             // Step 1: Deterministic sandboxed checks (zero LLM verifier cost, zero hallucination).
             // Every command runs, so one report names all the gaps instead of the first one.
             let mut check_results = Vec::with_capacity(cfg.verify_commands.len());
@@ -589,12 +625,33 @@ impl Module for GoalModule {
                         r.command, r.shaped_output
                     );
                 }
+                let fp_bytes = *fp.finalize().as_bytes();
+                {
+                    let mut g = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if g.revision == start_revision && g.status == GoalStatus::Running {
+                        g.last_failed_det_state_hash = Some(evidence.state_hash);
+                        g.last_failed_det_fingerprint = Some(fp_bytes);
+                    }
+                }
                 return Ok(self.record_failure_and_decide(
                     start_revision,
-                    *fp.finalize().as_bytes(),
+                    fp_bytes,
                     "goal_check_failed",
                     &detail,
                 ));
+            }
+            {
+                let mut g = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if g.revision == start_revision {
+                    g.last_failed_det_state_hash = None;
+                    g.last_failed_det_fingerprint = None;
+                }
             }
 
             // Pure deterministic mode (no natural-language criterion): all checks passed -> MET!
@@ -1123,6 +1180,53 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&plain);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deterministic_check_skips_rerun_when_workspace_unchanged() {
+        let dir = std::env::temp_dir().join(format!("carnot-goal-skip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let counter_file =
+            std::env::temp_dir().join(format!("carnot-goal-skip-cnt-{}.txt", uuid::Uuid::new_v4()));
+        let mut cfg = CarnotConfig::new(dir.clone());
+        cfg.modules.sandbox = false;
+        let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+
+        let gcfg = GoalConfig {
+            criterion: None,
+            verify_commands: vec![format!(
+                "echo run >> '{}' && exit 1",
+                counter_file.display()
+            )],
+            max_iterations: 5,
+            stagnation_limit: 2,
+            ..Default::default()
+        };
+        let gm = GoalModule::new(&cfg, cas, gcfg);
+        let handle = gm.handle();
+
+        // 1st boundary: runs command, records failed state_hash.
+        let a1 = gm.on_turn_boundary(&make_snap("try 1")).await.expect("b1");
+        assert!(matches!(a1, BoundaryAction::ContinueRun { .. }));
+
+        // 2nd boundary with unchanged workspace: skips re-running command and hits stagnation!
+        let a2 = gm.on_turn_boundary(&make_snap("try 2")).await.expect("b2");
+        assert!(
+            matches!(a2, BoundaryAction::Halt { ref reason } if reason.contains("stagnated")),
+            "expected stagnation halt, got {a2:?}"
+        );
+        assert_eq!(handle.status().status, GoalStatus::Stagnated);
+        let runs = std::fs::read_to_string(&counter_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            runs, 1,
+            "verify_commands must not rerun when workspace state_hash is unchanged"
+        );
+
+        let _ = std::fs::remove_file(&counter_file);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

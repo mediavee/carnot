@@ -605,6 +605,11 @@ impl CarnotBuilder {
         self
     }
 
+    pub fn quota_park_max_secs(mut self, secs: u64) -> Self {
+        self.config.quota_park_max_secs = secs;
+        self
+    }
+
     pub fn provider(mut self, provider: Arc<dyn Provider>) -> Self {
         self.provider = Some(provider);
         self

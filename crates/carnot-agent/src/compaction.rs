@@ -251,6 +251,8 @@ fn keeps_turn1_head(messages: &[Arc<Message>]) -> bool {
 pub(crate) fn neutralize_harness_markers(text: &str) -> String {
     text.replace("[carnot:", "[quoted-carnot:")
         .replace(USER_STEER_TAG, "[quoted-user-steer]")
+        .replace("<harness_notice", "&lt;harness_notice")
+        .replace("</harness_notice>", "&lt;/harness_notice&gt;")
         .replace("[User]:", "[quoted-User]:")
         .replace("[user]:", "[quoted-user]:")
         .replace("[USER]:", "[quoted-USER]:")
@@ -260,6 +262,7 @@ fn is_harness_text(text: &str) -> bool {
     text.is_empty()
         || text.starts_with("[carnot:")
         || text.starts_with("[autonomous-gate ")
+        || text.starts_with("<harness_notice")
         || text == EMPTY_REPLY_NUDGE
         || text == MAX_TOKENS_NUDGE
 }

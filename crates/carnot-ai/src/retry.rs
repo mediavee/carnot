@@ -7,12 +7,14 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const MAX_TRACKED_SESSIONS: usize = 256;
+const DEFAULT_MAX_TOTAL_ATTEMPTS: u32 = 8;
 
 /// Exponential backoff retry + ordered provider failover wrapper.
 #[derive(Debug)]
 pub struct ResilientProvider {
     providers: Vec<Arc<dyn Provider>>,
     max_attempts_per_provider: u32,
+    max_total_attempts: u32,
     base_backoff_ms: u64,
     /// Bounded LRU ring of `(routing_session_id, provider_idx)` for the most recent successful
     /// `stream` per session, keyed by `diagnosis_session_id` (falling back to `session_id`) so
@@ -25,6 +27,7 @@ impl ResilientProvider {
         Self {
             providers,
             max_attempts_per_provider: 5,
+            max_total_attempts: DEFAULT_MAX_TOTAL_ATTEMPTS,
             base_backoff_ms: 1_500,
             last_active_by_session: Mutex::new(VecDeque::new()),
         }
@@ -76,6 +79,12 @@ impl ResilientProvider {
     pub fn with_retries(mut self, attempts: u32, base_backoff_ms: u64) -> Self {
         self.max_attempts_per_provider = attempts.max(1);
         self.base_backoff_ms = base_backoff_ms;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_total_attempts(mut self, total: u32) -> Self {
+        self.max_total_attempts = total.max(1);
         self
     }
 }
@@ -167,11 +176,17 @@ impl Provider for ResilientProvider {
         Box::pin(async move {
             const MAX_RETRY_DELAY_MS: u64 = 60_000;
             let mut last_err: Option<CarnotError> = None;
-            for (idx, provider) in self.providers.iter().enumerate() {
+            let mut min_retry_after_ms: Option<u64> = None;
+            let mut total_attempts: u32 = 0;
+            'providers: for (idx, provider) in self.providers.iter().enumerate() {
                 for attempt in 0..self.max_attempts_per_provider {
                     if cancel.is_cancelled() {
                         return Err(CarnotError::Cancelled);
                     }
+                    if total_attempts >= self.max_total_attempts {
+                        break 'providers;
+                    }
+                    total_attempts += 1;
                     match provider.stream(request.clone(), cancel.clone()).await {
                         Ok(rx) => {
                             self.record_session_provider(Self::routing_key(&request), idx);
@@ -183,7 +198,12 @@ impl Provider for ResilientProvider {
                             provider: prov,
                             message,
                         }) => {
-                            let is_last_attempt = attempt + 1 >= self.max_attempts_per_provider;
+                            if let Some(ms) = retry_after_ms.filter(|&v| v > 0) {
+                                min_retry_after_ms =
+                                    Some(min_retry_after_ms.map_or(ms, |cur| cur.min(ms)));
+                            }
+                            let is_last_attempt = attempt + 1 >= self.max_attempts_per_provider
+                                || total_attempts >= self.max_total_attempts;
                             // Fail fast if server explicitly demands a wait longer than our cap
                             // (e.g. 1-hour quota block) instead of burning 5x60s retries.
                             let exceeds_cap =
@@ -192,12 +212,13 @@ impl Provider for ResilientProvider {
                                 provider: prov.clone(),
                                 message: message.clone(),
                                 retryable: true,
-                                retry_after_ms,
+                                retry_after_ms: min_retry_after_ms.or(retry_after_ms),
                             });
                             if is_last_attempt || exceeds_cap {
                                 tracing::warn!(
                                     provider = %prov,
                                     attempt,
+                                    total_attempts,
                                     ?retry_after_ms,
                                     %message,
                                     "transient provider error exhausted retry budget or exceeded max delay; failing over"
@@ -223,6 +244,7 @@ impl Provider for ResilientProvider {
                             tracing::warn!(
                                 provider = %prov,
                                 attempt,
+                                total_attempts,
                                 delay_ms = delay,
                                 %message,
                                 "transient provider error; retrying"
@@ -401,5 +423,110 @@ mod tests {
             .unwrap();
         assert_eq!(fallback.keep_warm_hits.load(Ordering::Relaxed), 2);
         assert_eq!(primary.keep_warm_hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[derive(Debug)]
+    struct QuotaStub {
+        label: &'static str,
+        retry_after_ms: Option<u64>,
+        calls: AtomicUsize,
+    }
+
+    impl QuotaStub {
+        fn new(label: &'static str, retry_after_ms: Option<u64>) -> Arc<Self> {
+            Arc::new(Self {
+                label,
+                retry_after_ms,
+                calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl Provider for QuotaStub {
+        fn name(&self) -> &str {
+            self.label
+        }
+
+        fn stream(
+            &self,
+            _request: ProviderRequest,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<mpsc::Receiver<StreamEvent>>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let label = self.label.to_string();
+            let retry_after_ms = self.retry_after_ms;
+            Box::pin(async move {
+                Err(CarnotError::Provider {
+                    provider: label,
+                    message: "HTTP 429: quota exhausted".into(),
+                    retryable: true,
+                    retry_after_ms,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn global_retry_cap_bounds_failover_and_preserves_minimum_retry_after() {
+        let p1 = QuotaStub::new("p1", None);
+        let p2 = QuotaStub::new("p2", None);
+        let p3 = QuotaStub::new("p3", None);
+        let resilient = ResilientProvider::new(vec![
+            Arc::clone(&p1) as Arc<dyn Provider>,
+            Arc::clone(&p2) as Arc<dyn Provider>,
+            Arc::clone(&p3) as Arc<dyn Provider>,
+        ])
+        .with_retries(5, 1)
+        .with_max_total_attempts(8);
+
+        let err = resilient
+            .stream(req("s1", None), CancellationToken::new())
+            .await
+            .expect_err("all providers fail");
+        assert!(
+            matches!(
+                err,
+                CarnotError::Provider {
+                    retryable: true,
+                    ..
+                }
+            ),
+            "expected retryable provider error, got {err:?}"
+        );
+        let total = p1.calls.load(Ordering::Relaxed)
+            + p2.calls.load(Ordering::Relaxed)
+            + p3.calls.load(Ordering::Relaxed);
+        assert_eq!(
+            total, 8,
+            "global retry cap must halt failover at 8 attempts"
+        );
+
+        let q1 = QuotaStub::new("q1", Some(300_000));
+        let q2 = QuotaStub::new("q2", Some(120_000));
+        let q3 = QuotaStub::new("q3", Some(600_000));
+        let resilient_q = ResilientProvider::new(vec![
+            Arc::clone(&q1) as Arc<dyn Provider>,
+            Arc::clone(&q2) as Arc<dyn Provider>,
+            Arc::clone(&q3) as Arc<dyn Provider>,
+        ])
+        .with_retries(5, 1);
+        let qerr = resilient_q
+            .stream(req("s2", None), CancellationToken::new())
+            .await
+            .expect_err("all quota-blocked");
+        assert!(
+            matches!(
+                qerr,
+                CarnotError::Provider {
+                    retryable: true,
+                    retry_after_ms: Some(120_000),
+                    ..
+                }
+            ),
+            "must report minimum retry_after_ms across providers, got {qerr:?}"
+        );
+        assert_eq!(q1.calls.load(Ordering::Relaxed), 1, "q1 fails fast >60s");
+        assert_eq!(q2.calls.load(Ordering::Relaxed), 1, "q2 fails fast >60s");
+        assert_eq!(q3.calls.load(Ordering::Relaxed), 1, "q3 fails fast >60s");
     }
 }

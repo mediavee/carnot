@@ -438,6 +438,21 @@ pub(super) fn acp_update_frame(session_id: &str, env: &EventEnvelope) -> Option<
             "sessionUpdate": "agent_thought_chunk",
             "content": { "type": "text", "text": format!("[carnot:{signal}] {message}") },
         }),
+        AgentEvent::QuotaParked {
+            provider,
+            wait_secs,
+            ..
+        } => json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": { "type": "text", "text": format!("[carnot:quota-parked] waiting {wait_secs}s for {provider} quota reset") },
+        }),
+        AgentEvent::QuotaResumed {
+            provider,
+            waited_secs,
+        } => json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": { "type": "text", "text": format!("[carnot:quota-resumed] {provider} resumed after {waited_secs}s") },
+        }),
         _ => return None,
     };
 

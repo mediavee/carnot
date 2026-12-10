@@ -473,26 +473,148 @@ impl Agent {
         let mut metrics = self.metrics.lock().await;
         seg.record_tool_outcome(tool_name, input, out, &mut metrics);
     }
+}
 
+pub(crate) enum AutonomousGateOutcome {
+    Passed,
+    Continue(String),
+    Halt(String),
+}
+
+/// Fast bounded content fingerprint of a workspace (git status + diff against HEAD, or sorted
+/// file walk fallback) used to avoid re-running failed autonomous gates over an unchanged tree.
+async fn workspace_state_digest(workspace_root: &std::path::Path) -> Option<[u8; 32]> {
+    let root = workspace_root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut h = blake3::Hasher::new();
+        let status_out = carnot_sandbox::host_safe_git_command(&root)
+            .args(["status", "--porcelain=v1", "-z", "-uall", "--no-renames"])
+            .output();
+        if let Ok(st) = status_out
+            && st.status.success()
+        {
+            h.update(b"git-status\0");
+            h.update(&st.stdout);
+            if let Ok(diff) = carnot_sandbox::host_safe_git_command(&root)
+                .args(["diff", "--no-ext-diff", "--binary", "HEAD"])
+                .output()
+                && diff.status.success()
+            {
+                h.update(b"\0git-diff\0");
+                h.update(&diff.stdout);
+            }
+            // Also hash untracked file metadata so editing an untracked file flips the digest.
+            for entry in st.stdout.split(|&b| b == 0) {
+                if let Some(rel_bytes) = entry.strip_prefix(b"?? ") {
+                    let rel = String::from_utf8_lossy(rel_bytes);
+                    let path = root.join(rel.as_ref());
+                    if let Ok(meta) = std::fs::symlink_metadata(&path)
+                        && meta.is_file()
+                    {
+                        h.update(b"\0untracked\0");
+                        h.update(rel_bytes);
+                        h.update(&meta.len().to_le_bytes());
+                        if let Ok(bytes) = std::fs::read(&path) {
+                            h.update(&bytes[..bytes.len().min(512 * 1024)]);
+                        }
+                    }
+                }
+            }
+            return Some(*h.finalize().as_bytes());
+        }
+        // Non-git fallback: bounded sorted walk hashing relative path, length, and bounded bytes.
+        let mut paths = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                let name_s = name.to_string_lossy();
+                if matches!(
+                    name_s.as_ref(),
+                    ".git" | ".carnot" | "target" | "node_modules" | ".venv" | "__pycache__"
+                ) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if meta.is_file() {
+                    paths.push((path, meta.len()));
+                    if paths.len() >= 1_024 {
+                        break;
+                    }
+                }
+            }
+            if paths.len() >= 1_024 {
+                break;
+            }
+        }
+        paths.sort_by(|a, b| a.0.cmp(&b.0));
+        h.update(b"walk\0");
+        for (path, len) in paths {
+            let rel = path.strip_prefix(&root).unwrap_or(&path);
+            h.update(rel.to_string_lossy().as_bytes());
+            h.update(&len.to_le_bytes());
+            if let Ok(bytes) = std::fs::read(&path) {
+                h.update(&bytes[..bytes.len().min(256 * 1024)]);
+            }
+        }
+        Some(*h.finalize().as_bytes())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+impl Agent {
     pub(crate) async fn run_autonomous_gates(
         &self,
         cancel: &CancellationToken,
-    ) -> Result<Option<String>> {
+        last_failed_state: &mut Option<([u8; 32], String, u32)>,
+    ) -> Result<AutonomousGateOutcome> {
+        const MAX_UNCHANGED_GATE_RETRIES: u32 = 2;
         let Some(bash) = self.tools.get("Bash") else {
-            return Ok(None);
+            return Ok(AutonomousGateOutcome::Passed);
         };
+        let digest = workspace_state_digest(&self.config.workspace_root).await;
+        if let (Some(cur), Some((prev_hash, prev_gate, streak))) =
+            (digest, last_failed_state.as_mut())
+            && cur == *prev_hash
+        {
+            *streak = streak.saturating_add(1);
+            if *streak > MAX_UNCHANGED_GATE_RETRIES {
+                return Ok(AutonomousGateOutcome::Halt(format!(
+                    "autonomous gate `{prev_gate}` stagnated (workspace unchanged across {} consecutive attempts)",
+                    *streak
+                )));
+            }
+            return Ok(AutonomousGateOutcome::Continue(format!(
+                "<harness_notice kind=\"autonomous-gate\" status=\"skipped\">Gate `{prev_gate}` not rerun: workspace unchanged since previous failed check. Make concrete edits before concluding.</harness_notice>"
+            )));
+        }
+
         for gate in &self.config.autonomous_gates {
             let out = bash
                 .execute(serde_json::json!({"command": gate}), cancel.clone())
                 .await?;
             if out.is_error {
+                if let Some(cur) = digest {
+                    *last_failed_state = Some((cur, gate.clone(), 1));
+                }
                 let msg = format!(
                     "[autonomous-gate failed: `{gate}`]\n{}\nFix the failure before concluding.",
                     out.text_only()
                 );
-                return Ok(Some(msg));
+                return Ok(AutonomousGateOutcome::Continue(msg));
             }
         }
-        Ok(None)
+        *last_failed_state = None;
+        Ok(AutonomousGateOutcome::Passed)
     }
 }

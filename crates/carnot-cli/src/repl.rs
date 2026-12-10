@@ -628,6 +628,25 @@ pub(crate) async fn run_repl(
                             clip_one_line(message, 120)
                         );
                     }
+                    AgentEvent::QuotaParked {
+                        provider,
+                        wait_secs,
+                        ..
+                    } => {
+                        eprintln!(
+                            "  {} waiting {wait_secs}s for {provider} quota reset",
+                            theme.paint("33", "[quota-parked]")
+                        );
+                    }
+                    AgentEvent::QuotaResumed {
+                        provider,
+                        waited_secs,
+                    } => {
+                        eprintln!(
+                            "  {} {provider} resumed after {waited_secs}s",
+                            theme.paint("32", "[quota-resumed]")
+                        );
+                    }
                     AgentEvent::RunSettled { metrics, .. } => {
                         if in_thinking {
                             eprintln!();
