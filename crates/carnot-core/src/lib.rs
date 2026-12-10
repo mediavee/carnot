@@ -1534,7 +1534,7 @@ impl CarnotConfig {
             cas_spill_threshold_bytes: 8_192,
             cas_preview_max_bytes: 3_200,
             redact_cas_secrets: true,
-            bash_yield_ms: 60_000,
+            bash_yield_ms: 120_000,
             bash_max_timeout_ms: 3_600_000,
             idle_turn_circuit_breaker: 3,
             autonomous_gates: Vec::new(),

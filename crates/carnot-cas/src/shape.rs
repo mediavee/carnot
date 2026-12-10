@@ -336,6 +336,7 @@ fn is_genuine_diagnostic_line(line: &str) -> bool {
     low.starts_with("error:")
         || low.starts_with("error[")
         || low.contains(": error:")
+        || low.contains(": error[")
         || low.contains(": error ts")
         || low.starts_with("failed ")
         || low.starts_with("fail ")
@@ -346,15 +347,159 @@ fn is_genuine_diagnostic_line(line: &str) -> bool {
         || (low.starts_with("test ") && low.ends_with("... failed"))
 }
 
+static VOLATILE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?P<ts>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)",
+        r"|(?P<hex>0x[0-9a-fA-F]+)",
+        r"|(?P<tmp>(?:/private)?/(?:tmp|var/folders)/[^\s:'\x22)\]]*)",
+        r"|(?P<dur>\b\d+(?:\.\d+)?m?s\b)",
+        r"|(?P<line>\bline \d+)",
+        r"|(?P<pos>:\d+(?::\d+)?)",
+    ))
+    .expect("valid volatile-token regex")
+});
+
+/// Replaces volatile tokens (timestamps, hex addresses, temp paths, durations, line/column
+/// numbers) so repeated diagnostics compare equal across occurrences and runs.
+pub fn normalize_volatile_tokens(line: &str) -> String {
+    VOLATILE_REGEX
+        .replace_all(line.trim(), |caps: &regex::Captures<'_>| {
+            if caps.name("ts").is_some() {
+                "<ts>"
+            } else if caps.name("hex").is_some() {
+                "0x_"
+            } else if caps.name("tmp").is_some() {
+                "<tmp>"
+            } else if caps.name("dur").is_some() {
+                "<dur>"
+            } else if caps.name("line").is_some() {
+                "line _"
+            } else {
+                ":_"
+            }
+        })
+        .into_owned()
+}
+
+/// `path:line` of a rustc `--> path:line:col` location line.
+fn rustc_location(line: &str) -> Option<&str> {
+    let is_num = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    let loc = line.trim_start().strip_prefix("-->")?.trim();
+    let (head, last) = loc.rsplit_once(':')?;
+    if !is_num(last) {
+        return None;
+    }
+    match head.rsplit_once(':') {
+        Some((_, mid)) if is_num(mid) => Some(head),
+        _ => Some(loc),
+    }
+}
+
+/// Normalized failure signatures of one command output, used to compare consecutive runs of
+/// the same command. A rustc diagnostic keys on its header plus file; other diagnostic lines on
+/// their normalized text.
+pub fn failure_signatures(output: &str) -> std::collections::BTreeSet<String> {
+    let mut sigs = std::collections::BTreeSet::new();
+    let lines: Vec<&str> = output.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if !is_genuine_diagnostic_line(line) {
+            continue;
+        }
+        let trim = line.trim();
+        if trim.contains("could not compile") || trim.contains("aborting due to") {
+            continue;
+        }
+        let mut sig = normalize_volatile_tokens(trim);
+        if trim.starts_with("error") {
+            let file = lines[idx + 1..]
+                .iter()
+                .take(3)
+                .find_map(|l| rustc_location(l))
+                .and_then(|loc| loc.rsplit_once(':').map(|(f, _)| f));
+            if let Some(f) = file {
+                let _ = write!(sig, " @ {f}");
+            }
+        }
+        sigs.insert(sig);
+    }
+    sigs
+}
+
+/// Diagnostic block collected by [`compress_cargo`].
+struct DiagBlock<'a> {
+    lines: Vec<&'a str>,
+    warning: bool,
+    /// True for rustc `error`/`warning` diagnostic blocks eligible for deduplication.
+    rustc_diag: bool,
+}
+
+/// Appends a non-diagnostic kept line, extending the previous plain block when possible.
+fn push_line<'a>(blocks: &mut Vec<DiagBlock<'a>>, line: &'a str, warning: bool) {
+    match blocks.last_mut() {
+        Some(b) if !b.rustc_diag && b.warning == warning => b.lines.push(line),
+        _ => blocks.push(DiagBlock {
+            lines: vec![line],
+            warning,
+            rustc_diag: false,
+        }),
+    }
+}
+
+/// Computes a lossless deduplication key for a rustc diagnostic block: normalized header + file
+/// path + normalized note/help/caret-label lines, so diagnostics targeting different files or
+/// carrying different expected/found notes are never collapsed together.
+fn rustc_block_signature(block: &DiagBlock<'_>) -> Option<String> {
+    if !block.rustc_diag {
+        return None;
+    }
+    let header = block.lines.first()?.trim();
+    let mut sig = normalize_volatile_tokens(header);
+    if let Some(file) = block
+        .lines
+        .iter()
+        .find_map(|l| rustc_location(l))
+        .and_then(|loc| loc.rsplit_once(':').map(|(f, _)| f))
+    {
+        let _ = write!(sig, "\n@{file}");
+    }
+    let mut in_note_continuation = false;
+    for line in block.lines.iter().skip(1) {
+        let t = line.trim();
+        if t.starts_with('=') || t.starts_with("note:") || t.starts_with("help:") {
+            in_note_continuation = true;
+            let _ = write!(sig, "\n{}", normalize_volatile_tokens(t));
+        } else if let Some((before, after)) = t.split_once('|')
+            && before.trim().chars().all(|c| c.is_ascii_digit())
+        {
+            in_note_continuation = false;
+            let a = after.trim();
+            if a.starts_with('^') || a.starts_with('-') {
+                let label = a.trim_start_matches(['^', '-']).trim();
+                if !label.is_empty() {
+                    let _ = write!(sig, "\n^{}", normalize_volatile_tokens(label));
+                }
+            }
+        } else if in_note_continuation
+            && !t.is_empty()
+            && (line.starts_with(' ') || line.starts_with('\t'))
+        {
+            let _ = write!(sig, "\n{}", normalize_volatile_tokens(t));
+        } else {
+            in_note_continuation = false;
+        }
+    }
+    Some(sig)
+}
+
 /// Deterministic, lossless-diagnostic compressor for `cargo test|check|build|clippy`.
 /// Prioritizes errors, `failures:`, and `test result:` BEFORE warnings so truncation NEVER drops
-/// real errors behind noisy warnings.
+/// real errors behind noisy warnings. Empty test suites are dropped and repeated rustc
+/// diagnostics are grouped (first occurrence verbatim, then `header (×N; first at path:line)`).
 fn compress_cargo(cleaned: &str) -> Option<(String, &'static str)> {
     let mut compiled_count = 0usize;
     let mut passed_tests = 0usize;
-    let mut kept_priority: Vec<&str> = Vec::new();
-    let mut kept_warnings: Vec<&str> = Vec::new();
-    let mut diag_is_warning = false;
+    let mut empty_suites = 0usize;
+    let mut blocks: Vec<DiagBlock<'_>> = Vec::new();
     let mut in_diag_block = false;
     let mut in_failures_section = false;
 
@@ -379,40 +524,63 @@ fn compress_cargo(cleaned: &str) -> Option<(String, &'static str)> {
             in_diag_block = false;
             continue;
         }
+        if trim == "running 0 tests" {
+            // Drop the empty suite together with its `Running`/`Doc-tests` header.
+            if let Some(b) = blocks.last_mut()
+                && !b.rustc_diag
+                && b.lines.last().is_some_and(|l| {
+                    let t = l.trim_start();
+                    t.starts_with("Running ") || t.starts_with("Doc-tests ")
+                })
+            {
+                b.lines.pop();
+            }
+            empty_suites += 1;
+            in_diag_block = false;
+            continue;
+        }
+        if trim.starts_with("test result: ok. 0 passed; 0 failed;") {
+            in_diag_block = false;
+            continue;
+        }
         if trim == "failures:" {
             in_failures_section = true;
             in_diag_block = true;
-            diag_is_warning = false;
-            kept_priority.push(line);
+            push_line(&mut blocks, line, false);
             continue;
         }
         if trim.starts_with("test result:") || trim.starts_with("Summary [") {
             in_failures_section = false;
             in_diag_block = false;
-            kept_priority.push(line);
+            push_line(&mut blocks, line, false);
             continue;
         }
         if in_failures_section {
-            kept_priority.push(line);
+            push_line(&mut blocks, line, false);
             continue;
         }
-        if trim.starts_with("error")
+        let is_error = trim.starts_with("error")
             || trim.starts_with("FAILED")
             || trim.starts_with("FAIL [")
-            || (trim.starts_with("test ") && trim.contains("FAILED"))
-        {
+            || (trim.starts_with("test ") && trim.contains("FAILED"));
+        let is_warning = trim.starts_with("warning:") || trim.starts_with("warning[");
+        if is_error || is_warning {
             in_diag_block = true;
-            diag_is_warning = false;
-            kept_priority.push(line);
-            continue;
-        }
-        if trim.starts_with("warning:") || trim.starts_with("warning[") {
-            in_diag_block = true;
-            diag_is_warning = true;
-            kept_warnings.push(line);
+            let rustc_header = trim.starts_with("error") || is_warning;
+            blocks.push(DiagBlock {
+                lines: vec![line],
+                warning: is_warning,
+                rustc_diag: rustc_header,
+            });
             continue;
         }
         if in_diag_block {
+            let is_cargo_status = trim.starts_with("Finished ")
+                || trim.starts_with("Running ")
+                || trim.starts_with("Doc-tests ")
+                || trim.starts_with("running ");
+            let is_indented_cont =
+                !is_cargo_status && (line.starts_with(' ') || line.starts_with('\t'));
             if trim.starts_with("-->")
                 || trim.starts_with('|')
                 || trim.starts_with('=')
@@ -420,12 +588,11 @@ fn compress_cargo(cleaned: &str) -> Option<(String, &'static str)> {
                 || trim.starts_with("help:")
                 || trim.starts_with("note:")
                 || trim.starts_with("For more information")
+                || is_indented_cont
                 || trim.is_empty()
             {
-                if diag_is_warning {
-                    kept_warnings.push(line);
-                } else {
-                    kept_priority.push(line);
+                if let Some(b) = blocks.last_mut() {
+                    b.lines.push(line);
                 }
                 if trim.is_empty() {
                     in_diag_block = false;
@@ -439,23 +606,72 @@ fn compress_cargo(cleaned: &str) -> Option<(String, &'static str)> {
             || trim.starts_with("Doc-tests ")
             || trim.starts_with("running ")
         {
-            kept_priority.push(line);
+            push_line(&mut blocks, line, false);
         }
     }
 
-    if compiled_count + passed_tests < 8 {
+    // Group repeated rustc diagnostics with identical header, file, and notes/labels:
+    // keep the first block verbatim and summarize the rest.
+    let signatures: Vec<Option<String>> = blocks.iter().map(rustc_block_signature).collect();
+    let mut first_by_sig: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut repeats: Vec<usize> = vec![1; blocks.len()];
+    let mut keep: Vec<bool> = vec![true; blocks.len()];
+    for (idx, sig_opt) in signatures.iter().enumerate() {
+        if let Some(sig) = sig_opt.as_deref() {
+            if let Some(&first) = first_by_sig.get(sig) {
+                repeats[first] += 1;
+                keep[idx] = false;
+            } else {
+                first_by_sig.insert(sig, idx);
+            }
+        }
+    }
+    let grouped = keep.iter().filter(|k| !**k).count();
+
+    if compiled_count + passed_tests + empty_suites + grouped < 3 {
         return None;
     }
-    let mut out = format!(
-        "[cargo summary: {compiled_count} crate build steps collapsed, {passed_tests} passing tests collapsed]\n"
-    );
-    // Errors, failures, and `test result:` ALWAYS come first!
-    if !kept_priority.is_empty() {
-        out.push_str(&kept_priority.join("\n"));
+    let mut priority: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for (idx, block) in blocks.iter().enumerate() {
+        if !keep[idx] || block.lines.is_empty() {
+            continue;
+        }
+        let dest = if block.warning {
+            &mut warnings
+        } else {
+            &mut priority
+        };
+        dest.extend(block.lines.iter().map(|l| (*l).to_string()));
+        if repeats[idx] > 1 {
+            let header = block.lines[0].trim();
+            let at = block
+                .lines
+                .iter()
+                .find_map(|l| rustc_location(l))
+                .map(|loc| format!("; first at {loc}"))
+                .unwrap_or_default();
+            dest.push(format!("{header} (×{}{at})", repeats[idx]));
+        }
     }
-    if !kept_warnings.is_empty() {
+
+    let mut out = format!(
+        "[cargo summary: {compiled_count} crate build steps collapsed, {passed_tests} passing tests collapsed"
+    );
+    if empty_suites > 0 {
+        let _ = write!(out, ", {empty_suites} empty test suites dropped");
+    }
+    if grouped > 0 {
+        let _ = write!(out, ", {grouped} repeated diagnostics grouped");
+    }
+    out.push_str("]\n");
+    // Errors, failures, and `test result:` ALWAYS come first!
+    if !priority.is_empty() {
+        out.push_str(&priority.join("\n"));
+    }
+    if !warnings.is_empty() {
         out.push_str("\n[warnings]\n");
-        out.push_str(&kept_warnings.join("\n"));
+        out.push_str(&warnings.join("\n"));
     }
     Some((out, "cargo"))
 }
@@ -1194,6 +1410,173 @@ mod tests {
         let h = s1.spilled.expect("cas handle");
         assert_eq!(store.get_verified(&h.hash).expect("read"), log);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cargo_compressor_groups_repeated_errors_and_drops_empty_suites() {
+        let mut log = String::from("   Compiling app v0.1.0\n");
+        for i in 0..14 {
+            let _ = write!(
+                log,
+                "error[E0308]: mismatched types\n  --> src/a.rs:{}:9\n   |\n{} |     let x: u8 = \"s\";\n   |                 ^^^ expected `u8`\n\n",
+                12 + i * 3,
+                12 + i * 3
+            );
+        }
+        log.push_str("error: could not compile `app` (lib) due to 14 previous errors\n");
+        log.push_str("     Running unittests src/main.rs (target/debug/deps/app-1)\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n");
+        let (out, name) = compress_cargo(&clean_terminal_noise(&log)).expect("compressed");
+        assert_eq!(name, "cargo");
+        assert_eq!(
+            out.matches("error[E0308]: mismatched types").count(),
+            2,
+            "{out}"
+        );
+        assert!(
+            out.contains("--> src/a.rs:12:9"),
+            "first occurrence verbatim: {out}"
+        );
+        assert!(
+            out.contains("error[E0308]: mismatched types (×14; first at src/a.rs:12)"),
+            "{out}"
+        );
+        assert!(!out.contains("src/a.rs:15:9"), "{out}");
+        assert!(
+            !out.contains("running 0 tests") && !out.contains("0 passed; 0 failed"),
+            "{out}"
+        );
+        assert!(!out.contains("Running unittests"), "{out}");
+        assert!(out.contains("could not compile"), "{out}");
+    }
+
+    #[test]
+    fn cargo_compressor_keeps_distinct_files_and_notes_separate() {
+        let log = concat!(
+            "   Compiling app v0.1.0\n",
+            "   Compiling dep1 v0.1.0\n",
+            "   Compiling dep2 v0.1.0\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/a.rs:10:9\n",
+            "   |\n",
+            "10 |     let x: u8 = \"s\";\n",
+            "   |                 ^^^ expected `u8`, found `&str`\n",
+            "\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/b.rs:42:9\n",
+            "   |\n",
+            "42 |     let y: u8 = \"s\";\n",
+            "   |                 ^^^ expected `u8`, found `&str`\n",
+            "\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/a.rs:25:9\n",
+            "   |\n",
+            "25 |     let z: bool = 1;\n",
+            "   |                   ^ expected `bool`, found integer\n",
+            "\n",
+        );
+        let (out, name) = compress_cargo(&clean_terminal_noise(log)).expect("compressed");
+        assert_eq!(name, "cargo");
+        assert!(out.contains("--> src/a.rs:10:9"), "{out}");
+        assert!(
+            out.contains("--> src/b.rs:42:9"),
+            "distinct file kept: {out}"
+        );
+        assert!(
+            out.contains("--> src/a.rs:25:9") && out.contains("expected `bool`"),
+            "distinct note kept: {out}"
+        );
+        assert!(!out.contains("repeated diagnostics grouped"), "{out}");
+
+        // Distinct multiline `= note:` continuation lines (e.g. `found fn item`) must neither
+        // be dropped nor collapsed together.
+        let multiline = concat!(
+            "   Compiling app v0.1.0\n",
+            "   Compiling dep1 v0.1.0\n",
+            "   Compiling dep2 v0.1.0\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/a.rs:10:9\n",
+            "   |\n",
+            "10 |     take(foo);\n",
+            "   |          ^^^ expected fn pointer, found fn item\n",
+            "   |\n",
+            "   = note: expected fn pointer `fn(u32)`\n",
+            "                 found fn item `fn(u32) {foo}`\n",
+            "\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/a.rs:20:9\n",
+            "   |\n",
+            "20 |     take(bar);\n",
+            "   |          ^^^ expected fn pointer, found fn item\n",
+            "   |\n",
+            "   = note: expected fn pointer `fn(u32)`\n",
+            "                 found fn item `fn(u32) {bar}`\n",
+            "\n",
+        );
+        let (ml_out, _) = compress_cargo(&clean_terminal_noise(multiline)).expect("compressed");
+        assert!(
+            ml_out.contains("found fn item `fn(u32) {foo}`")
+                && ml_out.contains("found fn item `fn(u32) {bar}`"),
+            "multiline continuation notes preserved and kept distinct: {ml_out}"
+        );
+        assert!(!ml_out.contains("repeated diagnostics grouped"), "{ml_out}");
+
+        // Continuation note containing `|` (e.g. a closure) must still participate in signature.
+        let pipe_note = concat!(
+            "   Compiling app v0.1.0\n",
+            "   Compiling dep1 v0.1.0\n",
+            "   Compiling dep2 v0.1.0\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/a.rs:10:9\n",
+            "   |\n",
+            "10 |     take(|x| x);\n",
+            "   |          ^^^^^ expected fn pointer\n",
+            "   |\n",
+            "   = note: expected fn pointer `fn(u32)`\n",
+            "                 found closure `|x: u32| -> u32 { x + 1 }`\n",
+            "\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/a.rs:20:9\n",
+            "   |\n",
+            "20 |     take(|y| y);\n",
+            "   |          ^^^^^ expected fn pointer\n",
+            "   |\n",
+            "   = note: expected fn pointer `fn(u32)`\n",
+            "                 found closure `|y: u32| -> u32 { y + 2 }`\n",
+            "\n",
+        );
+        let (pn_out, _) = compress_cargo(&clean_terminal_noise(pipe_note)).expect("compressed");
+        assert!(
+            pn_out.contains("{ x + 1 }") && pn_out.contains("{ y + 2 }"),
+            "note continuation containing `|` must stay distinct: {pn_out}"
+        );
+        assert!(!pn_out.contains("repeated diagnostics grouped"), "{pn_out}");
+    }
+
+    #[test]
+    fn cargo_compressor_applies_from_three_collapsed_lines() {
+        let few = "   Compiling a v0.1.0\n   Compiling b v0.1.0\nerror: boom\n";
+        assert!(compress_cargo(few).is_none());
+        let three =
+            "   Compiling a v0.1.0\n   Compiling b v0.1.0\n   Compiling c v0.1.0\nerror: boom\n";
+        assert!(compress_cargo(three).is_some());
+    }
+
+    #[test]
+    fn volatile_tokens_and_failure_signatures_ignore_positions_and_noise() {
+        assert_eq!(
+            normalize_volatile_tokens(
+                "panicked at src/a.rs:12:5 0xdeadbeef /tmp/x-1/y 2026-12-10T08:00:01Z in 0.52s line 7"
+            ),
+            "panicked at src/a.rs:_ 0x_ <tmp> <ts> in <dur> line _"
+        );
+        let run1 = "error[E0308]: mismatched types\n --> src/a.rs:3:1\nerror: could not compile `x` due to 1 previous error\n";
+        let run2 = "error[E0308]: mismatched types\n --> src/a.rs:9:4\n";
+        let s1 = failure_signatures(run1);
+        assert_eq!(s1, failure_signatures(run2));
+        assert_eq!(
+            s1.into_iter().collect::<Vec<_>>(),
+            vec!["error[E0308]: mismatched types @ src/a.rs".to_string()]
+        );
     }
 
     #[test]

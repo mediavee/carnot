@@ -15,8 +15,8 @@ mod read;
 mod write;
 
 pub use edit::EditTool;
-pub use path::resolve_confined_path;
 pub(crate) use path::{atomic_write_raw_bytes, reject_denied_workspace_path};
+pub use path::{read_confined_utf8_bounded, resolve_confined_path};
 pub use read::ReadTool;
 pub use write::WriteTool;
 

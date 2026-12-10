@@ -433,6 +433,13 @@ impl Agent {
         };
 
         let initial_date = last_date_tag_in_messages(session.active_messages());
+        if turn1_already_injected {
+            tools.rehydrate_read_tracker(
+                &config.workspace_root,
+                &config.deny_workspace_paths,
+                session.active_messages(),
+            );
+        }
 
         Self {
             config,

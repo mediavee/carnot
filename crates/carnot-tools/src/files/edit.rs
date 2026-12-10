@@ -7,6 +7,7 @@ use super::path::{
 use crate::syntax::syntax_regression_warning;
 use crate::tracker::{
     PathLockPool, ReadTracker, ViewedLine, hash_line, is_read_tracking_suppressed,
+    parse_numbered_lines,
 };
 use crate::{BoxFuture, Tool, UndoEntry, UndoKind};
 use carnot_cas::CasStore;
@@ -158,6 +159,26 @@ fn format_current_window(disk_lines: &[&str], target_s: usize, target_e: usize) 
         let _ = writeln!(out, "{}\t{line}", win_s + idx);
     }
     out.trim_end_matches('\n').to_string()
+}
+
+/// Seeds the numbered lines of a failure diagnostic that still match `disk` into the model's
+/// view, so a retry can target them by line number without another `Read`.
+fn seed_diagnostic_lines(tracker: &Mutex<ReadTracker>, path: &Path, disk: &str, diagnostic: &str) {
+    let disk_lines: Vec<&str> = disk.lines().collect();
+    let shown: Vec<(usize, &str)> = parse_numbered_lines(diagnostic)
+        .filter(|&(ln, text)| {
+            disk_lines
+                .get(ln - 1)
+                .is_some_and(|d| hash_line(d) == hash_line(text))
+        })
+        .collect();
+    if shown.is_empty() {
+        return;
+    }
+    tracker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .record_viewed_lines(path, *blake3::hash(disk.as_bytes()).as_bytes(), &shown);
 }
 
 /// Implicitly anchors line-range edits against the model's last `Read` view stored in
@@ -532,6 +553,9 @@ impl Tool for EditTool {
                     ) {
                         Ok(ok) => ok,
                         Err(diag_err) => {
+                            if !suppress_tracking {
+                                seed_diagnostic_lines(&tracker, &path, &before, &diag_err);
+                            }
                             return Ok(ToolOutput::err_text(diag_err).with_details(json!({
                                 "file_path": raw_path,
                                 "edit_failed": true,
@@ -588,6 +612,9 @@ impl Tool for EditTool {
                                     }
                                 }
                                 Err(diag_err) => {
+                                    if !suppress_tracking {
+                                        seed_diagnostic_lines(&tracker, &path, &before, &diag_err);
+                                    }
                                     let prefix = if hunks.len() > 1 {
                                         format!(
                                             "Atomic batch aborted at hunk #{}/{}: ",
@@ -643,7 +670,7 @@ impl Tool for EditTool {
                         path: path.clone(),
                         kind: UndoKind::Restored {
                             prev_hash: undo_hash.clone(),
-                            post_hash,
+                            post_hash: post_hash.clone(),
                         },
                     });
                 }
@@ -665,6 +692,7 @@ impl Tool for EditTool {
                     "replacements": total_replacements,
                     "fuzzy_matches": fuzzy_count,
                     "undo_cas_hash": undo_hash,
+                    "post_hash": post_hash,
                 })))
             })
             .await

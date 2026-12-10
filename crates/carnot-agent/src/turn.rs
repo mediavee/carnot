@@ -249,7 +249,13 @@ impl Agent {
                 }
             };
             if reclaimed > 0 {
-                self.tools.reset_read_tracker();
+                self.tools.forget_read_views();
+                let surviving = self.session.lock().await.active_messages().to_vec();
+                self.tools.rehydrate_read_tracker(
+                    &self.config.workspace_root,
+                    &self.config.deny_workspace_paths,
+                    &surviving,
+                );
                 *self.last_prefix_state.lock().await = None;
                 *self.last_prompt_context_tokens.lock().await = None;
                 self.metrics.lock().await.compacted_tokens_saved += (reclaimed as u64) / 4;

@@ -8,8 +8,11 @@
 //!     syscall (zero `unsafe`, zero `/bin/kill` subprocess dependency)
 //!   - Signal exit codes reported as `128 + sig`, saturating timeout arithmetic
 //!   - Finished jobs pruned on collection and bounded to 64 retained entries
+//!   - On failure: numbered source around reported error sites (seeded into the `ReadTracker`)
+//!     and a `[carnot:delta ...]` line comparing failure signatures with the previous run
 
 use crate::files::{reject_denied_workspace_path, resolve_confined_path};
+use crate::tracker::{ReadTracker, is_read_tracking_suppressed};
 use crate::{BoxFuture, Tool, ToolProgressSink};
 use carnot_cas::{CasStore, shape_command_output_with_redaction};
 use carnot_core::{CarnotError, Result, ToolEffects, ToolOutput, ToolSpec};
@@ -20,6 +23,7 @@ use carnot_sandbox::{
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -28,6 +32,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+mod diagnostics;
 mod jobs;
 #[cfg(test)]
 mod tests;
@@ -63,7 +68,14 @@ pub struct BashTool {
     yield_ms: u64,
     max_timeout_ms: u64,
     extra_env: BTreeMap<String, String>,
+    deny_policy: Arc<WorkspaceDenyPolicy>,
+    tracker: Option<Arc<Mutex<ReadTracker>>>,
+    failures: Mutex<diagnostics::FailureMemory>,
 }
+
+/// Default and maximum wait when collecting a yielded job.
+const JOB_WAIT_DEFAULT_CAP_MS: u64 = 600_000;
+const JOB_WAIT_MAX_MS: u64 = 1_800_000;
 
 impl BashTool {
     #[expect(
@@ -82,8 +94,14 @@ impl BashTool {
         max_timeout_ms: u64,
         extra_env: BTreeMap<String, String>,
     ) -> Self {
+        let deny_policy = Arc::new(WorkspaceDenyPolicy::from_patterns_fail_closed(
+            &sandbox.deny_workspace_paths,
+        ));
         Self {
             workspace_root,
+            deny_policy,
+            tracker: None,
+            failures: Mutex::new(diagnostics::FailureMemory::default()),
             sandbox,
             cas,
             jobs,
@@ -102,6 +120,43 @@ impl BashTool {
     pub fn with_redact_cas_secrets(mut self, redact: bool) -> Self {
         self.redact_cas_secrets = redact;
         self
+    }
+
+    /// Lets failing commands show (and record as viewed) the source around their error sites.
+    #[must_use]
+    pub fn with_read_tracker(mut self, tracker: Arc<Mutex<ReadTracker>>) -> Self {
+        self.tracker = Some(tracker);
+        self
+    }
+
+    /// Delta line against the previous run of `command` plus numbered source around the error
+    /// sites in `raw` (skipped inside `CodeMode`, whose output never reaches the model directly).
+    fn failure_followups(
+        &self,
+        command: &str,
+        exec_dir: &std::path::Path,
+        exit: i32,
+        raw: &str,
+    ) -> (Option<String>, Option<String>) {
+        if is_read_tracking_suppressed() {
+            return (None, None);
+        }
+        let delta = self
+            .failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .observe(exec_dir, command, exit, raw);
+        let context = match &self.tracker {
+            Some(tracker) if exit != 0 => diagnostics::diagnostic_context(
+                &self.workspace_root,
+                exec_dir,
+                &self.deny_policy,
+                tracker,
+                raw,
+            ),
+            _ => None,
+        };
+        (delta, context)
     }
 
     /// Attaches a shared CAS hash set (cleared on compaction/rewind by `ToolRegistry::reset_read_tracker`)
@@ -227,10 +282,12 @@ impl BashTool {
         let (exit_tx, exit_rx) = watch::channel::<Option<i32>>(None);
         let job = Arc::new(BackgroundJob {
             command: command.to_string(),
+            exec_dir: exec_dir.to_path_buf(),
             is_pty: true,
             redact_secrets: self.redact_cas_secrets,
             started: Instant::now(),
             output: Mutex::new(BoundedOutput::default()),
+            yielded_raw: Mutex::new(String::new()),
             progress: Mutex::new(ProgressSlot::new(progress)),
             pty: Some(Mutex::new(Some(PtyHandle {
                 writer,
@@ -333,8 +390,10 @@ impl BashTool {
             let wait_ms = input
                 .get("timeout")
                 .and_then(Value::as_u64)
-                .map_or(self.yield_ms, |s| s.saturating_mul(1000))
-                .min(120_000);
+                .map_or(self.yield_ms.min(JOB_WAIT_DEFAULT_CAP_MS), |s| {
+                    s.saturating_mul(1000)
+                })
+                .min(self.max_timeout_ms.min(JOB_WAIT_MAX_MS));
             if let Some(stdin_text) = input.get("stdin").and_then(Value::as_str)
                 && !stdin_text.is_empty()
                 && let Err(e) = job
@@ -377,14 +436,21 @@ impl BashTool {
                 compressor,
                 deduplicated,
             } = self.format_output(&job.command, &delta, exit.is_some())?;
-            if let Some(code) = exit {
+            let (delta_line, context) = if let Some(code) = exit {
                 if code != 0
                     && let Some(note) = annotate_sandbox_denial(&delta, &self.sandbox)
                 {
                     shaped.push_str(&note);
                 }
+                let combined_raw = job.take_combined_raw(&delta);
+                let followups =
+                    self.failure_followups(&job.command, &job.exec_dir, code, &combined_raw);
                 self.jobs.remove(job_id);
-            }
+                followups
+            } else {
+                job.append_yielded_raw(&delta);
+                (None, None)
+            };
             let status = match exit {
                 Some(code) => format!(
                     "[{job_id} finished exit={code} in {:.1}s]",
@@ -395,11 +461,20 @@ impl BashTool {
                     job.started.elapsed().as_secs_f64()
                 ),
             };
-            let body = if shaped.is_empty() {
-                status
-            } else {
-                format!("{shaped}\n{status}")
-            };
+            let mut body = String::with_capacity(shaped.len() + 128);
+            for part in [
+                delta_line.as_deref(),
+                Some(shaped.as_str()),
+                context.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|p| !p.is_empty())
+            {
+                body.push_str(part);
+                body.push('\n');
+            }
+            body.push_str(&status);
             return Ok(ToolOutput {
                 blocks: vec![carnot_core::ToolResultBlock::text(body)],
                 is_error: exit.is_some_and(|c| c != 0),
@@ -412,6 +487,7 @@ impl BashTool {
                     "bytes_saved": bytes_saved,
                     "compressor": compressor,
                     "deduplicated": deduplicated,
+                    "diagnostic_context": context.is_some(),
                 }),
             });
         }
@@ -462,15 +538,13 @@ impl BashTool {
                     "Bash cwd is not an existing directory: {raw_cwd}"
                 )));
             }
-            if !self.sandbox.deny_workspace_paths.is_empty() {
-                let deny = WorkspaceDenyPolicy::from_patterns_fail_closed(
-                    &self.sandbox.deny_workspace_paths,
-                );
-                if let Err(msg) =
-                    reject_denied_workspace_path(&self.workspace_root, &deny, raw_cwd, &resolved)
-                {
-                    return Ok(ToolOutput::err_text(format!("Invalid Bash cwd: {msg}")));
-                }
+            if let Err(msg) = reject_denied_workspace_path(
+                &self.workspace_root,
+                &self.deny_policy,
+                raw_cwd,
+                &resolved,
+            ) {
+                return Ok(ToolOutput::err_text(format!("Invalid Bash cwd: {msg}")));
             }
             resolved
         } else {
@@ -513,10 +587,12 @@ impl BashTool {
             let (exit_tx, exit_rx) = watch::channel::<Option<i32>>(None);
             let job = Arc::new(BackgroundJob {
                 command: command.to_string(),
+                exec_dir: exec_dir.clone(),
                 is_pty: false,
                 redact_secrets: self.redact_cas_secrets,
                 started: Instant::now(),
                 output: Mutex::new(BoundedOutput::default()),
+                yielded_raw: Mutex::new(String::new()),
                 progress: Mutex::new(ProgressSlot::new(progress)),
                 pty: None,
                 exit_rx: exit_rx.clone(),
@@ -621,12 +697,18 @@ impl BashTool {
             {
                 shaped.push_str(&note);
             }
+            let (delta, context) = self.failure_followups(command, &exec_dir, exit, &raw);
             let elapsed = job.started.elapsed().as_secs_f64();
-            let text = if shaped.is_empty() {
-                format!("[exit={exit} in {elapsed:.2}s]")
-            } else {
-                format!("{shaped}\n[exit={exit} in {elapsed:.2}s]")
-            };
+            let mut text = String::with_capacity(shaped.len() + 128);
+            for part in [delta.as_deref(), Some(shaped.as_str()), context.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|p| !p.is_empty())
+            {
+                text.push_str(part);
+                text.push('\n');
+            }
+            let _ = write!(text, "[exit={exit} in {elapsed:.2}s]");
             Ok(ToolOutput {
                 blocks: vec![carnot_core::ToolResultBlock::text(text)],
                 is_error: exit != 0,
@@ -640,6 +722,7 @@ impl BashTool {
                     "compressor": compressor,
                     "deduplicated": deduplicated,
                     "yielded": false,
+                    "diagnostic_context": context.is_some(),
                 }),
             })
         } else {
@@ -649,6 +732,7 @@ impl BashTool {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take_delta();
+            job.append_yielded_raw(&partial);
             let job_id = self.jobs.insert(Arc::clone(&job));
             let header = if partial.is_empty() {
                 String::new()

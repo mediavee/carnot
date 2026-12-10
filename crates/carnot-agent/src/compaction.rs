@@ -27,6 +27,7 @@ use carnot_session::SessionStore;
 use carnot_tools::ToolRegistry;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -371,6 +372,109 @@ pub(crate) fn extract_file_ops_from_session(
         .collect();
     let modified_list: Vec<String> = modified.into_iter().take(40).collect();
     (modified_list, read_only)
+}
+
+/// Current text around one recently edited file's latest change, re-shown after compaction.
+#[derive(Debug)]
+struct EditSnippet {
+    path: std::path::PathBuf,
+    display: String,
+    start: usize,
+    lines: Vec<String>,
+    disk_hash: [u8; 32],
+}
+
+const EDIT_SNIPPETS_HEADER: &str =
+    "Current text around the latest edits (current line numbers; editable directly):\n";
+
+/// Numbered text around the latest change of up to 5 recently edited files (<= 40 lines and
+/// 1.5 KiB each, 6 KiB total including section and file headers), stopping before any line that
+/// harness-marker neutralization would alter so the shown text always equals the file.
+fn collect_edit_snippets(
+    tools: &ToolRegistry,
+    workspace_root: &Path,
+    deny_patterns: &[String],
+) -> Vec<EditSnippet> {
+    const MAX_FILES: usize = 5;
+    const MAX_LINES: usize = 40;
+    const MAX_FILE_BYTES: usize = 1_536;
+    const MAX_TOTAL_BYTES: usize = 6_144;
+    const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_LINE_CHARS: usize = 240;
+
+    let edited = tools
+        .read_tracker
+        .lock()
+        .map(|g| g.edited_files_snapshot(MAX_FILES))
+        .unwrap_or_default();
+    let deny = carnot_sandbox::WorkspaceDenyPolicy::from_patterns_fail_closed(deny_patterns);
+    let ws_canon =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut total = EDIT_SNIPPETS_HEADER.len();
+    let mut out = Vec::new();
+    for file in edited {
+        let Some(raw) = file.path.to_str() else {
+            continue;
+        };
+        let Some((path, content)) = carnot_tools::files::read_confined_utf8_bounded(
+            workspace_root,
+            &deny,
+            raw,
+            MAX_SOURCE_BYTES,
+        ) else {
+            continue;
+        };
+        let all: Vec<&str> = content.lines().collect();
+        if all.is_empty() {
+            continue;
+        }
+        let display = neutralize_harness_markers(
+            &path
+                .strip_prefix(&ws_canon)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/")
+                .replace(['\r', '\n'], " "),
+        );
+        let first_changed = file.changed.0.clamp(1, all.len());
+        let start = first_changed.saturating_sub(5).max(1);
+        let max_end = (start + MAX_LINES - 1).min(all.len());
+        let header_reserve = format!("{display} L{start}-L{max_end}:\n").len();
+        if header_reserve >= MAX_FILE_BYTES || total + header_reserve >= MAX_TOTAL_BYTES {
+            continue;
+        }
+        let mut lines = Vec::new();
+        let mut lines_bytes = 0usize;
+        for (idx, line) in all.iter().enumerate().skip(start - 1).take(MAX_LINES) {
+            let cost = (idx + 1).to_string().len() + line.len() + 2;
+            if header_reserve + lines_bytes + cost > MAX_FILE_BYTES
+                || line.chars().count() > MAX_LINE_CHARS
+                || line.contains('\r')
+                || neutralize_harness_markers(line) != *line
+            {
+                break;
+            }
+            lines_bytes += cost;
+            lines.push((*line).to_string());
+        }
+        if lines.is_empty() {
+            continue;
+        }
+        let rendered_len =
+            format!("{display} L{start}-L{}:\n", start + lines.len() - 1).len() + lines_bytes;
+        if rendered_len > MAX_FILE_BYTES || total + rendered_len > MAX_TOTAL_BYTES {
+            continue;
+        }
+        total += rendered_len;
+        out.push(EditSnippet {
+            display,
+            path,
+            start,
+            lines,
+            disk_hash: *blake3::hash(content.as_bytes()).as_bytes(),
+        });
+    }
+    out
 }
 
 /// Builds the concise, high-precision handoff prompt appended to the warm conversation prefix.
@@ -858,6 +962,23 @@ pub(crate) async fn execute_compaction(
             let _ = writeln!(summary, "- `{}`", neutralize_harness_markers(c));
         }
     }
+    let snippets =
+        collect_edit_snippets(tools, &config.workspace_root, &config.deny_workspace_paths);
+    if !snippets.is_empty() {
+        summary.push_str(EDIT_SNIPPETS_HEADER);
+        for snip in &snippets {
+            let _ = writeln!(
+                summary,
+                "{} L{}-L{}:",
+                snip.display,
+                snip.start,
+                snip.start + snip.lines.len() - 1
+            );
+            for (i, line) in snip.lines.iter().enumerate() {
+                let _ = writeln!(summary, "{}\t{line}", snip.start + i);
+            }
+        }
+    }
     let _ = write!(
         summary,
         "Continue immediately from [carnot:task-handoff] without redundantly re-reading already-summarized files.\n[date: {} UTC]",
@@ -889,8 +1010,26 @@ pub(crate) async fn execute_compaction(
 
     let (tokens_before, tokens_after) =
         s.apply_compaction_budgeted(summary, keep_head, budget, min_tail, max_tail)?;
+    // Content outside the kept tail left the context: keep only `disk_hash`es, then re-seed the
+    // surviving `Read` results and the snippets shown in the footer.
+    tools.forget_read_views();
+    tools.rehydrate_read_tracker(
+        &config.workspace_root,
+        &config.deny_workspace_paths,
+        s.active_messages(),
+    );
     drop(s);
-    tools.reset_read_tracker();
+    if let Ok(mut tracker) = tools.read_tracker.lock() {
+        for snip in &snippets {
+            let lines: Vec<(usize, &str)> = snip
+                .lines
+                .iter()
+                .enumerate()
+                .map(|(i, l)| (snip.start + i, l.as_str()))
+                .collect();
+            tracker.record_viewed_lines(&snip.path, snip.disk_hash, &lines);
+        }
+    }
     {
         let mut met = metrics.lock().await;
         met.compactions_applied += 1;

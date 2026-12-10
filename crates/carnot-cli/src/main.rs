@@ -717,6 +717,16 @@ mod tests {
     }
 
     #[test]
+    fn shell_only_flag_parses() {
+        assert!(!Cli::try_parse_from(["carnot"]).expect("parse").shell_only);
+        assert!(
+            Cli::try_parse_from(["carnot", "--shell-only"])
+                .expect("parse")
+                .shell_only
+        );
+    }
+
+    #[test]
     fn resolve_prompt_reads_standalone_piped_stdin() {
         let cli = Cli::try_parse_from(["carnot"]).expect("parse");
         let piped = resolve_one_shot_prompt(&cli, false, || Ok("fix cargo test\n".into()))

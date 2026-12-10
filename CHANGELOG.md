@@ -2,7 +2,18 @@
 
 ## [Unreleased]
 
+### Features
+- Rewrite the static system prompt as ~200 words of tool facts (no workflow rules, still free of date, path, git and environment data).
+- Add `--shell-only` (`CarnotBuilder::shell_only`): `Bash` stays the only built-in workspace tool; `Read`, `Edit`, `Write` and `Grep` are excluded, while the sandbox, CAS spilling and compaction are unchanged.
+- A failing `Bash` command appends up to three `[carnot:diagnostic-context]` windows (±6 numbered lines, ≤ 2.5 KiB) around the `path:line` sites it reports (rustc, Python, `path:line[:col]`), only for regular text files inside the workspace that the deny policy allows and that are not already in view; those lines can be edited by line number right away. Reruns of a failing command start with `[carnot:delta fixed N · new M · still K]`, or `[carnot:delta all N previous failures fixed]` once it passes (last 16 commands remembered).
+- `Grep` collects up to 4×`limit` matches, ranks them (recently edited files, recently read files, definition lines, source trees before test/doc trees), groups the kept ones by file (`path:` then `  L12: text`) and accepts `context` (0–3 lines); shown lines can be edited by line number without a `Read`.
+- `Read` accepts `fresh: true` (skipping stubs and auto-outline); a range already shown for the same file version returns a one-line stub, and repeating the same call returns the full text (bare `Read` keeps the 800-line auto-outline threshold).
+- `Edit` and `Write` report `post_hash`; a rejected `Edit` records the numbered window it shows, so the retry needs no `Read`.
+- The `ReadTracker` survives compaction and session resume: compaction keeps full-file hashes for `Edit`/`Write` conflict checks and shows current text around the latest edits of up to five files in the footer, while `--resume`, `session/load` and cold-pruning rebuild line views from surviving `Read` results (lines checked against disk) for targeted line-range `Edit` without unlocking blind `Write`.
+- `Bash` waits 120 s before yielding a job (was 60 s); the default hard timeout stays 60 min; collecting a job waits up to `min(yield_ms, max_timeout_ms, 10 min)` by default (120 s with default config) and up to `min(max_timeout_ms, 30 min)` with an explicit `timeout` (was 2 min).
+
 ### Performance & footprint
+- Cargo output compression applies from three collapsed lines (was eight), drops empty test suites and groups repeated identical rustc diagnostics per file as `header (×N; first at path:line)` after the first occurrence.
 - Shrink the macOS release binary from 11.7 MB to 7.2 MB: tree-sitter grammars become the opt-in `syntax` feature (`carnot-tools`, `carnot-cli`), replaced by default with a dependency-free lexical outliner and delimiter check (Rust, Python, TypeScript/JavaScript, Go, plus Markdown headings, top-level JSON keys and TOML tables); `serde_json` drops `preserve_order` (JSON objects are now emitted with sorted keys); the bundled `webpki-root-certs` fallback is only linked off Apple and Windows.
 - Start a session in a linked git worktree in ~8 ms instead of ~20 ms: the sandbox reads `.git`/`commondir` instead of spawning `git rev-parse`, and grants git write access only when the `gitdir: ` pointer is well formed, `HEAD` is a regular file naming a ref or object id, and `objects`/`refs`/`logs` are real directories rather than symlinks.
 - Cut an `Edit`/`Write` atomic write on macOS from ~4.9 ms to ~0.3 ms and speed up macOS `SessionStore` appends by ~8.8 ms (`fsync` instead of `F_FULLFSYNC`; an OS/process crash preserves writes, while sudden power loss may lose the last write); CAS blobs skip the flush; a blob already stored is reused only after its BLAKE3 digest is verified, and a corrupt one is replaced atomically.

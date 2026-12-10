@@ -5,14 +5,18 @@
 //! Tracks two distinct facts per file:
 //! - `disk_hash`: the last full-file BLAKE3 digest known to the harness (updated by `Read`, `Edit`,
 //!   and `Write`) — used by `Write` to prevent overwriting unread or externally modified files.
-//! - `view`: the 1-based line hashes corresponding to the model's current view (populated by `Read`
-//!   and rebased in-place after model-initiated `Edit`s so current file line numbers are always the
-//!   single unambiguous coordinate system; never updated by external or `CodeMode` changes).
+//! - `view`: the 1-based line hashes corresponding to the model's current view (populated by `Read`,
+//!   `Grep` matches, `Bash` diagnostic context and failed-`Edit` windows, and rebased in-place after
+//!   model-initiated `Edit`s so current file line numbers are always the single unambiguous
+//!   coordinate system; never updated by external or `CodeMode` changes).
 
+use carnot_core::{ContentBlock, Message, Role, ToolResultBlock};
+use carnot_sandbox::WorkspaceDenyPolicy;
 use similar::{ChangeTag, DiffOp, TextDiff};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 tokio::task_local! {
@@ -115,6 +119,56 @@ struct LastSlice {
     seq: u64,
 }
 
+/// Lock-free `Send + Sync + Clone` slot for the last stubbed `(start, end)` range so
+/// `ReadTracker::check_reread` keeps its `&self` signature while preventing consecutive stubs.
+#[derive(Debug, Default)]
+struct StubCell(AtomicU64);
+
+impl Clone for StubCell {
+    fn clone(&self) -> Self {
+        Self(AtomicU64::new(self.0.load(Ordering::Relaxed)))
+    }
+}
+
+impl StubCell {
+    fn pack(range: (usize, usize)) -> u64 {
+        if range.0 < 1 {
+            return 0;
+        }
+        match (u32::try_from(range.0), u32::try_from(range.1)) {
+            (Ok(s32), Ok(e32)) => (u64::from(s32) << 32) | u64::from(e32),
+            _ => 0,
+        }
+    }
+
+    fn set(&self, range: Option<(usize, usize)>) {
+        let packed = range.map_or(0, Self::pack);
+        self.0.store(packed, Ordering::Release);
+    }
+
+    /// Atomically toggles `range`: returns `true` (and clears the slot) if the previous stub was
+    /// already `range` so the caller escapes to full text; otherwise records `range` and returns
+    /// `false` so the caller emits a stub.
+    fn record_or_escape(&self, range: (usize, usize)) -> bool {
+        let packed = Self::pack(range);
+        if packed == 0 {
+            self.0.store(0, Ordering::Release);
+            return false;
+        }
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            let next = if cur == packed { 0 } else { packed };
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(prev) => return prev == packed,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TrackedFile {
     /// Full-file BLAKE3 digest last observed/written by the harness.
@@ -125,6 +179,48 @@ pub struct TrackedFile {
     /// 1-based line number -> line fingerprint matching the model's current view.
     pub view: BTreeMap<usize, ViewedLine>,
     last_slice: Option<LastSlice>,
+    /// Path as recorded (tracker keys are case-folded on macOS and Windows).
+    path: PathBuf,
+    /// Sequence number of the latest view update (0 = never viewed).
+    last_view_seq: u64,
+    /// Sequence number and changed line range (current coordinates) of the latest mutation.
+    last_edit: Option<(u64, (usize, usize))>,
+    /// Range of the last `UnchangedStub`; an identical follow-up read gets the full text.
+    last_stub: StubCell,
+    /// True only when an explicit `Read`/`Edit`/`Write` observed this exact `disk_hash`.
+    /// Partial snippets from `Grep` or `Bash` diagnostics seed `view` for targeted `Edit`
+    /// without unlocking whole-file `Write` overwrites.
+    write_anchored: bool,
+}
+
+impl TrackedFile {
+    fn new(path: &Path, disk_hash: [u8; 32], view_disk_hash: Option<[u8; 32]>) -> Self {
+        Self {
+            disk_hash,
+            view_disk_hash,
+            view: BTreeMap::new(),
+            last_slice: None,
+            path: path.to_path_buf(),
+            last_view_seq: 0,
+            last_edit: None,
+            last_stub: StubCell::default(),
+            write_anchored: false,
+        }
+    }
+}
+
+/// A file the model recently changed, with the line range of its latest change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditedFile {
+    pub path: PathBuf,
+    pub changed: (usize, usize),
+}
+
+/// Recency signals used to rank search results toward the files the model is working on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileActivity {
+    pub edited: bool,
+    pub viewed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -269,6 +365,73 @@ impl ReadTracker {
         self.raw_bytes = 0;
     }
 
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    /// Forgets every line view and stored slice while keeping each file's `disk_hash` (and edit
+    /// history), so `Edit`/`Write` conflict detection survives compaction while content that left
+    /// the context must be shown again.
+    pub fn clear_views_keep_disk_hashes(&mut self) {
+        for f in self.files.values_mut() {
+            f.view.clear();
+            f.view_disk_hash = None;
+            f.last_slice = None;
+            f.last_stub.set(None);
+            f.last_view_seq = 0;
+        }
+        self.raw_bytes = 0;
+    }
+
+    /// Returns whether `start..=end` of `path` is fully in the model's view of the file version
+    /// hashed as `file_hash`.
+    pub fn is_range_viewed(
+        &self,
+        path: &Path,
+        file_hash: &[u8; 32],
+        start: usize,
+        end: usize,
+    ) -> bool {
+        if start == 0 || end < start {
+            return false;
+        }
+        self.files.get(&tracker_key(path)).is_some_and(|f| {
+            f.view_disk_hash.as_ref() == Some(file_hash)
+                && (start..=end).all(|ln| f.view.contains_key(&ln))
+        })
+    }
+
+    /// Whether `path` was recently edited or viewed by the model.
+    pub fn activity(&self, path: &Path) -> FileActivity {
+        self.files
+            .get(&tracker_key(path))
+            .map_or_else(FileActivity::default, |f| FileActivity {
+                edited: f.last_edit.is_some(),
+                viewed: f.last_view_seq > 0,
+            })
+    }
+
+    /// Up to `limit` model-edited files, most recent first.
+    pub fn edited_files_snapshot(&self, limit: usize) -> Vec<EditedFile> {
+        let mut edited: Vec<(u64, EditedFile)> = self
+            .files
+            .values()
+            .filter_map(|f| {
+                let (seq, changed) = f.last_edit?;
+                Some((
+                    seq,
+                    EditedFile {
+                        path: f.path.clone(),
+                        changed,
+                    },
+                ))
+            })
+            .collect();
+        edited.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
+        edited.into_iter().take(limit).map(|(_, f)| f).collect()
+    }
+
     /// Invalidates one path (used when an eager Read is aborted or discarded, or on Undo).
     pub fn invalidate(&mut self, path: &Path) {
         let removed = self.files.remove(&tracker_key(path));
@@ -312,13 +475,18 @@ impl ReadTracker {
         let entry = self
             .files
             .entry(tracker_key(path))
-            .or_insert_with(|| TrackedFile {
-                disk_hash,
-                view_disk_hash: None,
-                view: BTreeMap::new(),
-                last_slice: None,
-            });
+            .or_insert_with(|| TrackedFile::new(path, disk_hash, None));
         entry.disk_hash = disk_hash;
+        entry.write_anchored = true;
+    }
+
+    /// Returns the `disk_hash` only when an explicit `Read`/`Edit`/`Write` anchored this file
+    /// version (used by `Write` so partial `Grep`/`Bash` snippets never unlock blind overwrites).
+    pub fn write_anchor_hash(&self, path: &Path) -> Option<[u8; 32]> {
+        self.files
+            .get(&tracker_key(path))
+            .filter(|e| e.write_anchored)
+            .map(|e| e.disk_hash)
     }
 
     /// Rebases `view` and updates `disk_hash` after a model-initiated `Edit` transforms `before`
@@ -335,17 +503,17 @@ impl ReadTracker {
         let after_lines = split_logical_lines(after);
         let diff = TextDiff::from_slices(&before_lines, &after_lines);
         let ops = diff.ops();
+        let changed = changed_new_range(ops, after_lines.len());
+        let seq = self.bump_seq();
 
         let entry = self
             .files
             .entry(tracker_key(path))
-            .or_insert_with(|| TrackedFile {
-                disk_hash: after_hash,
-                view_disk_hash: None,
-                view: BTreeMap::new(),
-                last_slice: None,
-            });
+            .or_insert_with(|| TrackedFile::new(path, after_hash, None));
         entry.disk_hash = after_hash;
+        entry.write_anchored = true;
+        entry.last_edit = Some((seq, changed));
+        entry.last_stub.set(None);
 
         if entry.view_disk_hash == Some(before_hash) && !entry.view.is_empty() {
             let mut new_view = BTreeMap::new();
@@ -400,15 +568,11 @@ impl ReadTracker {
     /// clears `view`/`last_slice` so stale pre-write line numbers can never match post-write text.
     pub fn record_write(&mut self, path: &Path, full_file_bytes: &[u8]) {
         let disk_hash = *blake3::hash(full_file_bytes).as_bytes();
-        let replaced = self.files.insert(
-            tracker_key(path),
-            TrackedFile {
-                disk_hash,
-                view_disk_hash: None,
-                view: BTreeMap::new(),
-                last_slice: None,
-            },
-        );
+        let total_lines = memchr::memchr_iter(b'\n', full_file_bytes).count() + 1;
+        let mut file = TrackedFile::new(path, disk_hash, None);
+        file.write_anchored = true;
+        file.last_edit = Some((self.bump_seq(), (1, total_lines)));
+        let replaced = self.files.insert(tracker_key(path), file);
         self.raw_bytes -= raw_len(replaced.as_ref());
     }
 
@@ -426,15 +590,15 @@ impl ReadTracker {
         let slice_hash = *blake3::hash(raw_slice.as_bytes()).as_bytes();
         let key = tracker_key(path);
         self.raw_bytes -= raw_len(self.files.get(&key));
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        let entry = self.files.entry(key).or_insert_with(|| TrackedFile {
-            disk_hash: file_hash,
-            view_disk_hash: Some(file_hash),
-            view: BTreeMap::new(),
-            last_slice: None,
-        });
+        let seq = self.bump_seq();
+        let entry = self
+            .files
+            .entry(key)
+            .or_insert_with(|| TrackedFile::new(path, file_hash, Some(file_hash)));
         entry.disk_hash = file_hash;
+        entry.write_anchored = true;
+        entry.last_view_seq = seq;
+        entry.last_stub.set(None);
         if entry.view_disk_hash != Some(file_hash) {
             entry.view.clear();
             entry.view_disk_hash = Some(file_hash);
@@ -459,7 +623,8 @@ impl ReadTracker {
         self.evict_raw_slices();
     }
 
-    /// Records one or more displayed spans from `Read(symbol=...)` into `disk_hash` and `view`.
+    /// Records one or more displayed spans (`Read(symbol=...)`, diagnostic windows, failed-`Edit`
+    /// windows) into `disk_hash` and `view`.
     pub fn record_viewed_spans(
         &mut self,
         path: &Path,
@@ -467,24 +632,130 @@ impl ReadTracker {
         spans: &[(usize, &[&str])],
     ) {
         let file_hash = *blake3::hash(full_file_bytes).as_bytes();
+        let lines: Vec<(usize, &str)> = spans
+            .iter()
+            .flat_map(|&(start, lines)| lines.iter().enumerate().map(move |(i, l)| (start + i, *l)))
+            .collect();
+        self.record_viewed_lines(path, file_hash, &lines);
+        if let Some(entry) = self.files.get_mut(&tracker_key(path)) {
+            entry.write_anchored = true;
+        }
+    }
+
+    /// Records individual displayed lines `(line_no, text)` of the file version hashed as
+    /// `file_hash` into `disk_hash` and `view` (used by `Grep`, `Bash` diagnostic prefetch, and
+    /// failed-`Edit` windows without unlocking whole-file `Write` overwrites).
+    pub fn record_viewed_lines(
+        &mut self,
+        path: &Path,
+        file_hash: [u8; 32],
+        lines: &[(usize, &str)],
+    ) {
+        if lines.is_empty() {
+            return;
+        }
+        let seq = self.bump_seq();
         let entry = self
             .files
             .entry(tracker_key(path))
-            .or_insert_with(|| TrackedFile {
-                disk_hash: file_hash,
-                view_disk_hash: Some(file_hash),
-                view: BTreeMap::new(),
-                last_slice: None,
-            });
+            .or_insert_with(|| TrackedFile::new(path, file_hash, Some(file_hash)));
+        if entry.disk_hash != file_hash {
+            entry.write_anchored = false;
+        }
         entry.disk_hash = file_hash;
         if entry.view_disk_hash != Some(file_hash) {
             entry.view.clear();
             entry.view_disk_hash = Some(file_hash);
         }
-        for &(start_line, lines) in spans {
-            for (idx, line) in lines.iter().enumerate() {
-                entry.view.insert(start_line + idx, viewed_line(line));
+        for &(ln, line) in lines {
+            if ln >= 1 {
+                entry.view.insert(ln, viewed_line(line));
             }
+        }
+        entry.last_view_seq = seq;
+        entry.last_stub.set(None);
+    }
+
+    /// Rebuilds views from the `Read` results still present in `messages` (after `--resume`,
+    /// `load_session` or cold-pruning): every numbered line is checked against the file on disk
+    /// and only lines that still match are seeded, under the file's current `disk_hash`.
+    /// Does not grant a `Write` anchor on newly created entries because historical full-file
+    /// hashes cannot be proven from `Read` text alone.
+    pub fn rehydrate_from_messages(
+        &mut self,
+        workspace_root: &Path,
+        deny_patterns: &[String],
+        messages: &[Arc<Message>],
+    ) {
+        const MAX_FILES: usize = 64;
+        const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+        let mut read_calls: HashMap<&str, &str> = HashMap::new();
+        for msg in messages.iter().filter(|m| m.role == Role::Assistant) {
+            for block in &msg.content {
+                if let ContentBlock::ToolUse {
+                    id, name, input, ..
+                } = block
+                    && name == "Read"
+                    && let Some(fp) = input.get("file_path").and_then(serde_json::Value::as_str)
+                {
+                    read_calls.insert(id.as_str(), fp);
+                }
+            }
+        }
+        if read_calls.is_empty() {
+            return;
+        }
+        // raw path -> line -> shown text (later results win).
+        let mut shown: BTreeMap<&str, BTreeMap<usize, &str>> = BTreeMap::new();
+        for msg in messages.iter().filter(|m| m.role == Role::User) {
+            for block in &msg.content {
+                let ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error: false,
+                } = block
+                else {
+                    continue;
+                };
+                let Some(&raw_path) = read_calls.get(tool_use_id.as_str()) else {
+                    continue;
+                };
+                for tb in content {
+                    if let ToolResultBlock::Text { text } = tb {
+                        let lines = shown.entry(raw_path).or_default();
+                        for (ln, line) in parse_numbered_lines(text) {
+                            lines.insert(ln, line);
+                        }
+                    }
+                }
+            }
+        }
+
+        let deny = WorkspaceDenyPolicy::from_patterns_fail_closed(deny_patterns);
+        for (raw_path, lines) in shown
+            .into_iter()
+            .filter(|(_, l)| !l.is_empty())
+            .take(MAX_FILES)
+        {
+            let Some((path, content)) = crate::files::read_confined_utf8_bounded(
+                workspace_root,
+                &deny,
+                raw_path,
+                MAX_FILE_BYTES,
+            ) else {
+                continue;
+            };
+            let disk: Vec<&str> = content.lines().collect();
+            let matching: Vec<(usize, &str)> = lines
+                .into_iter()
+                .filter(|&(ln, text)| {
+                    disk.get(ln - 1)
+                        .is_some_and(|d| hash_line(d) == hash_line(text))
+                })
+                .collect();
+            let file_hash = *blake3::hash(content.as_bytes()).as_bytes();
+            self.record_viewed_lines(&path, file_hash, &matching);
         }
     }
 
@@ -515,9 +786,11 @@ impl ReadTracker {
 
     /// Checks whether a re-read of `path` over `range` can return a 1-line stub or compact diff.
     ///
-    /// Only returns [`ReadDelta::UnchangedStub`] when BOTH the slice hash AND the full-file
+    /// Only returns [`ReadDelta::UnchangedStub`] when BOTH the slice AND the full-file
     /// `disk_hash` are unchanged, preventing a stale-`Write` / unchanged-`Read` deadlock when
     /// only line endings, trailing newline, or lines outside a partial slice changed on disk.
+    /// A range inside lines already in view (same file version) also stubs. Two identical
+    /// consecutive stubbed reads never happen: the second one returns [`ReadDelta::FullNeeded`].
     pub fn check_reread(
         &self,
         path: &Path,
@@ -529,45 +802,105 @@ impl ReadTracker {
         let Some(entry) = self.files.get(&tracker_key(path)) else {
             return ReadDelta::FullNeeded;
         };
-        let Some(ref prev) = entry.last_slice else {
-            return ReadDelta::FullNeeded;
-        };
+        let delta = classify_reread(
+            entry,
+            path,
+            full_file_bytes,
+            current_raw,
+            range,
+            is_full_file,
+        );
+        if matches!(delta, ReadDelta::UnchangedStub(_)) {
+            if entry.last_stub.record_or_escape(range) {
+                return ReadDelta::FullNeeded;
+            }
+        } else {
+            entry.last_stub.set(None);
+        }
+        delta
+    }
+}
+
+fn classify_reread(
+    entry: &TrackedFile,
+    path: &Path,
+    full_file_bytes: &[u8],
+    current_raw: &str,
+    range: (usize, usize),
+    is_full_file: bool,
+) -> ReadDelta {
+    let cur_file_hash = *blake3::hash(full_file_bytes).as_bytes();
+    if let Some(ref prev) = entry.last_slice {
         let same_window = prev.range == range;
         let both_full = prev.is_full_file && is_full_file && prev.range.0 == range.0;
-        if !same_window && !both_full {
-            return ReadDelta::FullNeeded;
-        }
-        let cur_slice_hash = *blake3::hash(current_raw.as_bytes()).as_bytes();
-        let cur_file_hash = *blake3::hash(full_file_bytes).as_bytes();
-        if same_window && cur_slice_hash == prev.hash {
-            if cur_file_hash == entry.disk_hash {
-                return ReadDelta::UnchangedStub(format!(
-                    "[unchanged: {} lines {}-{} identical to previous read]",
-                    path.display(),
-                    range.0,
-                    range.1
-                ));
+        if same_window || both_full {
+            let cur_slice_hash = *blake3::hash(current_raw.as_bytes()).as_bytes();
+            if same_window && cur_slice_hash == prev.hash {
+                if cur_file_hash == entry.disk_hash {
+                    return ReadDelta::UnchangedStub(format!(
+                        "[unchanged: {} lines {}-{} identical to previous read]",
+                        path.display(),
+                        range.0,
+                        range.1
+                    ));
+                }
+                // Full file bytes changed (e.g. CRLF/trailing newline or out-of-window edit):
+                // force a fresh read so `disk_hash` syncs and `Write` never loops on stale hash.
+                return ReadDelta::FullNeeded;
             }
-            // Full file bytes changed (e.g. CRLF/trailing newline or out-of-window edit):
-            // force a fresh read so `disk_hash` syncs and `Write` never loops on stale hash.
-            return ReadDelta::FullNeeded;
-        }
-
-        let Some(prev_raw) = prev.raw_content.as_deref() else {
-            return ReadDelta::FullNeeded;
-        };
-        let unified = format_absolute_unified_diff(prev_raw, current_raw, range.0, range.1);
-        if !unified.is_empty() && unified.len() + 64 < current_raw.len() {
-            ReadDelta::UnifiedDiff(format!(
-                "[changed since previous read — unified diff for {} lines {}-{}]\n{unified}",
-                path.display(),
-                range.0,
-                range.1
-            ))
-        } else {
-            ReadDelta::FullNeeded
+            if let Some(prev_raw) = prev.raw_content.as_deref() {
+                let unified = format_absolute_unified_diff(prev_raw, current_raw, range.0, range.1);
+                if !unified.is_empty() && unified.len() + 64 < current_raw.len() {
+                    return ReadDelta::UnifiedDiff(format!(
+                        "[changed since previous read — unified diff for {} lines {}-{}]\n{unified}",
+                        path.display(),
+                        range.0,
+                        range.1
+                    ));
+                }
+            }
         }
     }
+    // Sub-range of lines already in view for this exact file version.
+    let in_view = cur_file_hash == entry.disk_hash
+        && entry.view_disk_hash == Some(cur_file_hash)
+        && range.0 >= 1
+        && current_raw.split('\n').enumerate().all(|(i, line)| {
+            entry
+                .view
+                .get(&(range.0 + i))
+                .is_some_and(|v| v.hash == hash_line(line))
+        });
+    if in_view {
+        return ReadDelta::UnchangedStub(format!(
+            "[unchanged: {} lines {}-{} match what you last saw; Read again or pass fresh:true for the full text]",
+            path.display(),
+            range.0,
+            range.1
+        ));
+    }
+    ReadDelta::FullNeeded
+}
+
+/// Parses `N\ttext` lines as rendered by `Read` (skipping truncated renderings).
+pub(crate) fn parse_numbered_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.split('\n').filter_map(|line| {
+        let (num, rest) = line.split_once('\t')?;
+        let ln: usize = num.parse().ok()?;
+        (ln >= 1 && !rest.ends_with(" total chars]")).then_some((ln, rest))
+    })
+}
+
+/// Changed line range in the new file for `ops` (an insertion-free deletion maps to one line).
+fn changed_new_range(ops: &[DiffOp], new_len: usize) -> (usize, usize) {
+    let mut changed = ops.iter().filter(|op| !matches!(op, DiffOp::Equal { .. }));
+    let Some(first) = changed.next() else {
+        return (1, new_len.max(1));
+    };
+    let last = changed.next_back().unwrap_or(first);
+    let start = (first.new_range().start + 1).min(new_len.max(1));
+    let end = last.new_range().end.max(start).min(new_len.max(1));
+    (start, end)
 }
 
 #[cfg(test)]
@@ -610,6 +943,70 @@ mod tests {
         tracker.invalidate(&paths[3]);
         tracker.record_write(&paths[2], b"new");
         assert_eq!(tracker.raw_bytes, 0, "accounting returns to zero");
+    }
+
+    #[test]
+    fn subrange_stub_escapes_on_repeat_and_compaction_keeps_disk_hashes() {
+        fn assert_sync<T: Send + Sync>() {}
+        assert_sync::<ReadTracker>();
+
+        let mut tracker = ReadTracker::new();
+        let p = Path::new("/ws/sub.rs");
+        let full: Vec<String> = (1..=20).map(|i| format!("let v{i} = {i};")).collect();
+        let full_raw = full.join("\n");
+        let bytes = full_raw.as_bytes();
+        tracker.record_slice(p, bytes, &full_raw, (1, 20), true);
+        let sub = full[4..8].join("\n");
+        let shared: &ReadTracker = &tracker;
+        assert!(matches!(
+            shared.check_reread(p, bytes, &sub, (5, 8), false),
+            ReadDelta::UnchangedStub(_)
+        ));
+        assert!(
+            matches!(
+                shared.check_reread(p, bytes, &sub, (5, 8), false),
+                ReadDelta::FullNeeded
+            ),
+            "second identical stubbed read gets the full text"
+        );
+        // A different file version never stubs.
+        let changed = format!("{full_raw}\n");
+        assert!(matches!(
+            tracker.check_reread(p, changed.as_bytes(), &sub, (5, 8), false),
+            ReadDelta::FullNeeded
+        ));
+
+        let hash = *blake3::hash(bytes).as_bytes();
+        assert!(tracker.is_range_viewed(p, &hash, 1, 20));
+        tracker.clear_views_keep_disk_hashes();
+        assert_eq!(tracker.disk_hash(p), Some(hash));
+        assert!(!tracker.is_range_viewed(p, &hash, 1, 1));
+        assert_eq!(tracker.raw_bytes, 0);
+    }
+
+    #[test]
+    fn edited_files_snapshot_lists_latest_changes_first() {
+        let mut tracker = ReadTracker::new();
+        let a = Path::new("/ws/a.rs");
+        let b = Path::new("/ws/b.rs");
+        tracker.rebase_after_edit(a, "x\ny\nz\n", "x\nY\nY2\nz\n");
+        tracker.record_write(b, b"one\ntwo");
+        let snap = tracker.edited_files_snapshot(5);
+        assert_eq!(
+            snap,
+            vec![
+                EditedFile {
+                    path: b.to_path_buf(),
+                    changed: (1, 2)
+                },
+                EditedFile {
+                    path: a.to_path_buf(),
+                    changed: (2, 3)
+                },
+            ]
+        );
+        assert!(tracker.activity(a).edited && !tracker.activity(a).viewed);
+        assert_eq!(tracker.edited_files_snapshot(1).len(), 1);
     }
 
     #[test]
