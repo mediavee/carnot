@@ -204,7 +204,7 @@ class CarnotHarborAgent(BaseAgent):
                 ),
                 api_key_destination_names=base_spec.api_key_destination_names,
                 base_url_destination_names=base_spec.base_url_destination_names,
-                supported_api_formats=base_spec.supported_api_formats,
+                supported_api_formats=[ModelApiFormat.GOOGLE_GENERATE_CONTENT],
                 default_api_format_by_provider=base_spec.default_api_format_by_provider,
             )
             normalized_model = f"gemini/{raw.split('/', 1)[1]}" if "/" in raw else model_name
@@ -278,6 +278,19 @@ class CarnotHarborAgent(BaseAgent):
         conn = self.model_connection
         resolved_url = conn.user_supplied_base_url or conn.resolved_base_url
         provider, _ = self._resolve_provider_and_model()
+        if conn.api_key:
+            if provider == "anthropic":
+                if conn.api_key_source_name == "ANTHROPIC_AUTH_TOKEN":
+                    env["ANTHROPIC_AUTH_TOKEN"] = conn.api_key
+                    env.pop("ANTHROPIC_API_KEY", None)
+                else:
+                    env["ANTHROPIC_API_KEY"] = conn.api_key
+                    env.pop("ANTHROPIC_AUTH_TOKEN", None)
+            elif provider in ("gemini", "google", "google-gemini"):
+                env["GEMINI_API_KEY"] = conn.api_key
+                env.pop("GOOGLE_API_KEY", None)
+            elif provider == "openai":
+                env["OPENAI_API_KEY"] = conn.api_key
         if resolved_url:
             if provider == "anthropic":
                 env["ANTHROPIC_BASE_URL"] = resolved_url
