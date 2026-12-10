@@ -263,11 +263,18 @@ impl AnthropicProvider {
     }
 
     /// Body of a cache refresh: the request as `stream` would send it, asking for no output.
-    /// `None` on extended-thinking models, where the API rejects a zero-token budget and a
-    /// full thinking pass would cost more than the cache entry it keeps.
+    /// `None` when the request carries parameters incompatible with Anthropic's `max_tokens: 0`
+    /// rule (extended thinking `type: "enabled"`, structured outputs `output_config.format`, or
+    /// forced `tool_choice` `"tool"` / `"any"`).
     fn keep_warm_body(&self, request: &ProviderRequest) -> Option<Value> {
         let mut body = self.build_body(request);
-        if body.pointer("/thinking/type").and_then(Value::as_str) == Some("enabled") {
+        if body.pointer("/thinking/type").and_then(Value::as_str) == Some("enabled")
+            || body.pointer("/output_config/format").is_some()
+            || matches!(
+                body.pointer("/tool_choice/type").and_then(Value::as_str),
+                Some("tool" | "any")
+            )
+        {
             return None;
         }
         let obj = body.as_object_mut()?;
