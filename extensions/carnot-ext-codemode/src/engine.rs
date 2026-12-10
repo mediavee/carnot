@@ -438,10 +438,9 @@ const PRELUDE: &str = r#"
         if (desc && (typeof desc.get === "function" || typeof desc.set === "function")) {
           kind = "accessor";
         } else if (desc && "value" in desc) {
+          // Never read properties (like `.length`) on arbitrary values so Proxy traps cannot run.
           const v = desc.value;
-          if (Array.isArray(v)) kind = `array(${v.length})`;
-          else if (v === null) kind = "null";
-          else kind = typeof v;
+          kind = v === null ? "null" : typeof v;
         }
       } catch (_) {}
       out.push(`${safeKey}: ${kind}`);

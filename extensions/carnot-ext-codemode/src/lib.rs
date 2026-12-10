@@ -1033,7 +1033,7 @@ mod tests {
         assert!(
             summary.contains("store keys=[tag]")
                 && summary.contains("scale: function")
-                && summary.contains("items: array(3)"),
+                && summary.contains("items: object"),
             "unexpected compaction state summary: {summary}"
         );
 
