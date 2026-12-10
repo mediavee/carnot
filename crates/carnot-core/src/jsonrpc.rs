@@ -234,7 +234,7 @@ mod peer {
             W: AsyncWrite + Unpin + Send + 'static,
         {
             let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(WRITE_QUEUE);
-            let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(REPLY_QUEUE);
+            let (reply_tx, mut reply_rx) = mpsc::channel::<(Vec<u8>, usize)>(REPLY_QUEUE);
             let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
             let read_closed = Arc::new(AtomicBool::new(false));
             let reader_stopped = Arc::new(Notify::new());
@@ -252,21 +252,21 @@ mod peer {
                     if closed_w.load(Ordering::Acquire) {
                         break;
                     }
-                    let (bytes, is_reply) = tokio::select! {
+                    let bytes = tokio::select! {
                         biased;
                         () = stop_w.notified() => break,
                         reply = reply_rx.recv() => match reply {
-                            Some(b) => (b, true),
+                            Some((b, reserved)) => {
+                                reply_bytes_w.fetch_sub(reserved, Ordering::AcqRel);
+                                b
+                            }
                             None => break,
                         },
                         req = write_rx.recv() => match req {
-                            Some(b) => (b, false),
+                            Some(b) => b,
                             None => break,
                         },
                     };
-                    if is_reply {
-                        reply_bytes_w.fetch_sub(bytes.len(), Ordering::AcqRel);
-                    }
                     let wrote = tokio::select! {
                         biased;
                         () = stop_w.notified() => false,
@@ -386,6 +386,7 @@ mod peer {
             tokio::pin!(cancel);
 
             let sent = tokio::select! {
+                biased;
                 () = &mut cancel => return Err(PeerError::Cancelled),
                 () = &mut sleep => return Err(PeerError::Timeout),
                 waited = &mut rx => return match waited {
@@ -395,6 +396,9 @@ mod peer {
                 res = self.write_tx.send(frame) => res,
             };
             if sent.is_err() {
+                if self.read_closed.load(Ordering::Acquire) {
+                    return Err(PeerError::ReadClosed);
+                }
                 return Err(PeerError::WriteClosed);
             }
             tokio::select! {
@@ -416,7 +420,7 @@ mod peer {
         framing: Framing,
         handler: &dyn PeerHandler,
         pending: &Pending,
-        reply_tx: &mpsc::Sender<Vec<u8>>,
+        reply_tx: &mpsc::Sender<(Vec<u8>, usize)>,
         reply_bytes: &AtomicUsize,
         max_reply_bytes: usize,
     ) -> bool {
@@ -430,21 +434,22 @@ mod peer {
                     Ok(result) => rpc_ok(id.clone(), result),
                     Err((code, text)) => rpc_err(id.clone(), code, text),
                 };
-                let frame = encode(framing, &reply);
-                let frame_len = frame.len();
-                let prev = reply_bytes.fetch_add(frame_len, Ordering::AcqRel);
-                if prev.saturating_add(frame_len) > max_reply_bytes {
-                    reply_bytes.fetch_sub(frame_len, Ordering::AcqRel);
+                let mut frame = encode(framing, &reply);
+                frame.shrink_to_fit();
+                let reserved = frame.capacity();
+                let prev = reply_bytes.fetch_add(reserved, Ordering::AcqRel);
+                if prev.saturating_add(reserved) > max_reply_bytes {
+                    reply_bytes.fetch_sub(reserved, Ordering::AcqRel);
                     return false;
                 }
-                match reply_tx.try_send(frame) {
+                match reply_tx.try_send((frame, reserved)) {
                     Ok(()) => true,
                     Err(mpsc::error::TrySendError::Full(_)) => {
-                        reply_bytes.fetch_sub(frame_len, Ordering::AcqRel);
+                        reply_bytes.fetch_sub(reserved, Ordering::AcqRel);
                         false
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
-                        reply_bytes.fetch_sub(frame_len, Ordering::AcqRel);
+                        reply_bytes.fetch_sub(reserved, Ordering::AcqRel);
                         true
                     }
                 }
