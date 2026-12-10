@@ -374,9 +374,12 @@ pub struct CompatFlags {
     /// `OpenAI` 24-hour prompt cache retention (`"prompt_cache_retention": "24h"`).
     #[serde(default)]
     pub supports_prompt_cache_retention: Option<bool>,
-    /// `OpenAI` / Responses `xhigh` reasoning effort support.
+    /// `OpenAI` / Responses / Gemini `xhigh` reasoning effort support.
     #[serde(default)]
     pub supports_xhigh_reasoning: Option<bool>,
+    /// `OpenAI` / Responses `max` reasoning effort support (distinct from `xhigh`).
+    #[serde(default)]
+    pub supports_max_reasoning: Option<bool>,
     /// Anthropic `eager_input_streaming: true` on `Edit`/`Write` (default true on official Anthropic).
     #[serde(default)]
     pub supports_eager_input_streaming: Option<bool>,
@@ -387,6 +390,11 @@ pub struct CompatFlags {
     pub send_stream_options: Option<bool>,
     #[serde(default)]
     pub session_id_header: Option<String>,
+    /// Session-affinity header emitted only when `base_url` is overridden away from the catalog's
+    /// canonical upstream endpoint (keeps pooled multi-account gateways cache-sticky without
+    /// altering direct upstream wire requests).
+    #[serde(default)]
+    pub gateway_session_id_header: Option<String>,
     /// Optional server response header echoed back on subsequent requests of the same cache session
     /// for sticky backend cache-shard routing (e.g. `x-codex-turn-state`).
     #[serde(default)]
@@ -477,10 +485,12 @@ impl CompatFlags {
             supports_prompt_cache_key,
             supports_prompt_cache_retention,
             supports_xhigh_reasoning,
+            supports_max_reasoning,
             supports_eager_input_streaming,
             requires_thinking_signature,
             send_stream_options,
             session_id_header,
+            gateway_session_id_header,
             sticky_response_header,
             store,
             include_encrypted_reasoning,
@@ -658,6 +668,55 @@ fn is_route_prefix_match(model: &str, prefix: &str) -> bool {
     )
 }
 
+type UrlOrigin = (String, String, Option<u16>);
+
+fn normalized_url_origin(raw: &str) -> Option<UrlOrigin> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    Some((
+        url.scheme().to_ascii_lowercase(),
+        host,
+        url.port_or_known_default(),
+    ))
+}
+
+fn embedded_upstream_origins() -> &'static [UrlOrigin] {
+    static ORIGINS: std::sync::OnceLock<Vec<UrlOrigin>> = std::sync::OnceLock::new();
+    ORIGINS.get_or_init(|| {
+        let Ok(embedded) = ProviderCatalog::embedded_arc() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in embedded.providers.values() {
+            let candidates = std::iter::once(entry.base_url.as_str())
+                .chain(entry.fallback_base_urls.iter().map(String::as_str))
+                .chain(
+                    entry
+                        .model_routes
+                        .iter()
+                        .filter_map(|r| r.base_url.as_deref()),
+                );
+            for url in candidates {
+                if let Some(origin) = normalized_url_origin(url)
+                    && !out.contains(&origin)
+                {
+                    out.push(origin);
+                }
+            }
+        }
+        out
+    })
+}
+
+/// True when `target_url` targets any canonical upstream origin declared in the embedded catalog
+/// (independent of custom overlay provider IDs).
+fn is_canonical_upstream_url(target_url: &str) -> bool {
+    let Some(target) = normalized_url_origin(target_url) else {
+        return false;
+    };
+    embedded_upstream_origins().contains(&target)
+}
+
 impl ResolvedProviderSpec {
     /// Bare spec for direct embedding: an explicit endpoint and credential, the embedded model
     /// table, and no provider-entry data.
@@ -728,6 +787,13 @@ impl ResolvedProviderSpec {
     }
 
     pub fn effective_compat(&self, model: &str) -> CompatFlags {
+        self.effective_compat_for_url(model, &self.base_url)
+    }
+
+    /// Computes effective compatibility flags for `model` against a specific `target_url`,
+    /// stripping `gateway_session_id_header` after all merges whenever `target_url` resolves to
+    /// an embedded canonical upstream origin for this provider.
+    pub fn effective_compat_for_url(&self, model: &str, target_url: &str) -> CompatFlags {
         let routed = if self.model_routes.is_empty() {
             self.compat.clone()
         } else {
@@ -737,13 +803,19 @@ impl ResolvedProviderSpec {
                 None => base.clone(),
             }
         };
-        match self
+        let mut merged = match self
             .model_entry(model)
             .and_then(|m| m.compat_override.as_ref())
         {
             Some(ov) => routed.merge_override(ov),
             None => routed,
+        };
+        if merged.gateway_session_id_header.is_some()
+            && (target_url.trim().is_empty() || is_canonical_upstream_url(target_url))
+        {
+            merged.gateway_session_id_header = None;
         }
+        merged
     }
 
     pub fn effective_pricing(&self, model: &str) -> ModelPricing {
@@ -1497,5 +1569,207 @@ mod tests {
         let (_, go) = cat.find_provider("opencode-go").expect("opencode-go");
         assert_eq!(go.base_url, "https://proxy.example.internal/v1");
         assert!(go.model_routes.is_empty());
+    }
+
+    #[test]
+    fn frontier_models_and_gateway_session_affinity_resolve_cleanly() {
+        let cat = ProviderCatalog::embedded().expect("embedded catalog");
+        for (model, exp_ctx, exp_out, exp_in_price, exp_max, exp_xhigh) in [
+            (
+                "gpt-6.2-sol",
+                922_000u64,
+                128_000u32,
+                2.0,
+                Some(true),
+                Some(true),
+            ),
+            (
+                "gpt-6.2-astra",
+                922_000,
+                128_000,
+                8.0,
+                Some(true),
+                Some(true),
+            ),
+            ("gemini-4-carbon", 1_048_576, 65_536, 4.0, None, None),
+            ("gemini-4-neon", 1_048_576, 65_536, 3.0, None, Some(true)),
+            (
+                "gemini-4-hydrogen",
+                1_048_576,
+                65_536,
+                1.5,
+                None,
+                Some(true),
+            ),
+        ] {
+            let entry = cat
+                .find_model(model)
+                .unwrap_or_else(|| panic!("missing catalog entry for {model}"));
+            assert_eq!(
+                entry.context_window,
+                Some(exp_ctx),
+                "{model} context_window"
+            );
+            assert_eq!(
+                entry.max_output_tokens,
+                Some(exp_out),
+                "{model} max_output_tokens"
+            );
+            let pricing = entry.pricing.expect("pricing");
+            assert!(
+                (pricing.input_per_mtok - exp_in_price).abs() < 1e-9,
+                "{model} input price"
+            );
+            assert!(
+                (pricing.cache_read_mult - 0.05).abs() < 1e-9,
+                "{model} cache read mult"
+            );
+            let ov = entry.compat_override.as_ref().expect("compat_override");
+            assert_eq!(
+                ov.supports_max_reasoning, exp_max,
+                "{model} supports_max_reasoning"
+            );
+            assert_eq!(
+                ov.supports_xhigh_reasoning, exp_xhigh,
+                "{model} supports_xhigh_reasoning"
+            );
+        }
+
+        // Canonical upstream base_url strips gateway_session_id_header; custom gateway keeps it.
+        let direct = ResolvedProviderSpec::from_catalog(
+            "anthropic",
+            "anthropic-messages",
+            "https://api.anthropic.com",
+            ResolvedAuth::None,
+        );
+        assert_eq!(
+            direct
+                .effective_compat("claude-opus-5-5")
+                .gateway_session_id_header,
+            None
+        );
+
+        let proxied = ResolvedProviderSpec::from_catalog(
+            "anthropic",
+            "anthropic-messages",
+            "https://gateway.example.internal",
+            ResolvedAuth::None,
+        );
+        assert_eq!(
+            proxied
+                .effective_compat("claude-opus-5-5")
+                .gateway_session_id_header
+                .as_deref(),
+            Some("x-session-affinity")
+        );
+
+        // Regression 1: a model-level compat_override cannot re-enable gateway affinity on an
+        // official upstream URL.
+        let mut direct_with_override = direct;
+        if let Some(m) = direct_with_override
+            .catalog_models
+            .get_mut("claude-opus-5-5")
+        {
+            let mut ov = m.compat_override.clone().unwrap_or_default();
+            ov.gateway_session_id_header = Some("x-session-affinity".into());
+            m.compat_override = Some(ov);
+        }
+        assert_eq!(
+            direct_with_override
+                .effective_compat("claude-opus-5-5")
+                .gateway_session_id_header,
+            None
+        );
+
+        // Regression 2: a providers.json overlay that replaces base_url with a custom gateway
+        // must keep gateway_session_id_header because canonical reference comes from embedded data.
+        let mut overlay_cat = ProviderCatalog::embedded().expect("embedded");
+        overlay_cat
+            .merge_json(
+                r#"{
+                  "providers": {
+                    "anthropic": {
+                      "api": "anthropic-messages",
+                      "base_url": "https://overlay-gateway.example.internal",
+                      "base_url_envs": ["CARNOT_TEST_UNSET_GATEWAY_ENV"],
+                      "auth_chain": [{ "scheme": "none" }]
+                    }
+                  }
+                }"#,
+            )
+            .expect("merge overlay");
+        let overlay_spec = overlay_cat
+            .resolve_spec("anthropic", Some("claude-opus-5-5"))
+            .expect("resolve overlay");
+        assert_eq!(
+            overlay_spec
+                .effective_compat("claude-opus-5-5")
+                .gateway_session_id_header
+                .as_deref(),
+            Some("x-session-affinity")
+        );
+
+        // Regression 3: per-URL filtering strips gateway affinity when a custom gateway spec
+        // falls back to an official upstream URL.
+        let gemini_proxy = ResolvedProviderSpec::from_catalog(
+            "gemini",
+            "google-generative",
+            "https://gateway.example.internal",
+            ResolvedAuth::None,
+        );
+        assert_eq!(
+            gemini_proxy
+                .effective_compat_for_url(
+                    "gemini-4-carbon",
+                    "https://gateway.example.internal/v1beta/models/gemini-4-carbon:streamGenerateContent"
+                )
+                .gateway_session_id_header
+                .as_deref(),
+            Some("x-session-affinity")
+        );
+        let official_gemini = cat
+            .find_provider("gemini")
+            .expect("gemini")
+            .1
+            .base_url
+            .clone();
+        assert_eq!(
+            gemini_proxy
+                .effective_compat_for_url(
+                    "gemini-4-carbon",
+                    &format!("{official_gemini}/models/gemini-4-carbon:streamGenerateContent")
+                )
+                .gateway_session_id_header,
+            None
+        );
+
+        // Regression 4: even a custom overlay provider ID (not in embedded catalog) strips
+        // gateway affinity when falling back to an embedded official upstream origin.
+        let mut custom_overlay_spec = ResolvedProviderSpec::direct(
+            "my-custom-gemini",
+            "google-generative",
+            "https://gateway.example.internal",
+            ResolvedAuth::None,
+        );
+        custom_overlay_spec.compat.gateway_session_id_header = Some("x-session-affinity".into());
+        assert_eq!(
+            custom_overlay_spec
+                .effective_compat_for_url(
+                    "gemini-4-carbon",
+                    "https://gateway.example.internal/v1beta/models/gemini-4-carbon:streamGenerateContent"
+                )
+                .gateway_session_id_header
+                .as_deref(),
+            Some("x-session-affinity")
+        );
+        assert_eq!(
+            custom_overlay_spec
+                .effective_compat_for_url(
+                    "gemini-4-carbon",
+                    &format!("{official_gemini}/models/gemini-4-carbon:streamGenerateContent")
+                )
+                .gateway_session_id_header,
+            None
+        );
     }
 }

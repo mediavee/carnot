@@ -8,7 +8,10 @@
 //! - Declarative `prompt_cache_key`, `reasoning.effort`, `body_patch`, and `Retry-After`.
 
 use crate::catalog::ResolvedProviderSpec;
-use crate::compat::{can_replay_origin, openai_effort_label, parse_tool_args, session_cache_key};
+use crate::compat::{
+    append_session_affinity_headers, can_replay_origin, openai_effort_label, parse_tool_args,
+    session_cache_key,
+};
 use crate::registry::ApiAdapter;
 use crate::sse::{
     Flow, HTTP_HEADERS_TIMEOUT, SseOutcome, SseSink, SseUnit, build_done_event, drive_sse,
@@ -309,7 +312,8 @@ impl OpenAiResponsesProvider {
             }
             if compat.supports_reasoning_effort.unwrap_or(true) {
                 let allow_xhigh = compat.supports_xhigh_reasoning.unwrap_or(false);
-                let effort_str = openai_effort_label(req.effort, allow_xhigh);
+                let allow_max = compat.supports_max_reasoning.unwrap_or(false);
+                let effort_str = openai_effort_label(req.effort, allow_xhigh, allow_max);
                 m.insert("reasoning".into(), json!({ "effort": effort_str }));
             }
         }
@@ -360,9 +364,12 @@ impl Provider for OpenAiResponsesProvider {
             let mut extra_headers: Vec<(String, String)> = Vec::new();
             let compat = self.spec.effective_compat(&request.model);
             let cache_key = session_cache_key(&request.prefix_hash, &request.session_id);
-            if let Some(ref hdr) = compat.session_id_header {
-                extra_headers.push((hdr.clone(), cache_key));
-            }
+            append_session_affinity_headers(
+                &compat,
+                &self.spec.headers,
+                &cache_key,
+                &mut extra_headers,
+            );
             let sticky_turn = request
                 .sticky_turn_id
                 .as_deref()
@@ -1403,5 +1410,26 @@ mod tests {
             vec![None, Some("prior-turn-token".into()), None],
             "cancelling while feed_events blocks on full channel must clear sticky state before rx drains"
         );
+    }
+
+    #[test]
+    fn responses_effort_sends_max_only_when_supported() {
+        let spec = ResolvedProviderSpec::from_catalog(
+            "openai",
+            "openai-responses",
+            "https://gateway.example.internal/v1",
+            ResolvedAuth::None,
+        );
+        let provider = OpenAiResponsesProvider::from_spec(spec);
+
+        let mut req_sol = crate::test_support::stream_request("gpt-6.2-sol", "ph");
+        req_sol.effort = carnot_core::ReasoningEffort::Max;
+        let body_sol = provider.build_body(&req_sol);
+        assert_eq!(body_sol.pointer("/reasoning/effort"), Some(&json!("max")));
+
+        let mut req_54 = crate::test_support::stream_request("gpt-5.4", "ph");
+        req_54.effort = carnot_core::ReasoningEffort::Max;
+        let body_54 = provider.build_body(&req_54);
+        assert_eq!(body_54.pointer("/reasoning/effort"), Some(&json!("xhigh")));
     }
 }

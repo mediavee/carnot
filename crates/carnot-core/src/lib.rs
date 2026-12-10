@@ -755,6 +755,46 @@ impl ModelPricing {
         cache_write_1h_mult: 1.0,
     };
 
+    pub const GPT_6_2_SOL: Self = Self {
+        input_per_mtok: 2.0,
+        output_per_mtok: 10.0,
+        cache_read_mult: 0.05,
+        cache_write_5m_mult: 1.0,
+        cache_write_1h_mult: 1.0,
+    };
+
+    pub const GPT_6_2_ASTRA: Self = Self {
+        input_per_mtok: 8.0,
+        output_per_mtok: 40.0,
+        cache_read_mult: 0.05,
+        cache_write_5m_mult: 1.0,
+        cache_write_1h_mult: 1.0,
+    };
+
+    pub const GEMINI_4_CARBON: Self = Self {
+        input_per_mtok: 4.0,
+        output_per_mtok: 20.0,
+        cache_read_mult: 0.05,
+        cache_write_5m_mult: 1.0,
+        cache_write_1h_mult: 1.0,
+    };
+
+    pub const GEMINI_4_NEON: Self = Self {
+        input_per_mtok: 3.0,
+        output_per_mtok: 15.0,
+        cache_read_mult: 0.05,
+        cache_write_5m_mult: 1.0,
+        cache_write_1h_mult: 1.0,
+    };
+
+    pub const GEMINI_4_HYDROGEN: Self = Self {
+        input_per_mtok: 1.5,
+        output_per_mtok: 7.5,
+        cache_read_mult: 0.05,
+        cache_write_5m_mult: 1.0,
+        cache_write_1h_mult: 1.0,
+    };
+
     pub const GEMINI_3_PRO: Self = Self {
         input_per_mtok: 2.0,
         output_per_mtok: 12.0,
@@ -797,6 +837,11 @@ impl ModelPricing {
             Self::SONNET_4_X
         } else if m.contains("sonnet") {
             Self::SONNET_5_5
+        } else if m.contains("gpt-6.2-astra") || m.contains("gpt-6-astra") {
+            Self::GPT_6_2_ASTRA
+        } else if m.contains("gpt-6.2-sol") || m.contains("gpt-6.1-sol") || m.contains("gpt-6-sol")
+        {
+            Self::GPT_6_2_SOL
         } else if m.contains("gpt-5") || m.contains("gpt-6") || m.contains("o3") || m.contains("o4")
         {
             Self::GPT_5_4
@@ -844,6 +889,12 @@ impl ModelPricing {
                 cache_write_5m_mult: 1.0,
                 cache_write_1h_mult: 1.0,
             }
+        } else if m.contains("gemini-4-carbon") {
+            Self::GEMINI_4_CARBON
+        } else if m.contains("gemini-4-neon") {
+            Self::GEMINI_4_NEON
+        } else if m.contains("gemini-4-hydrogen") {
+            Self::GEMINI_4_HYDROGEN
         } else if m.contains("gemini") {
             Self::GEMINI_3_PRO
         } else {
