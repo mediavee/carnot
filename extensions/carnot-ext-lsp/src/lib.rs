@@ -5,12 +5,15 @@
 //!     the background (0 ms cold-start stall on edits); once warm, `Edit`/`Write` reports only newly
 //!     introduced Error diagnostics within `diag_wait_ms` (default 400 ms).
 //!   - **Realistic active query timeout:** deferred `LspQuery` (`definition`, `references`, `hover`,
-//!     `diagnostics`, `defer_loading: true` = 0 static prefix tokens) awaits cold start up to 10s.
+//!     `diagnostics`, `defer_loading: true` = 0 static prefix tokens) awaits cold start up to 10s,
+//!     and runs up to 16 `queries` concurrently in one call.
+//!   - **One wait per edit wave:** N parallel `Edit`/`Write` calls sync their documents together
+//!     and wait once for diagnostics, which also cover the other files the session has open.
 //!   - **Zero mutex panics** (`unwrap_or_else(|e| e.into_inner())`) and answers server-initiated
 //!     LSP requests (`workspace/configuration`, `client/registerCapability`, `workDoneProgress/create`).
 
 use carnot_core::{CarnotError, Result, ToolEffects, ToolOutput, ToolResultBlock, ToolSpec};
-use carnot_ext::{BoxFuture, Module};
+use carnot_ext::{BoxFuture, Module, ToolBatchItem};
 use carnot_sandbox::apply_safe_env;
 use carnot_tools::{Tool, files::resolve_confined_path};
 use serde_json::{Value, json};
@@ -25,6 +28,9 @@ use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const QUERY_TIMEOUT_SECS: u64 = 10;
+const MAX_BATCH_QUERIES: usize = 16;
+/// After the first publish of a wave, time left for the server to publish the other files.
+const DIAG_SETTLE_MS: u64 = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LspLang {
@@ -478,12 +484,27 @@ impl Tool for LspQueryTool {
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["action", "file_path"],
                 "properties": {
                     "action": { "type": "string", "enum": ["definition", "references", "hover", "diagnostics"] },
                     "file_path": { "type": "string" },
                     "line": { "type": "integer", "description": "1-based line" },
-                    "character": { "type": "integer", "description": "0-based column" }
+                    "character": { "type": "integer", "description": "0-based column" },
+                    "queries": {
+                        "type": "array",
+                        "maxItems": MAX_BATCH_QUERIES,
+                        "description": "Several queries run concurrently, instead of the single-query fields",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["action", "file_path"],
+                            "properties": {
+                                "action": { "type": "string", "enum": ["definition", "references", "hover", "diagnostics"] },
+                                "file_path": { "type": "string" },
+                                "line": { "type": "integer" },
+                                "character": { "type": "integer" }
+                            }
+                        }
+                    }
                 }
             }),
             defer_loading: true,
@@ -500,110 +521,153 @@ impl Tool for LspQueryTool {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<ToolOutput>> {
         Box::pin(async move {
-            let Some(action) = input.get("action").and_then(Value::as_str) else {
-                return Ok(ToolOutput::err_text("LspQuery requires `action`"));
+            let Some(queries) = input.get("queries").and_then(Value::as_array) else {
+                return self.run_query(&input, &cancel).await;
             };
-            let Some(raw_path) = input.get("file_path").and_then(Value::as_str) else {
-                return Ok(ToolOutput::err_text("LspQuery requires `file_path`"));
-            };
-            let path = match resolve_confined_path(&self.workspace_root, &[], raw_path) {
-                Ok(p) => p,
-                Err(msg) => return Ok(ToolOutput::err_text(msg)),
-            };
-            let Some(lang) = LspLang::from_path(&path) else {
+            if queries.is_empty() || queries.len() > MAX_BATCH_QUERIES {
                 return Ok(ToolOutput::err_text(format!(
-                    "Unsupported file extension for LSP: {raw_path}"
+                    "LspQuery `queries` takes 1 to {MAX_BATCH_QUERIES} queries (got {})",
+                    queries.len()
                 )));
-            };
-            let content = match tokio::fs::read_to_string(&path).await {
-                Ok(s) => s,
-                Err(e) => return Ok(ToolOutput::err_text(format!("Cannot read {raw_path}: {e}"))),
-            };
-
-            let conn = tokio::select! {
-                () = cancel.cancelled() => return Err(CarnotError::Cancelled),
-                c = self.pool.get_or_spawn(lang) => if let Some(conn) = c { conn } else {
-                    let tried: Vec<&str> = lang
-                        .default_candidates()
-                        .iter()
-                        .map(|(bin, _)| *bin)
-                        .collect();
-                    return Ok(ToolOutput::err_text(format!(
-                        "Language server for `{}` is not installed or failed to initialize (tried: {}).",
-                        lang.language_id(),
-                        tried.join(", ")
-                    )));
-                }
-            };
-            let notified = conn.diag_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let uri = conn.sync_document(&path, lang, &content).await;
-
-            if action == "diagnostics" {
-                let _ = tokio::time::timeout(Duration::from_millis(800), &mut notified).await;
-                let diags = conn.current_diagnostics(&uri);
-                if diags.is_empty() {
-                    return Ok(ToolOutput::ok_text(format!(
-                        "[LspQuery diagnostics: 0 errors in {raw_path}]"
-                    )));
-                }
-                let lines: Vec<String> = diags
-                    .iter()
-                    .take(25)
-                    .map(|d| format!("L{}: [{}] {}", d.line + 1, d.code, d.message))
-                    .collect();
-                return Ok(ToolOutput::ok_text(lines.join("\n")));
             }
-
-            let line_1 = input
-                .get("line")
-                .and_then(Value::as_u64)
-                .unwrap_or(1)
-                .max(1);
-            let col = input.get("character").and_then(Value::as_u64).unwrap_or(0);
-            let pos = json!({
-                "textDocument": { "uri": uri },
-                "position": { "line": line_1 - 1, "character": col },
-            });
-
-            let (method, params) = match action {
-                "definition" => ("textDocument/definition", pos),
-                "hover" => ("textDocument/hover", pos),
-                "references" => (
-                    "textDocument/references",
-                    json!({
-                        "textDocument": { "uri": uri },
-                        "position": { "line": line_1 - 1, "character": col },
-                        "context": { "includeDeclaration": true },
-                    }),
-                ),
-                other => {
-                    return Ok(ToolOutput::err_text(format!(
-                        "Unknown LspQuery action `{other}`"
-                    )));
-                }
-            };
-
-            let resp = tokio::select! {
-                () = cancel.cancelled() => return Err(CarnotError::Cancelled),
-                r = conn.request(method, params, Duration::from_secs(QUERY_TIMEOUT_SECS)) => r,
-            };
-            let Some(v) = resp else {
-                return Ok(ToolOutput::err_text(format!(
-                    "LSP `{method}` timed out after {QUERY_TIMEOUT_SECS}s"
-                )));
-            };
-            if let Some(err) = v.get("error") {
-                return Ok(ToolOutput::err_text(format!("LSP error: {err}")));
+            let results =
+                futures_util::future::join_all(queries.iter().map(|q| self.run_query(q, &cancel)))
+                    .await;
+            let mut sections = Vec::with_capacity(results.len());
+            let mut failed = 0usize;
+            for (idx, (query, result)) in queries.iter().zip(results).enumerate() {
+                let out = result?;
+                failed += usize::from(out.is_error);
+                let label = |key: &str| query.get(key).and_then(Value::as_str).unwrap_or("?");
+                let position = query
+                    .get("line")
+                    .and_then(Value::as_u64)
+                    .map(|l| format!(":{l}"))
+                    .unwrap_or_default();
+                sections.push(format!(
+                    "[{}] {} {}{position}{}\n{}",
+                    idx + 1,
+                    label("action"),
+                    label("file_path"),
+                    if out.is_error { " (failed)" } else { "" },
+                    out.text_only()
+                ));
             }
-            let result = v.get("result").cloned().unwrap_or(Value::Null);
-            Ok(ToolOutput::ok_text(format_lsp_result(
-                action,
-                &result,
-                &self.workspace_root,
-            )))
+            let text = sections.join("\n\n");
+            Ok(if failed == queries.len() {
+                ToolOutput::err_text(text)
+            } else {
+                ToolOutput::ok_text(text)
+            })
         })
+    }
+}
+
+impl LspQueryTool {
+    async fn run_query(&self, input: &Value, cancel: &CancellationToken) -> Result<ToolOutput> {
+        let Some(action) = input.get("action").and_then(Value::as_str) else {
+            return Ok(ToolOutput::err_text("LspQuery requires `action`"));
+        };
+        let Some(raw_path) = input.get("file_path").and_then(Value::as_str) else {
+            return Ok(ToolOutput::err_text("LspQuery requires `file_path`"));
+        };
+        let path = match resolve_confined_path(&self.workspace_root, &[], raw_path) {
+            Ok(p) => p,
+            Err(msg) => return Ok(ToolOutput::err_text(msg)),
+        };
+        let Some(lang) = LspLang::from_path(&path) else {
+            return Ok(ToolOutput::err_text(format!(
+                "Unsupported file extension for LSP: {raw_path}"
+            )));
+        };
+        let content = match tokio::fs::read_to_string(&path).await {
+            Ok(s) => s,
+            Err(e) => return Ok(ToolOutput::err_text(format!("Cannot read {raw_path}: {e}"))),
+        };
+
+        let conn = tokio::select! {
+            () = cancel.cancelled() => return Err(CarnotError::Cancelled),
+            c = self.pool.get_or_spawn(lang) => if let Some(conn) = c { conn } else {
+                let tried: Vec<&str> = lang
+                    .default_candidates()
+                    .iter()
+                    .map(|(bin, _)| *bin)
+                    .collect();
+                return Ok(ToolOutput::err_text(format!(
+                    "Language server for `{}` is not installed or failed to initialize (tried: {}).",
+                    lang.language_id(),
+                    tried.join(", ")
+                )));
+            }
+        };
+        let notified = conn.diag_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let uri = conn.sync_document(&path, lang, &content).await;
+
+        if action == "diagnostics" {
+            let _ = tokio::time::timeout(Duration::from_millis(800), &mut notified).await;
+            let diags = conn.current_diagnostics(&uri);
+            if diags.is_empty() {
+                return Ok(ToolOutput::ok_text(format!(
+                    "[LspQuery diagnostics: 0 errors in {raw_path}]"
+                )));
+            }
+            let lines: Vec<String> = diags
+                .iter()
+                .take(25)
+                .map(|d| format!("L{}: [{}] {}", d.line + 1, d.code, d.message))
+                .collect();
+            return Ok(ToolOutput::ok_text(lines.join("\n")));
+        }
+
+        let line_1 = input
+            .get("line")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        let col = input.get("character").and_then(Value::as_u64).unwrap_or(0);
+        let pos = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line_1 - 1, "character": col },
+        });
+
+        let (method, params) = match action {
+            "definition" => ("textDocument/definition", pos),
+            "hover" => ("textDocument/hover", pos),
+            "references" => (
+                "textDocument/references",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": line_1 - 1, "character": col },
+                    "context": { "includeDeclaration": true },
+                }),
+            ),
+            other => {
+                return Ok(ToolOutput::err_text(format!(
+                    "Unknown LspQuery action `{other}`"
+                )));
+            }
+        };
+
+        let resp = tokio::select! {
+            () = cancel.cancelled() => return Err(CarnotError::Cancelled),
+            r = conn.request(method, params, Duration::from_secs(QUERY_TIMEOUT_SECS)) => r,
+        };
+        let Some(v) = resp else {
+            return Ok(ToolOutput::err_text(format!(
+                "LSP `{method}` timed out after {QUERY_TIMEOUT_SECS}s"
+            )));
+        };
+        if let Some(err) = v.get("error") {
+            return Ok(ToolOutput::err_text(format!("LSP error: {err}")));
+        }
+        let result = v.get("result").cloned().unwrap_or(Value::Null);
+        Ok(ToolOutput::ok_text(format_lsp_result(
+            action,
+            &result,
+            &self.workspace_root,
+        )))
     }
 }
 
@@ -660,6 +724,19 @@ pub struct LspDiagnosticsModule {
     diag_wait_ms: u64,
     pool: Arc<LspServerPool>,
     baseline: StdMutex<HashMap<PathBuf, HashSet<DiagFingerprint>>>,
+    /// Documents synced to a server, by URI: the files whose diagnostics an edit elsewhere can
+    /// change.
+    open_docs: StdMutex<HashMap<String, PathBuf>>,
+}
+
+/// One edited file of a wave, synced to its server and waiting for diagnostics.
+struct SyncedEdit {
+    item: usize,
+    raw_path: String,
+    path: PathBuf,
+    uri: String,
+    content: String,
+    conn: Arc<LspConn>,
 }
 
 impl LspDiagnosticsModule {
@@ -678,7 +755,102 @@ impl LspDiagnosticsModule {
             diag_wait_ms,
             pool,
             baseline: StdMutex::new(HashMap::new()),
+            open_docs: StdMutex::new(HashMap::new()),
         }
+    }
+
+    /// Replaces the stored diagnostics of `path` and returns the lines of those that were not
+    /// there before, prefixed with `prefix`.
+    fn new_errors(
+        &self,
+        path: &Path,
+        diags: &[RawDiag],
+        content: &str,
+        prefix: &str,
+    ) -> Vec<String> {
+        let lines: Vec<&str> = content.lines().collect();
+        let mut baseline = self
+            .baseline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = baseline.get(path);
+        let mut fresh = Vec::new();
+        for d in diags {
+            let fp = DiagFingerprint {
+                code: d.code.clone(),
+                message: d.message.clone(),
+                line_text: lines
+                    .get(d.line as usize)
+                    .map(|l| l.trim().to_string())
+                    .unwrap_or_default(),
+            };
+            if !previous.is_some_and(|p| p.contains(&fp)) {
+                fresh.push(format!(
+                    "  {prefix}L{}: [{}] {}",
+                    d.line + 1,
+                    d.code,
+                    d.message
+                ));
+            }
+        }
+        baseline.insert(path.to_path_buf(), fingerprint_diags(diags, content));
+        fresh
+    }
+
+    /// New errors the wave caused in files it did not edit but that the session has open and
+    /// a known diagnostic state for.
+    async fn new_errors_elsewhere(&self, edits: &[SyncedEdit]) -> Vec<String> {
+        let edited: HashSet<&str> = edits.iter().map(|e| e.uri.as_str()).collect();
+        let others: Vec<(String, PathBuf)> = {
+            let open = self
+                .open_docs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let baseline = self
+                .baseline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            open.iter()
+                .filter(|(uri, path)| {
+                    !edited.contains(uri.as_str()) && baseline.contains_key(*path)
+                })
+                .map(|(uri, path)| (uri.clone(), path.clone()))
+                .collect()
+        };
+        let mut conns: Vec<&Arc<LspConn>> = Vec::new();
+        for e in edits {
+            if !conns.iter().any(|c| Arc::ptr_eq(c, &e.conn)) {
+                conns.push(&e.conn);
+            }
+        }
+        let mut fresh = Vec::new();
+        for (uri, path) in others {
+            let Some(diags) = conns.iter().find_map(|c| {
+                c.diagnostics
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&uri)
+                    .cloned()
+            }) else {
+                continue;
+            };
+            let content = if diags.is_empty() {
+                String::new()
+            } else {
+                tokio::fs::read_to_string(&path).await.unwrap_or_default()
+            };
+            let shown = path
+                .strip_prefix(
+                    std::fs::canonicalize(&self.workspace_root)
+                        .unwrap_or_else(|_| self.workspace_root.clone()),
+                )
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            fresh.extend(self.new_errors(&path, &diags, &content, &format!("{shown}:")));
+        }
+        fresh.sort();
+        fresh
     }
 }
 
@@ -700,14 +872,14 @@ impl Module for LspDiagnosticsModule {
         input: &'a Value,
         output: &'a mut ToolOutput,
     ) -> BoxFuture<'a, Result<()>> {
-        if output.is_error || !matches!(tool_name, "Read" | "Edit" | "Write") {
+        // Edits are handled once per wave in `after_tool_batch`; a read records the baseline.
+        if output.is_error || tool_name != "Read" {
             return Box::pin(async { Ok(()) });
         }
         let raw_path = input
             .get("file_path")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let is_edit = matches!(tool_name, "Edit" | "Write");
         Box::pin(async move {
             let Some(rp) = raw_path else {
                 return Ok(());
@@ -725,60 +897,127 @@ impl Module for LspDiagnosticsModule {
             let Ok(content) = tokio::fs::read_to_string(&path).await else {
                 return Ok(());
             };
-            let notified = conn.diag_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             let uri = conn.sync_document(&path, lang, &content).await;
-
-            if !is_edit {
-                let diags = conn.current_diagnostics(&uri);
-                let fps = fingerprint_diags(&diags, &content);
-                self.baseline
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(path, fps);
-                return Ok(());
-            }
-
-            let _ =
-                tokio::time::timeout(Duration::from_millis(self.diag_wait_ms), &mut notified).await;
-            let after_diags = conn.current_diagnostics(&uri);
-            let lines: Vec<&str> = content.lines().collect();
-            let prev_fps = self
-                .baseline
+            let diags = conn.current_diagnostics(&uri);
+            self.open_docs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&path)
-                .cloned()
-                .unwrap_or_default();
-
-            let mut new_errs = Vec::new();
-            for d in &after_diags {
-                let fp = DiagFingerprint {
-                    code: d.code.clone(),
-                    message: d.message.clone(),
-                    line_text: lines
-                        .get(d.line as usize)
-                        .map(|l| l.trim().to_string())
-                        .unwrap_or_default(),
-                };
-                if !prev_fps.contains(&fp) {
-                    new_errs.push(format!("  L{}: [{}] {}", d.line + 1, d.code, d.message));
-                }
-            }
-            let new_fps = fingerprint_diags(&after_diags, &content);
+                .insert(uri, path.clone());
             self.baseline
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(path, new_fps);
+                .insert(path, fingerprint_diags(&diags, &content));
+            Ok(())
+        })
+    }
 
-            if !new_errs.is_empty() {
+    fn after_tool_batch<'a, 'b: 'a>(
+        &'a self,
+        items: &'a mut [ToolBatchItem<'b>],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // Resolve every successful edit of the wave to a warm server, without blocking on a
+            // cold one.
+            let mut targets = Vec::new();
+            for (idx, item) in items.iter().enumerate() {
+                if item.output.is_error || !matches!(item.tool_name, "Edit" | "Write") {
+                    continue;
+                }
+                let Some(rp) = item.input.get("file_path").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Ok(path) = resolve_confined_path(&self.workspace_root, &[], rp) else {
+                    continue;
+                };
+                let Some(lang) = LspLang::from_path(&path) else {
+                    continue;
+                };
+                let Some(conn) = self.pool.get_if_warm_or_spawn_bg(lang) else {
+                    continue;
+                };
+                let Ok(content) = tokio::fs::read_to_string(&path).await else {
+                    continue;
+                };
+                targets.push((idx, rp.to_string(), path, lang, content, conn));
+            }
+            if targets.is_empty() {
+                return Ok(());
+            }
+
+            let mut conns: Vec<Arc<LspConn>> = Vec::new();
+            for (.., conn) in &targets {
+                if !conns.iter().any(|c| Arc::ptr_eq(c, conn)) {
+                    conns.push(Arc::clone(conn));
+                }
+            }
+            // Register for the publishes before any document changes, then wait once for the
+            // whole wave: every server has answered, or the budget of one edit is spent.
+            let mut published = Vec::with_capacity(conns.len());
+            for conn in &conns {
+                let mut notified = Box::pin(conn.diag_notify.notified());
+                notified.as_mut().enable();
+                published.push(notified);
+            }
+            let mut edits = Vec::with_capacity(targets.len());
+            for (item, raw_path, path, lang, content, conn) in targets {
+                let uri = conn.sync_document(&path, lang, &content).await;
+                self.open_docs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(uri.clone(), path.clone());
+                edits.push(SyncedEdit {
+                    item,
+                    raw_path,
+                    path,
+                    uri,
+                    content,
+                    conn,
+                });
+            }
+            let budget = Duration::from_millis(self.diag_wait_ms);
+            let waited = std::time::Instant::now();
+            if tokio::time::timeout(budget, futures_util::future::join_all(published))
+                .await
+                .is_ok()
+            {
+                let settle = Duration::from_millis(DIAG_SETTLE_MS)
+                    .min(budget.saturating_sub(waited.elapsed()));
+                tokio::time::sleep(settle).await;
+            }
+
+            for edit in &edits {
+                let diags = edit.conn.current_diagnostics(&edit.uri);
+                let fresh = self.new_errors(&edit.path, &diags, &edit.content, "");
+                if !fresh.is_empty() {
+                    let note = format!(
+                        "[lsp-diagnostics: {} new error(s) in {}]\n{}",
+                        fresh.len(),
+                        edit.raw_path,
+                        fresh.into_iter().take(10).collect::<Vec<_>>().join("\n")
+                    );
+                    items[edit.item]
+                        .output
+                        .blocks
+                        .push(ToolResultBlock::text(note));
+                }
+            }
+            let elsewhere = self.new_errors_elsewhere(&edits).await;
+            if !elsewhere.is_empty()
+                && let Some(last) = edits.last()
+            {
                 let note = format!(
-                    "[lsp-diagnostics: {} new error(s) in {rp}]\n{}",
-                    new_errs.len(),
-                    new_errs.into_iter().take(10).collect::<Vec<_>>().join("\n")
+                    "[lsp-diagnostics: {} new error(s) in other open files after this edit]\n{}",
+                    elsewhere.len(),
+                    elsewhere
+                        .into_iter()
+                        .take(10)
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 );
-                output.blocks.push(ToolResultBlock::text(note));
+                items[last.item]
+                    .output
+                    .blocks
+                    .push(ToolResultBlock::text(note));
             }
             Ok(())
         })
@@ -852,6 +1091,213 @@ while True:
             .expect("hover");
         assert!(!out.is_error, "got err: {}", out.text_only());
         assert!(out.text_only().contains("fn hello()"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mock server: answers `hover` with the queried line, publishes one error for `a.rs` and
+    /// one for `b.rs` when `a.rs` changes to contain `BREAK`, and stays silent otherwise.
+    const WAVE_MOCK: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    body = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+
+def publish(uri, message):
+    send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": [
+        {"severity": 1, "code": "E0308", "message": message, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}}]}})
+
+while True:
+    cl = 0
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            sys.exit(0)
+        s = line.decode("ascii", "ignore").strip()
+        if not s:
+            break
+        if s.lower().startswith("content-length:"):
+            cl = int(s.split(":", 1)[1].strip())
+    if cl <= 0:
+        continue
+    msg = json.loads(sys.stdin.buffer.read(cl).decode("utf-8"))
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"capabilities": {"hoverProvider": True}}})
+    elif m == "textDocument/hover":
+        line_no = msg["params"]["position"]["line"] + 1
+        send({"jsonrpc": "2.0", "id": rid, "result": {"contents": {"kind": "plaintext", "value": f"hover at line {line_no}"}}})
+    elif m == "textDocument/didChange":
+        uri = msg["params"]["textDocument"]["uri"]
+        text = msg["params"]["contentChanges"][0]["text"]
+        if uri.endswith("/a.rs") and "BREAK" in text:
+            publish(uri, "mismatched types")
+            publish(uri[:-len("a.rs")] + "b.rs", "caller broken by a.rs")
+"#;
+
+    fn wave_module(name: &str, files: &[&str]) -> (PathBuf, LspDiagnosticsModule) {
+        let dir = std::env::temp_dir().join(format!("carnot-lsp-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        for f in files {
+            std::fs::write(dir.join(f), "fn item() {}\nfn other() {}\nfn third() {}\n")
+                .expect("write source");
+        }
+        let mock = dir.join("mock_lsp.py");
+        std::fs::write(&mock, WAVE_MOCK).expect("write mock");
+        let mut ov = BTreeMap::new();
+        ov.insert(
+            LspLang::Rust,
+            (
+                "python3".to_string(),
+                vec![mock.to_string_lossy().to_string()],
+            ),
+        );
+        let module = LspDiagnosticsModule::with_server_overrides(dir.clone(), 400, ov);
+        (dir, module)
+    }
+
+    fn query_tool(module: &LspDiagnosticsModule) -> Arc<dyn Tool> {
+        module
+            .tools()
+            .into_iter()
+            .find(|t| t.spec().name == "LspQuery")
+            .expect("LspQuery")
+    }
+
+    #[tokio::test]
+    async fn lsp_query_runs_a_batch_of_queries_concurrently_and_reports_each() {
+        let (dir, lsp) = wave_module("batch", &["a.rs"]);
+        let query = query_tool(&lsp);
+        let schema = query.spec().input_schema;
+        assert_eq!(schema["properties"]["queries"]["maxItems"], 16);
+
+        let out = query
+            .execute(
+                json!({"queries": [
+                    {"action": "hover", "file_path": "a.rs", "line": 1, "character": 3},
+                    {"action": "hover", "file_path": "a.rs", "line": 2, "character": 3},
+                    {"action": "hover", "file_path": "notes.txt", "line": 1},
+                    {"action": "hover", "file_path": "a.rs", "line": 3, "character": 3},
+                ]}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("batch");
+        let text = out.text_only();
+        assert!(
+            !out.is_error,
+            "one failed query must not fail the batch: {text}"
+        );
+        for expected in [
+            "[1] hover a.rs:1\nhover at line 1",
+            "[2] hover a.rs:2\nhover at line 2",
+            "[3] hover notes.txt:1 (failed)",
+            "[4] hover a.rs:3\nhover at line 3",
+        ] {
+            assert!(text.contains(expected), "missing `{expected}` in:\n{text}");
+        }
+
+        let too_many: Vec<Value> = (0..17)
+            .map(|_| json!({"action": "hover", "file_path": "a.rs", "line": 1}))
+            .collect();
+        let refused = query
+            .execute(json!({"queries": too_many}), CancellationToken::new())
+            .await
+            .expect("refusal");
+        assert!(refused.is_error, "17 queries must be refused");
+        assert!(
+            refused.text_only().contains("1 to 16"),
+            "{}",
+            refused.text_only()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_edit_wave_waits_once_and_reports_errors_in_other_open_files() {
+        let files = ["a.rs", "b.rs", "s1.rs", "s2.rs", "s3.rs"];
+        let (dir, lsp) = wave_module("wave", &files);
+        // Warm the server: the diagnostics hooks never block on a cold start.
+        let warm = query_tool(&lsp)
+            .execute(
+                json!({"action": "hover", "file_path": "a.rs", "line": 1}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("warm");
+        assert!(!warm.is_error, "{}", warm.text_only());
+
+        // The model read both files: their diagnostics are known to be clean.
+        for f in ["a.rs", "b.rs"] {
+            let mut read_out = ToolOutput::ok_text("1\tfn item() {}");
+            lsp.after_tool_result("Read", &json!({"file_path": f}), &mut read_out)
+                .await
+                .expect("read hook");
+        }
+
+        let run_wave = |names: [&'static str; 3]| {
+            let lsp = &lsp;
+            async move {
+                let inputs: Vec<Value> = names.iter().map(|f| json!({"file_path": f})).collect();
+                let mut outputs: Vec<ToolOutput> = names
+                    .iter()
+                    .map(|f| ToolOutput::ok_text(format!("Edited {f}")))
+                    .collect();
+                let started = std::time::Instant::now();
+                {
+                    let mut items: Vec<ToolBatchItem<'_>> = inputs
+                        .iter()
+                        .zip(outputs.iter_mut())
+                        .map(|(input, output)| ToolBatchItem {
+                            tool_name: "Edit",
+                            input,
+                            output,
+                        })
+                        .collect();
+                    lsp.after_tool_batch(&mut items).await.expect("batch hook");
+                }
+                (outputs, started.elapsed())
+            }
+        };
+
+        // A wave whose edit of `a.rs` breaks `b.rs`, which the wave did not edit.
+        std::fs::write(dir.join("a.rs"), "fn item() -> BREAK {}\n").expect("edit a.rs");
+        let (outputs, elapsed) = run_wave(["a.rs", "s1.rs", "s2.rs"]).await;
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "a published wave returns without spending the budget: {elapsed:?}"
+        );
+        let edited = outputs[0].text_only();
+        assert!(
+            edited.contains("[lsp-diagnostics: 1 new error(s) in a.rs]")
+                && edited.contains("L1: [E0308] mismatched types"),
+            "edited file must report its new error: {edited}"
+        );
+        assert_eq!(outputs[1].text_only(), "Edited s1.rs");
+        let last = outputs[2].text_only();
+        assert!(
+            last.contains("[lsp-diagnostics: 1 new error(s) in other open files after this edit]")
+                && last.contains("b.rs:L1: [E0308] caller broken by a.rs"),
+            "the wave must report the caller it broke: {last}"
+        );
+
+        // Three edits whose server stays silent wait one budget (400 ms), not three.
+        let (silent, elapsed) = run_wave(["s1.rs", "s2.rs", "s3.rs"]).await;
+        assert!(
+            elapsed >= Duration::from_millis(380) && elapsed < Duration::from_millis(1_000),
+            "three silent edits must share one 400 ms wait, took {elapsed:?}"
+        );
+        for out in &silent {
+            assert!(
+                !out.text_only().contains("lsp-diagnostics"),
+                "errors already reported must not be repeated: {}",
+                out.text_only()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

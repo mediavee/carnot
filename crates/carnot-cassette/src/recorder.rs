@@ -348,6 +348,15 @@ impl Provider for RecordingProvider {
         self.inner.rolling_cache_ttl_ms(model, ttl)
     }
 
+    /// Forwarded unrecorded: a refresh carries no reply and is not a turn to replay.
+    fn keep_warm(
+        &self,
+        request: &ProviderRequest,
+        cancel: CancellationToken,
+    ) -> AiBoxFuture<'_, Result<Option<Usage>>> {
+        self.inner.keep_warm(request, cancel)
+    }
+
     fn stream(
         &self,
         request: ProviderRequest,

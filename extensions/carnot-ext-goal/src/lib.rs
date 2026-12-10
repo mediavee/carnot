@@ -510,12 +510,18 @@ impl Module for GoalModule {
             if cancel.is_cancelled() {
                 return Ok(BoundaryAction::Continue);
             }
+            // Verification can run for minutes without a request: keep the worker's cache warm.
+            let _keep_warm = match self.upgrade_parent() {
+                Some(a) => a.spawn_keep_warm_guard().await,
+                None => None,
+            };
 
             let evidence =
                 verifier::collect_workspace_evidence(&self.workspace_root, cfg.max_diff_bytes)
                     .await;
 
             // Step 1: Deterministic sandboxed checks (zero LLM verifier cost, zero hallucination).
+            // Every command runs, so one report names all the gaps instead of the first one.
             let mut check_results = Vec::with_capacity(cfg.verify_commands.len());
             let cmd_timeout = Duration::from_millis(cfg.command_timeout_ms.max(1_000));
             for cmd in &cfg.verify_commands {
@@ -523,48 +529,55 @@ impl Module for GoalModule {
                 if trimmed.is_empty() {
                     continue;
                 }
-                let res = verifier::run_verify_command(
-                    trimmed,
-                    &self.sandbox,
-                    &self.extra_env,
-                    &self.cas,
-                    self.cas_handles,
-                    self.cas_spill_threshold,
-                    self.cas_preview_max,
-                    self.redact_secrets,
-                    cmd_timeout,
-                    cancel.clone(),
-                )
-                .await?;
-                let failed = !res.passed;
-                check_results.push(res);
-                if failed {
-                    let Some(last) = check_results.last() else {
-                        break;
-                    };
-                    let mut fp = blake3::Hasher::new();
-                    fp.update(&evidence.state_hash);
-                    fp.update(last.command.as_bytes());
-                    fp.update(&last.exit_code.to_le_bytes());
-                    fp.update(&last.output_hash);
-                    let detail = if last.timed_out {
-                        format!(
-                            "Deterministic verification command timed out (`{}`):\n{}",
-                            last.command, last.shaped_output
-                        )
+                check_results.push(
+                    verifier::run_verify_command(
+                        trimmed,
+                        &self.sandbox,
+                        &self.extra_env,
+                        &self.cas,
+                        self.cas_handles,
+                        self.cas_spill_threshold,
+                        self.cas_preview_max,
+                        self.redact_secrets,
+                        cmd_timeout,
+                        cancel.clone(),
+                    )
+                    .await?,
+                );
+            }
+            let failed = check_results.iter().filter(|r| !r.passed).count();
+            if failed > 0 {
+                let mut fp = blake3::Hasher::new();
+                fp.update(&evidence.state_hash);
+                let mut detail = format!(
+                    "Deterministic verification: {failed} of {} command(s) failed.",
+                    check_results.len()
+                );
+                for r in &check_results {
+                    if r.passed {
+                        let _ = write!(detail, "\n- `{}` -> PASS", r.command);
+                        continue;
+                    }
+                    fp.update(r.command.as_bytes());
+                    fp.update(&r.exit_code.to_le_bytes());
+                    fp.update(&r.failure_hash);
+                    let outcome = if r.timed_out {
+                        "TIMED OUT".to_string()
                     } else {
-                        format!(
-                            "Deterministic verification command failed (`{}`, exit {}):\n{}",
-                            last.command, last.exit_code, last.shaped_output
-                        )
+                        format!("FAIL (exit {})", r.exit_code)
                     };
-                    return Ok(self.record_failure_and_decide(
-                        start_revision,
-                        *fp.finalize().as_bytes(),
-                        "goal_check_failed",
-                        &detail,
-                    ));
+                    let _ = write!(
+                        detail,
+                        "\n- `{}` -> {outcome}:\n{}",
+                        r.command, r.shaped_output
+                    );
                 }
+                return Ok(self.record_failure_and_decide(
+                    start_revision,
+                    *fp.finalize().as_bytes(),
+                    "goal_check_failed",
+                    &detail,
+                ));
             }
 
             // Pure deterministic mode (no natural-language criterion): all checks passed -> MET!
@@ -646,9 +659,11 @@ impl Module for GoalModule {
                     })
                 }
                 VerifierDecision::NotMet { feedback } => {
+                    // The verdict wording changes from one call to the next; only an unchanged
+                    // workspace means the worker made no progress.
                     let mut fp = blake3::Hasher::new();
                     fp.update(&evidence.state_hash);
-                    fp.update(feedback.trim().as_bytes());
+                    fp.update(b"not_met");
                     let msg = format!("Independent verifier judged goal NOT MET:\n{feedback}");
                     Ok(self.record_failure_and_decide(
                         start_revision,
@@ -873,6 +888,181 @@ mod tests {
             GoalStatus::Cleared,
             "stale verifier completion must NEVER overwrite Cleared with Met"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn every_verify_command_runs_and_is_reported_after_a_failure() {
+        let dir = std::env::temp_dir().join(format!("carnot-goal-all-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = CarnotConfig::new(dir.clone());
+        cfg.modules.sandbox = false;
+        let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+        let gm = GoalModule::new(
+            &cfg,
+            cas,
+            GoalConfig {
+                verify_commands: vec!["exit 3".into(), "true".into(), "test -f missing.txt".into()],
+                ..Default::default()
+            },
+        );
+
+        let action = gm.on_turn_boundary(&make_snap("done")).await.expect("b1");
+        let BoundaryAction::ContinueRun { signal, message } = action else {
+            panic!("expected ContinueRun, got {action:?}");
+        };
+        assert_eq!(signal, "goal_check_failed");
+        for expected in [
+            "2 of 3 command(s) failed",
+            "`exit 3` -> FAIL (exit 3)",
+            "`true` -> PASS",
+            "`test -f missing.txt` -> FAIL (exit 1)",
+        ] {
+            assert!(
+                message.contains(expected),
+                "missing `{expected}` in:\n{message}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stagnation_follows_the_workspace_state_not_the_verifier_wording() {
+        let dir = std::env::temp_dir().join(format!("carnot-goal-stag-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("app.txt"), "v1\n").expect("seed");
+        let mut cfg = CarnotConfig::new(dir.clone());
+        cfg.modules.sandbox = false;
+        let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+        // The verifier never words the same gap twice.
+        let faux = Arc::new(FauxProvider::new(
+            (1..=5)
+                .map(|i| {
+                    ScriptedTurn::text(format!(
+                        r#"{{"status":"not_met","feedback":"gap worded differently #{i}"}}"#
+                    ))
+                })
+                .collect(),
+        ));
+        let goal = || GoalConfig {
+            criterion: Some("Feature complete".into()),
+            max_iterations: 8,
+            stagnation_limit: 2,
+            ..Default::default()
+        };
+        let gm = GoalModule::new(&cfg, cas, goal())
+            .with_verifier_provider(Arc::clone(&faux) as Arc<dyn Provider>, "verifier-v1");
+        let handle = gm.handle();
+
+        // Unchanged workspace + two differently worded verdicts -> stagnation.
+        let a1 = gm.on_turn_boundary(&make_snap("done")).await.expect("v1");
+        assert!(
+            matches!(a1, BoundaryAction::ContinueRun { .. }),
+            "got {a1:?}"
+        );
+        let a2 = gm.on_turn_boundary(&make_snap("done")).await.expect("v2");
+        assert!(
+            matches!(a2, BoundaryAction::Halt { ref reason } if reason.contains("stagnated")),
+            "an unchanged workspace must stagnate whatever the verdict says, got {a2:?}"
+        );
+
+        // A workspace that changes between verdicts is progress, not stagnation.
+        handle.set(goal());
+        let a3 = gm.on_turn_boundary(&make_snap("done")).await.expect("v3");
+        assert!(
+            matches!(a3, BoundaryAction::ContinueRun { .. }),
+            "got {a3:?}"
+        );
+        std::fs::write(dir.join("app.txt"), "v2 with a real change\n").expect("edit");
+        let a4 = gm.on_turn_boundary(&make_snap("done")).await.expect("v4");
+        assert!(
+            matches!(a4, BoundaryAction::ContinueRun { .. }),
+            "a changed workspace must not stagnate, got {a4:?}"
+        );
+        assert_eq!(handle.status().status, GoalStatus::Running);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn verifier_sees_untracked_files_and_diff_stat_and_state_hash_covers_them() {
+        let dir = std::env::temp_dir().join(format!("carnot-goal-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("tracked.txt"), "one\n").expect("tracked");
+        git(&["add", "tracked.txt"]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.join("tracked.txt"), "one\ntwo\n").expect("modify");
+        std::fs::write(dir.join("fresh_module.rs"), "pub fn new_code() {}\n").expect("untracked");
+
+        let before = verifier::collect_workspace_evidence(&dir, 16_384).await;
+        assert_eq!(before.untracked_files, vec!["fresh_module.rs".to_string()]);
+        assert!(
+            before.diff_stat.contains("tracked.txt"),
+            "{}",
+            before.diff_stat
+        );
+        let same = verifier::collect_workspace_evidence(&dir, 16_384).await;
+        assert_eq!(before.state_hash, same.state_hash, "unchanged workspace");
+        // Same path, same `git status`, same diff: only the untracked content moved.
+        std::fs::write(
+            dir.join("fresh_module.rs"),
+            "pub fn new_code() { todo!() }\n",
+        )
+        .expect("rewrite untracked");
+        let after = verifier::collect_workspace_evidence(&dir, 16_384).await;
+        assert_ne!(
+            before.state_hash, after.state_hash,
+            "untracked file content must be part of the workspace state"
+        );
+
+        let mut cfg = CarnotConfig::new(dir.clone());
+        cfg.modules.sandbox = false;
+        let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+        let faux = Arc::new(FauxProvider::new(vec![ScriptedTurn::text(
+            r#"{"status":"met","feedback":"ok"}"#,
+        )]));
+        let gm = GoalModule::new(
+            &cfg,
+            cas,
+            GoalConfig {
+                criterion: Some("New module added".into()),
+                ..Default::default()
+            },
+        )
+        .with_verifier_provider(Arc::clone(&faux) as Arc<dyn Provider>, "verifier-v1");
+        let action = gm
+            .on_turn_boundary(&make_snap("added"))
+            .await
+            .expect("verify");
+        assert!(matches!(action, BoundaryAction::Continue), "got {action:?}");
+
+        let reqs = faux.recorded_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].max_output_tokens, 8_192);
+        let prompt = reqs[0].messages[0].text_concat();
+        for expected in [
+            "## Untracked files",
+            "fresh_module.rs",
+            "## Git diff --stat HEAD",
+            "tracked.txt",
+        ] {
+            assert!(
+                prompt.contains(expected),
+                "missing `{expected}` in:\n{prompt}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

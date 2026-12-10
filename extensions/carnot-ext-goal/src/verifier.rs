@@ -15,6 +15,13 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 const MAX_CAPTURED_CMD_BYTES: usize = 256 * 1024;
+/// Untracked files listed to the verifier and hashed into the workspace state.
+const MAX_UNTRACKED_FILES: usize = 64;
+const MAX_UNTRACKED_HASH_BYTES: u64 = 1024 * 1024;
+/// Files visited to fingerprint a workspace that is not a git repository.
+const MAX_WALKED_FILES: usize = 512;
+/// Room for the verdict after the verifier's own reasoning, which bills as output tokens.
+const VERIFIER_MAX_OUTPUT_TOKENS: u32 = 8_192;
 
 const VERIFIER_SYSTEM_PROMPT: &str = "\
 You are an independent, strict software verification judge evaluating whether a coding agent has \
@@ -33,13 +40,19 @@ pub(crate) struct CommandCheckResult {
     pub(crate) exit_code: i32,
     pub(crate) timed_out: bool,
     pub(crate) shaped_output: String,
-    pub(crate) output_hash: [u8; 32],
+    /// Digest of the output with volatile tokens (durations, addresses, temp paths) normalized,
+    /// so two runs failing the same way compare equal.
+    pub(crate) failure_hash: [u8; 32],
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct WorkspaceEvidence {
     pub(crate) status_short: String,
+    pub(crate) diff_stat: String,
     pub(crate) diff_excerpt: String,
+    /// Untracked, non-ignored paths (at most 64): `git diff` never shows their content.
+    pub(crate) untracked_files: Vec<String>,
+    /// Digest of the workspace content: status, full diff against `HEAD` and untracked files.
     pub(crate) state_hash: [u8; 32],
 }
 
@@ -140,7 +153,14 @@ pub(crate) async fn run_verify_command(
         status_opt.and_then(|s| s.code()).unwrap_or(-1)
     };
     let passed = !timed_out && exit_code == 0;
-    let output_hash = *blake3::hash(combined.as_bytes()).as_bytes();
+    let failure_hash = {
+        let mut h = blake3::Hasher::new();
+        for line in combined.lines().take(4_096) {
+            h.update(carnot_cas::normalize_volatile_tokens(line).as_bytes());
+            h.update(b"\n");
+        }
+        *h.finalize().as_bytes()
+    };
 
     let shaped_output = if combined.trim().is_empty() {
         if timed_out {
@@ -166,12 +186,74 @@ pub(crate) async fn run_verify_command(
         exit_code,
         timed_out,
         shaped_output,
-        output_hash,
+        failure_hash,
     })
 }
 
-/// Collects host-safe `git status` and bounded `git diff` evidence for the verifier and computes a
-/// deterministic workspace state digest for stagnation detection.
+/// Hashes up to 1 MiB of a regular file (never following a symlink) into `hasher`.
+fn hash_file_bounded(hasher: &mut blake3::Hasher, path: &Path) {
+    use std::io::Read as _;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    hasher.update(&meta.len().to_le_bytes());
+    if let Ok(file) = std::fs::File::open(path) {
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_UNTRACKED_HASH_BYTES)
+            .read_to_end(&mut buf)
+            .is_ok()
+        {
+            hasher.update(&buf);
+        }
+    }
+}
+
+/// Fingerprints a workspace git cannot describe: sizes and modification times of a bounded,
+/// sorted walk, skipping dependency and build directories.
+fn hash_plain_workspace(hasher: &mut blake3::Hasher, root: &Path) {
+    const SKIPPED: [&str; 5] = [".git", ".carnot", "target", "node_modules", ".venv"];
+    let mut pending = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = pending.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = read.filter_map(std::result::Result::ok).collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in entries {
+            let name = entry.file_name();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                if !SKIPPED.iter().any(|s| name.to_str() == Some(s)) {
+                    pending.push(entry.path());
+                }
+            } else if meta.is_file() {
+                visited += 1;
+                if visited > MAX_WALKED_FILES {
+                    return;
+                }
+                hasher.update(entry.path().to_string_lossy().as_bytes());
+                hasher.update(&meta.len().to_le_bytes());
+                if let Ok(since) = meta.modified().and_then(|m| {
+                    m.duration_since(std::time::UNIX_EPOCH)
+                        .map_err(std::io::Error::other)
+                }) {
+                    hasher.update(&since.as_nanos().to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+/// Collects host-safe git evidence for the verifier (`status`, `diff --stat HEAD`, a bounded
+/// `diff HEAD`, untracked files) and a digest of the workspace content for stagnation
+/// detection: two calls return the same `state_hash` only when no file content changed.
 pub(crate) async fn collect_workspace_evidence(
     workspace_root: &Path,
     max_diff_bytes: usize,
@@ -179,42 +261,64 @@ pub(crate) async fn collect_workspace_evidence(
     let root = workspace_root.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let mut hasher = blake3::Hasher::new();
-
-        let status_out = host_safe_git_command(&root)
-            .args(["status", "--short", "--untracked-files=normal"])
-            .output();
-        let status_short = match status_out {
-            Ok(o) if o.status.success() => {
-                hasher.update(&o.stdout);
-                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                clip_utf8(&s, 2_048)
-            }
-            _ => String::new(),
+        let git = |args: &[&str]| {
+            host_safe_git_command(&root)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| o.stdout)
         };
 
-        let diff_out = host_safe_git_command(&root)
-            .args(["diff", "HEAD"])
-            .output()
-            .or_else(|_| host_safe_git_command(&root).args(["diff"]).output());
-        let diff_excerpt = match diff_out {
-            Ok(o) if o.status.success() => {
-                hasher.update(&o.stdout);
-                let s = String::from_utf8_lossy(&o.stdout);
-                clip_utf8(&s, max_diff_bytes)
-            }
-            _ => String::new(),
-        };
+        let status = git(&["status", "--porcelain", "--untracked-files=normal"]);
+        let status_short = status.as_deref().map_or_else(String::new, |out| {
+            hasher.update(out);
+            clip_utf8(String::from_utf8_lossy(out).trim_end(), 2_048)
+        });
+        if status.is_none() {
+            hash_plain_workspace(&mut hasher, &root);
+        }
+
+        let diff = git(&["diff", "HEAD"]).or_else(|| git(&["diff"]));
+        let diff_excerpt = diff.as_deref().map_or_else(String::new, |out| {
+            hasher.update(out);
+            clip_utf8(&String::from_utf8_lossy(out), max_diff_bytes)
+        });
+        let diff_stat = git(&["diff", "--stat", "HEAD"])
+            .or_else(|| git(&["diff", "--stat"]))
+            .map_or_else(String::new, |out| {
+                clip_utf8(String::from_utf8_lossy(&out).trim_end(), 2_048)
+            });
+
+        let untracked_files: Vec<String> = git(&["ls-files", "--others", "--exclude-standard"])
+            .map(|out| {
+                String::from_utf8_lossy(&out)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(MAX_UNTRACKED_FILES)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for rel in &untracked_files {
+            hasher.update(rel.as_bytes());
+            hash_file_bounded(&mut hasher, &root.join(rel));
+        }
 
         WorkspaceEvidence {
             status_short,
+            diff_stat,
             diff_excerpt,
+            untracked_files,
             state_hash: *hasher.finalize().as_bytes(),
         }
     })
     .await
     .unwrap_or_else(|_| WorkspaceEvidence {
         status_short: String::new(),
+        diff_stat: String::new(),
         diff_excerpt: String::new(),
+        untracked_files: Vec::new(),
         state_hash: [0u8; 32],
     })
 }
@@ -267,6 +371,22 @@ pub(crate) async fn run_llm_verifier(
         );
     }
 
+    if !evidence.untracked_files.is_empty() {
+        let _ = writeln!(
+            prompt,
+            "## Untracked files (not in the diff; first {MAX_UNTRACKED_FILES})\n{}\n",
+            evidence.untracked_files.join("\n")
+        );
+    }
+
+    if !evidence.diff_stat.is_empty() {
+        let _ = writeln!(
+            prompt,
+            "## Git diff --stat HEAD\n```text\n{}\n```\n",
+            evidence.diff_stat
+        );
+    }
+
     if !evidence.diff_excerpt.is_empty() {
         let _ = writeln!(
             prompt,
@@ -294,7 +414,7 @@ pub(crate) async fn run_llm_verifier(
         checkpoint_index: None,
         cache_ttl: CacheTtl::Short,
         effort,
-        max_output_tokens: 1_024,
+        max_output_tokens: VERIFIER_MAX_OUTPUT_TOKENS,
         skip_tail_cache_write: true,
         native_web: NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),

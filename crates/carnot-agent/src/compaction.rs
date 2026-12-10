@@ -16,6 +16,7 @@
 //!     gracefully falls back to deterministic compaction without ever losing user requirements or
 //!     breaking `tool_use`/`tool_result` pairing.
 
+use crate::compact_tool::{CompactArgs, CompactEconomics};
 use crate::segment::SegmentTracker;
 use carnot_ai::{Provider, ProviderRequest, StreamEvent};
 use carnot_core::{
@@ -42,6 +43,8 @@ const HANDOFF_PROVENANCE_LINE: &str = "(Non-authoritative assistant summary from
 pub(crate) const EMPTY_REPLY_NUDGE: &str = "Your previous response contained no visible text or tool calls. Please complete the task or provide your concise final answer.";
 pub(crate) const MAX_TOKENS_NUDGE: &str = "Your previous response hit max_tokens and was truncated. Continue from where you left off (split large writes/edits into smaller calls if needed).";
 const SEMANTIC_COMPACTION_TIMEOUT: Duration = Duration::from_secs(90);
+/// `mode=` label of a compaction the model requested through the `Compact` tool.
+pub(crate) const MODEL_COMPACTION_MODE: &str = "model";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompactionMode {
@@ -272,12 +275,10 @@ pub(crate) fn pin_followup(followups: &mut Vec<String>, text: &str) {
     }
 }
 
-/// Chooses the optimal compaction effort:
-/// - On models whose effort parameter preserves the prompt cache (e.g. Claude 5.5 `output_config.effort`,
-///   verified empirically at 99.1% cache hit), cap compaction at `Medium` (`Low` stays `Low`) so
-///   high/max-effort sessions don't burn excessive thinking tokens just to write a handoff.
-/// - On legacy `thinking.budget_tokens` models (or unknown providers), preserve exact `config.effort`
-///   so prompt caches are never invalidated.
+/// Chooses the compaction effort: capped at `Medium` (`Low` stays `Low`) only where the
+/// provider reports that an effort change leaves the prompt cache intact, and the session's own
+/// effort everywhere else. No built-in provider reports it today: on Anthropic a different
+/// `output_config.effort` invalidates the cached messages the handoff call is meant to read.
 pub fn compaction_effort_for_provider(
     session_effort: ReasoningEffort,
     effort_preserves_cache: bool,
@@ -386,36 +387,70 @@ struct EditSnippet {
 
 const EDIT_SNIPPETS_HEADER: &str =
     "Current text around the latest edits (current line numbers; editable directly):\n";
+const KEPT_SNIPPETS_HEADER: &str =
+    "Current text of the files kept across compaction (current line numbers; editable directly):\n";
+const MAX_SNIPPET_FILES: usize = 5;
 
-/// Numbered text around the latest change of up to 5 recently edited files (<= 40 lines and
-/// 1.5 KiB each, 6 KiB total including section and file headers), stopping before any line that
-/// harness-marker neutralization would alter so the shown text always equals the file.
-fn collect_edit_snippets(
+/// Files to re-show and the line each excerpt starts around: the files the model asked to keep
+/// (from their latest change when it edited them, else from the top), or the files it edited
+/// most recently.
+fn snippet_targets(
     tools: &ToolRegistry,
+    workspace_root: &Path,
+    keep_files: &[String],
+) -> Vec<(String, usize)> {
+    let wanted = if keep_files.is_empty() {
+        MAX_SNIPPET_FILES
+    } else {
+        64
+    };
+    let edited = tools
+        .read_tracker
+        .lock()
+        .map(|g| g.edited_files_snapshot(wanted))
+        .unwrap_or_default();
+    if keep_files.is_empty() {
+        return edited
+            .into_iter()
+            .filter_map(|f| Some((f.path.to_str()?.to_string(), f.changed.0)))
+            .collect();
+    }
+    keep_files
+        .iter()
+        .take(MAX_SNIPPET_FILES)
+        .map(|raw| {
+            let resolved =
+                carnot_tools::files::resolve_confined_path(workspace_root, &[], raw).ok();
+            let changed = edited
+                .iter()
+                .find(|f| resolved.as_deref() == Some(f.path.as_path()))
+                .map_or(1, |f| f.changed.0);
+            (raw.clone(), changed)
+        })
+        .collect()
+}
+
+/// Numbered text of up to 5 files around the given lines (<= 40 lines and 1.5 KiB each, 6 KiB
+/// total including `header` and file headers), stopping before any line that harness-marker
+/// neutralization would alter so the shown text always equals the file.
+fn collect_snippets(
+    targets: &[(String, usize)],
+    header: &str,
     workspace_root: &Path,
     deny_patterns: &[String],
 ) -> Vec<EditSnippet> {
-    const MAX_FILES: usize = 5;
     const MAX_LINES: usize = 40;
     const MAX_FILE_BYTES: usize = 1_536;
     const MAX_TOTAL_BYTES: usize = 6_144;
     const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
     const MAX_LINE_CHARS: usize = 240;
 
-    let edited = tools
-        .read_tracker
-        .lock()
-        .map(|g| g.edited_files_snapshot(MAX_FILES))
-        .unwrap_or_default();
     let deny = carnot_sandbox::WorkspaceDenyPolicy::from_patterns_fail_closed(deny_patterns);
     let ws_canon =
         std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-    let mut total = EDIT_SNIPPETS_HEADER.len();
+    let mut total = header.len();
     let mut out = Vec::new();
-    for file in edited {
-        let Some(raw) = file.path.to_str() else {
-            continue;
-        };
+    for (raw, first_changed) in targets.iter().take(MAX_SNIPPET_FILES) {
         let Some((path, content)) = carnot_tools::files::read_confined_utf8_bounded(
             workspace_root,
             &deny,
@@ -436,7 +471,7 @@ fn collect_edit_snippets(
                 .replace('\\', "/")
                 .replace(['\r', '\n'], " "),
         );
-        let first_changed = file.changed.0.clamp(1, all.len());
+        let first_changed = (*first_changed).clamp(1, all.len());
         let start = first_changed.saturating_sub(5).max(1);
         let max_end = (start + MAX_LINES - 1).min(all.len());
         let header_reserve = format!("{display} L{start}-L{max_end}:\n").len();
@@ -817,8 +852,101 @@ pub(crate) async fn execute_compaction(
     // Tier 0: Gather sacred verbatim user objective & follow-up instructions
     let captured_goal = raw_user_goal.lock().await.clone();
     let followups = user_instructions.lock().await.clone();
+    let targets = snippet_targets(tools, &config.workspace_root, &[]);
+    let snippets = collect_snippets(
+        &targets,
+        EDIT_SNIPPETS_HEADER,
+        &config.workspace_root,
+        &config.deny_workspace_paths,
+    );
 
     let mut s = session.lock().await;
+    let source = match semantic_handoff.as_deref() {
+        Some(text) => HandoffSource::Semantic(text),
+        None => HandoffSource::Carried,
+    };
+    let (summary, keep_head) = draft_summary(
+        &s,
+        mode.as_str(),
+        &source,
+        captured_goal,
+        &followups,
+        &git_facts,
+        seg,
+        (EDIT_SNIPPETS_HEADER, &snippets),
+    );
+
+    let last_is_fresh_user_prompt = s
+        .active_messages()
+        .last()
+        .is_some_and(|m| m.role == Role::User && m.has_text() && !m.has_tool_result());
+
+    let (min_tail, max_tail, budget) = match mode {
+        CompactionMode::EmergencyOverflow => {
+            (2, 4, config.compaction_tail_budget_tokens.min(8_000))
+        }
+        CompactionMode::Soft | CompactionMode::Manual => {
+            if used_semantic_llm {
+                // Semantic LLM just synthesized the full conversation including the latest tool
+                // outputs. Keep small recent turns up to `budget`, and always keep an active
+                // fresh user prompt (`min_tail = 1`), without dragging giant already-summarized
+                // tool blobs past compaction.
+                let min_t = usize::from(last_is_fresh_user_prompt);
+                (min_t, 6, config.compaction_tail_budget_tokens)
+            } else {
+                (2, 6, config.compaction_tail_budget_tokens)
+            }
+        }
+    };
+
+    let (tokens_before, tokens_after) =
+        s.apply_compaction_budgeted(summary, keep_head, budget, min_tail, max_tail)?;
+    finish_compaction(
+        s,
+        config,
+        tools,
+        metrics,
+        events,
+        &snippets,
+        mode.as_str(),
+        (tokens_before, tokens_after),
+        used_semantic_llm,
+    )
+    .await;
+
+    Ok((tokens_before, tokens_after, used_semantic_llm))
+}
+
+/// Where the `[carnot:task-handoff]` section of a compaction summary comes from. Every variant
+/// is text a model wrote: it is neutralized and framed as non-authoritative.
+enum HandoffSource<'a> {
+    /// Handoff returned by the summarization call.
+    Semantic(&'a str),
+    /// Handoff and next step the model passed to `Compact`.
+    Model {
+        handoff: &'a str,
+        next_step: &'a str,
+    },
+    /// No fresh handoff: carry the previous summary's one and the latest assistant note.
+    Carried,
+}
+
+/// Assembles the compacted-state message from the Tier-0 anchors, the handoff and the verified
+/// workspace footer. Returns it with the number of leading messages to keep verbatim.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one explicit input per summary section"
+)]
+fn draft_summary(
+    s: &SessionStore,
+    mode_label: &str,
+    source: &HandoffSource<'_>,
+    captured_goal: Option<String>,
+    followups: &[String],
+    git_facts: &WorkspaceGitFacts,
+    seg: &SegmentTracker,
+    (snippets_header, snippets): (&str, &[EditSnippet]),
+) -> (String, usize) {
     let (hydrated_goal, _) = hydrate_anchors_from_session(s.active_messages());
     let orig_goal = captured_goal
         .or_else(|| hydrated_goal.clone())
@@ -827,40 +955,13 @@ pub(crate) async fn execute_compaction(
     // The kept turn-1 message already holds the objective verbatim; anchoring it again would
     // duplicate up to 24K chars in every compacted context.
     let goal_in_head = keep_head == 1 && hydrated_goal.as_deref() == Some(orig_goal.as_str());
-    let last_assistant_note = s
-        .active_messages()
-        .iter()
-        .rev()
-        .find(|m| m.role == Role::Assistant && m.has_text())
-        .map(|m| clip_anchor_text(&m.text_concat(), 1_600));
-    // When semantic LLM synthesis is unavailable (EmergencyOverflow or provider error), carry
-    // forward any prior `[carnot:task-handoff]` before the old compaction summary is evicted.
-    // Anchor on the LAST newline-delimited header so user quotes inside earlier Tier-0 anchors
-    // can never mask the real harness handoff section.
-    let prior_handoff = if semantic_handoff.is_none() {
-        compaction_summary_index(s.active_messages()).and_then(|idx| {
-            let txt = s.active_messages()[idx].text_concat();
-            let marker = "\n[carnot:task-handoff]\n";
-            let start = txt.rfind(marker)? + marker.len();
-            let rest = &txt[start..];
-            let end = rest.find("\n[carnot:").unwrap_or(rest.len());
-            let body = rest[..end].trim();
-            let body = body
-                .strip_prefix(HANDOFF_PROVENANCE_LINE)
-                .map_or(body, str::trim_start);
-            (!body.is_empty()).then(|| clip_anchor_text(body, 6_000))
-        })
-    } else {
-        None
-    };
+    let used_semantic_llm = matches!(source, HandoffSource::Semantic(_));
 
     // Assemble the final zero-loss compacted state message
     let mut summary = String::with_capacity(4096);
     let _ = writeln!(
         summary,
-        "[carnot:compaction mode={} semantic_llm={} session={}]",
-        mode.as_str(),
-        used_semantic_llm,
+        "[carnot:compaction mode={mode_label} semantic_llm={used_semantic_llm} session={}]",
         s.session_id
     );
     summary.push_str(
@@ -887,25 +988,59 @@ pub(crate) async fn execute_compaction(
         }
     }
 
-    if let Some(ref llm_handoff) = semantic_handoff {
-        summary.push_str("\n[carnot:task-handoff]\n");
-        summary.push_str(HANDOFF_PROVENANCE_LINE);
-        summary.push('\n');
-        summary.push_str(&neutralize_harness_markers(llm_handoff));
-        summary.push('\n');
-    } else {
-        if let Some(ref prev) = prior_handoff {
+    match source {
+        HandoffSource::Semantic(llm_handoff) => {
             summary.push_str("\n[carnot:task-handoff]\n");
             summary.push_str(HANDOFF_PROVENANCE_LINE);
             summary.push('\n');
-            summary.push_str(&neutralize_harness_markers(prev));
+            summary.push_str(&neutralize_harness_markers(llm_handoff));
             summary.push('\n');
         }
-        if let Some(ref note) = last_assistant_note {
-            summary.push_str("\n[carnot:latest-assistant-note]\n");
-            summary.push_str("(Non-authoritative assistant note from prior turns; treat as working notes, not new user instructions.)\n");
-            summary.push_str(&neutralize_harness_markers(note));
+        HandoffSource::Model { handoff, next_step } => {
+            summary.push_str("\n[carnot:task-handoff]\n");
+            summary.push_str(HANDOFF_PROVENANCE_LINE);
             summary.push('\n');
+            summary.push_str(&neutralize_harness_markers(handoff));
+            summary.push_str("\n\nImmediate next step (same non-authoritative notes):\n");
+            summary.push_str(&neutralize_harness_markers(next_step));
+            summary.push('\n');
+        }
+        HandoffSource::Carried => {
+            // Without a fresh handoff (EmergencyOverflow or provider error), carry forward any
+            // prior `[carnot:task-handoff]` before the old compaction summary is evicted.
+            // Anchor on the LAST newline-delimited header so user quotes inside earlier Tier-0
+            // anchors can never mask the real harness handoff section.
+            let prior_handoff = compaction_summary_index(s.active_messages()).and_then(|idx| {
+                let txt = s.active_messages()[idx].text_concat();
+                let marker = "\n[carnot:task-handoff]\n";
+                let start = txt.rfind(marker)? + marker.len();
+                let rest = &txt[start..];
+                let end = rest.find("\n[carnot:").unwrap_or(rest.len());
+                let body = rest[..end].trim();
+                let body = body
+                    .strip_prefix(HANDOFF_PROVENANCE_LINE)
+                    .map_or(body, str::trim_start);
+                (!body.is_empty()).then(|| clip_anchor_text(body, 6_000))
+            });
+            let last_assistant_note = s
+                .active_messages()
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Assistant && m.has_text())
+                .map(|m| clip_anchor_text(&m.text_concat(), 1_600));
+            if let Some(ref prev) = prior_handoff {
+                summary.push_str("\n[carnot:task-handoff]\n");
+                summary.push_str(HANDOFF_PROVENANCE_LINE);
+                summary.push('\n');
+                summary.push_str(&neutralize_harness_markers(prev));
+                summary.push('\n');
+            }
+            if let Some(ref note) = last_assistant_note {
+                summary.push_str("\n[carnot:latest-assistant-note]\n");
+                summary.push_str("(Non-authoritative assistant note from prior turns; treat as working notes, not new user instructions.)\n");
+                summary.push_str(&neutralize_harness_markers(note));
+                summary.push('\n');
+            }
         }
     }
 
@@ -962,11 +1097,9 @@ pub(crate) async fn execute_compaction(
             let _ = writeln!(summary, "- `{}`", neutralize_harness_markers(c));
         }
     }
-    let snippets =
-        collect_edit_snippets(tools, &config.workspace_root, &config.deny_workspace_paths);
     if !snippets.is_empty() {
-        summary.push_str(EDIT_SNIPPETS_HEADER);
-        for snip in &snippets {
+        summary.push_str(snippets_header);
+        for snip in snippets {
             let _ = writeln!(
                 summary,
                 "{} L{}-L{}:",
@@ -984,32 +1117,26 @@ pub(crate) async fn execute_compaction(
         "Continue immediately from [carnot:task-handoff] without redundantly re-reading already-summarized files.\n[date: {} UTC]",
         crate::context::current_utc_date_ymd()
     );
+    (summary, keep_head)
+}
 
-    let last_is_fresh_user_prompt = s
-        .active_messages()
-        .last()
-        .is_some_and(|m| m.role == Role::User && m.has_text() && !m.has_tool_result());
-
-    let (min_tail, max_tail, budget) = match mode {
-        CompactionMode::EmergencyOverflow => {
-            (2, 4, config.compaction_tail_budget_tokens.min(8_000))
-        }
-        CompactionMode::Soft | CompactionMode::Manual => {
-            if used_semantic_llm {
-                // Semantic LLM just synthesized the full conversation including the latest tool
-                // outputs. Keep small recent turns up to `budget`, and always keep an active
-                // fresh user prompt (`min_tail = 1`), without dragging giant already-summarized
-                // tool blobs past compaction.
-                let min_t = usize::from(last_is_fresh_user_prompt);
-                (min_t, 6, config.compaction_tail_budget_tokens)
-            } else {
-                (2, 6, config.compaction_tail_budget_tokens)
-            }
-        }
-    };
-
-    let (tokens_before, tokens_after) =
-        s.apply_compaction_budgeted(summary, keep_head, budget, min_tail, max_tail)?;
+/// Shared epilogue of an applied compaction: re-seeds the read tracker with what survives and
+/// with the snippets shown in the footer, then records the metrics and the event.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows disjoint Agent fields, like `execute_compaction`"
+)]
+async fn finish_compaction(
+    s: tokio::sync::MutexGuard<'_, SessionStore>,
+    config: &CarnotConfig,
+    tools: &ToolRegistry,
+    metrics: &Mutex<SessionMetrics>,
+    events: &crate::EventLog,
+    snippets: &[EditSnippet],
+    mode_label: &str,
+    (tokens_before, tokens_after): (u64, u64),
+    used_semantic_llm: bool,
+) {
     // Content outside the kept tail left the context: keep only `disk_hash`es, then re-seed the
     // surviving `Read` results and the snippets shown in the footer.
     tools.forget_read_views();
@@ -1020,7 +1147,7 @@ pub(crate) async fn execute_compaction(
     );
     drop(s);
     if let Ok(mut tracker) = tools.read_tracker.lock() {
-        for snip in &snippets {
+        for snip in snippets {
             let lines: Vec<(usize, &str)> = snip
                 .lines
                 .iter()
@@ -1037,13 +1164,143 @@ pub(crate) async fn execute_compaction(
     }
 
     events.push(AgentEvent::CompactionApplied {
-        mode: mode.as_str().to_string(),
+        mode: mode_label.to_string(),
         tokens_before,
         tokens_after,
         semantic_llm: used_semantic_llm,
     });
+}
 
-    Ok((tokens_before, tokens_after, used_semantic_llm))
+/// Outcome of a `Compact` tool call.
+#[derive(Debug)]
+pub(crate) enum ModelCompaction {
+    /// Nothing changed; the message says why, with the figures behind the decision.
+    Refused(String),
+    Applied {
+        tokens_before: u64,
+        tokens_after: u64,
+        snippet_files: usize,
+    },
+}
+
+/// Runs a model-requested compaction: the model's own handoff replaces the summarization call,
+/// and no message is kept after the summary, so no thinking block is ever replayed against a
+/// rewritten prefix. Refused while the cache rewrite would cost more than the tokens it saves.
+///
+/// `pair_result` builds the `tool_result` journaled for the `Compact` call before the fold, so
+/// the session log never holds an unanswered `tool_use`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows disjoint Agent fields, like `execute_compaction`"
+)]
+pub(crate) async fn execute_model_compaction(
+    args: &CompactArgs,
+    config: &CarnotConfig,
+    tools: &Arc<ToolRegistry>,
+    modules: &[Arc<dyn Module>],
+    session: &Mutex<SessionStore>,
+    metrics: &Mutex<SessionMetrics>,
+    events: &crate::EventLog,
+    raw_user_goal: &Mutex<Option<String>>,
+    user_instructions: &Mutex<Vec<String>>,
+    seg: &SegmentTracker,
+    pair_result: impl FnOnce(&str) -> Message,
+) -> Result<ModelCompaction> {
+    let (pre_tokens, pre_msg_count) = {
+        let s = session.lock().await;
+        (s.effective_context_tokens(), s.active_messages().len())
+    };
+    let hook_ctx = CompactionHookContext {
+        mode: MODEL_COMPACTION_MODE.to_string(),
+        tokens_before: pre_tokens,
+        message_count: pre_msg_count,
+        custom_focus: None,
+    };
+    for m in modules {
+        if let Ok(CompactionHookAction::Cancel { reason }) = m.before_compact(&hook_ctx).await {
+            return Ok(ModelCompaction::Refused(format!(
+                "Compact refused by module `{}`: {reason}",
+                m.name()
+            )));
+        }
+    }
+
+    let git_facts = collect_git_facts(config.workspace_root.clone()).await;
+    let captured_goal = raw_user_goal.lock().await.clone();
+    let followups = user_instructions.lock().await.clone();
+    let header = if args.keep_files.is_empty() {
+        EDIT_SNIPPETS_HEADER
+    } else {
+        KEPT_SNIPPETS_HEADER
+    };
+    let targets = snippet_targets(tools, &config.workspace_root, &args.keep_files);
+    let snippets = collect_snippets(
+        &targets,
+        header,
+        &config.workspace_root,
+        &config.deny_workspace_paths,
+    );
+
+    let mut s = session.lock().await;
+    let source = HandoffSource::Model {
+        handoff: &args.handoff,
+        next_step: &args.next_step,
+    };
+    let (summary, keep_head) = draft_summary(
+        &s,
+        MODEL_COMPACTION_MODE,
+        &source,
+        captured_goal,
+        &followups,
+        &git_facts,
+        seg,
+        (header, &snippets),
+    );
+
+    let proj = s.project_context();
+    let folded_raw: u64 = proj
+        .messages
+        .iter()
+        .skip(keep_head)
+        .map(|m| m.estimated_tokens())
+        .sum();
+    let post_raw = proj
+        .estimated_tokens()
+        .saturating_sub(folded_raw)
+        .saturating_add(Message::user_text(summary.as_str()).estimated_tokens());
+    let economics = CompactEconomics {
+        current_ctx: s.effective_context_tokens(),
+        estimated_post_ctx: (post_raw as f64 * s.token_calibration_factor()).round() as u64,
+        context_window: config.context_window,
+        write_read_ratio: crate::compact_tool::write_read_ratio(&config.model, config.cache_ttl),
+    };
+    if let Some(refusal) = economics.refusal(args.force) {
+        return Ok(ModelCompaction::Refused(refusal));
+    }
+
+    s.push_message(pair_result(&format!(
+        "Compact accepted: folding {} context tokens into about {} (no summarization call).",
+        economics.current_ctx, economics.estimated_post_ctx
+    )))?;
+    let (_, tokens_after) = s.apply_compaction_budgeted(summary, keep_head, 0, 0, 0)?;
+    let tokens_before = economics.current_ctx;
+    finish_compaction(
+        s,
+        config,
+        tools,
+        metrics,
+        events,
+        &snippets,
+        MODEL_COMPACTION_MODE,
+        (tokens_before, tokens_after),
+        false,
+    )
+    .await;
+    Ok(ModelCompaction::Applied {
+        tokens_before,
+        tokens_after,
+        snippet_files: snippets.len(),
+    })
 }
 
 #[cfg(test)]

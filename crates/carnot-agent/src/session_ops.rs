@@ -2,10 +2,7 @@
 //! manual compaction, and gated tool invocation helpers on [`Agent`].
 
 use crate::compaction::{CompactionMode, execute_compaction, hydrate_anchors_from_session};
-use crate::context::{
-    clip_utf8_preview, current_utc_date_ymd, estimate_context_breakdown, last_date_tag_in_messages,
-};
-use crate::segment::SegmentTracker;
+use crate::context::{clip_utf8_preview, estimate_context_breakdown, last_date_tag_in_messages};
 use crate::{Agent, EventLog, EventStream, ForkSnapshot, add_cost_micros, tool_search};
 use carnot_ai::Provider;
 use carnot_core::{
@@ -129,7 +126,13 @@ impl Agent {
         *self.user_instructions.lock().await = hydrated_followups;
         *self.last_prefix_state.lock().await = None;
         *self.last_prompt_context_tokens.lock().await = None;
-        *self.active_segment.lock().await = SegmentTracker::default();
+        {
+            let mut seg = self.active_segment.lock().await;
+            seg.reset_for_session();
+            if has_msgs {
+                seg.sensors.mark_resumed();
+            }
+        }
         *self.last_emitted_date.lock().await = loaded_date;
         Ok(sid)
     }
@@ -397,6 +400,16 @@ impl Agent {
                 .await;
         }
         {
+            let mut batch = [carnot_ext::ToolBatchItem {
+                tool_name,
+                input: &effective_input,
+                output: &mut out,
+            }];
+            for m in &self.modules {
+                let _ = m.after_tool_batch(&mut batch).await;
+            }
+        }
+        {
             let mut seg = self.active_segment.lock().await;
             self.record_segment_facts(tool_name, &effective_input, &out, &mut seg)
                 .await;
@@ -545,8 +558,14 @@ impl Agent {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         let last_activity = self.session.lock().await.last_activity_unix_ms();
+        // A cache refresh sent during the gap restarted the rolling tail like a request would.
+        let last_refresh = Some(
+            self.keep_warm_last_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .filter(|&ms| ms > 0);
         let mut rt = self.runtime.lock().await;
-        let previous = rt.last_request_start_ms.or(last_activity);
+        let previous = rt.last_request_start_ms.or(last_activity).max(last_refresh);
         rt.last_request_start_ms = Some(now_ms);
         if rt.cache_ttl == CacheTtl::Hybrid
             && previous.is_some_and(|last| {
@@ -699,10 +718,8 @@ impl Agent {
         )
         .await;
         if res.is_ok() {
-            *self.last_prefix_state.lock().await = None;
-            *self.last_prompt_context_tokens.lock().await = None;
-            *self.active_segment.lock().await = SegmentTracker::default();
-            *self.last_emitted_date.lock().await = Some(current_utc_date_ymd());
+            self.note_history_rewritten().await;
+            self.active_segment.lock().await.reset();
         }
         res
     }

@@ -82,6 +82,19 @@ impl Provider for ResilientProvider {
         )
     }
 
+    /// One attempt on the primary provider: a refresh that fails is not worth a retry storm,
+    /// and a fallback provider holds no cache entry for this conversation.
+    fn keep_warm(
+        &self,
+        request: &ProviderRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Option<carnot_core::Usage>>> {
+        match self.providers.first() {
+            Some(p) => p.keep_warm(request, cancel),
+            None => Box::pin(async { Ok(None) }),
+        }
+    }
+
     fn stream(
         &self,
         request: ProviderRequest,

@@ -19,7 +19,7 @@ use crate::compat::{
 use crate::registry::ApiAdapter;
 use crate::{BoxFuture, Provider, ProviderRequest, StreamEvent};
 use carnot_core::{
-    CarnotError, ContentBlock, ContentOrigin, Message, ProviderWebCapabilities, Result, Role,
+    CarnotError, ContentBlock, ContentOrigin, Message, ProviderWebCapabilities, Result, Role, Usage,
 };
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -33,6 +33,7 @@ const API_ID: &str = "anthropic-messages";
 const MAX_TRACKED_SESSIONS: usize = 1_024;
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const HTTP_HEADERS_TIMEOUT: Duration = Duration::from_secs(300);
+const KEEP_WARM_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Optional wire-framing hook allowing external `anthropic-messages`-based provider extensions
 /// to customize HTTP headers, beta flags, system blocks, and tool-name casing without duplicating
@@ -212,6 +213,71 @@ impl AnthropicProvider {
             .unwrap_or(false)
     }
 
+    /// Version, hook and beta headers of a Messages request. Betas can change how the prompt is
+    /// rendered, so a cache refresh sends the same set as the request it refreshes.
+    fn request_headers(&self, request: &ProviderRequest) -> Vec<(String, String)> {
+        let mut extra_headers: Vec<(String, String)> = Vec::new();
+        let has_header = |name: &str| {
+            self.spec
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(name))
+        };
+        if !has_header("anthropic-version") {
+            extra_headers.push(("anthropic-version".into(), "2023-06-01".into()));
+        }
+        if let Some(hook) = self.wire_hook() {
+            for (name, value) in hook.extra_headers() {
+                if !has_header(&name) {
+                    extra_headers.push((name, value));
+                }
+            }
+        }
+        // Data-driven betas (empty by default so gateways/Bedrock/Vertex never 400!)
+        let mut betas = self.spec.betas.clone();
+        if let Some(hook) = self.wire_hook() {
+            for beta in hook.extra_betas() {
+                if !betas.iter().any(|b| b == &beta) {
+                    betas.push(beta);
+                }
+            }
+        }
+        let compat = self.spec.effective_compat(&request.model);
+        if request.native_web.fetch
+            && compat.supports_native_web_fetch.unwrap_or(false)
+            && let Some(ref wf_beta) = compat.native_web_fetch_beta
+            && !betas.iter().any(|b| b == wf_beta)
+        {
+            betas.push(wf_beta.clone());
+        }
+        if self.cache_diagnosis
+            && let Some(ref diag_beta) = self.spec.cache_diagnosis_beta
+            && !betas.iter().any(|b| b == diag_beta)
+        {
+            betas.push(diag_beta.clone());
+        }
+        if !betas.is_empty() {
+            extra_headers.push(("anthropic-beta".into(), betas.join(",")));
+        }
+        extra_headers
+    }
+
+    /// Body of a cache refresh: the request as `stream` would send it, asking for no output.
+    /// `None` on extended-thinking models, where the API rejects a zero-token budget and a
+    /// full thinking pass would cost more than the cache entry it keeps.
+    fn keep_warm_body(&self, request: &ProviderRequest) -> Option<Value> {
+        let mut body = self.build_body(request);
+        if body.pointer("/thinking/type").and_then(Value::as_str) == Some("enabled") {
+            return None;
+        }
+        let obj = body.as_object_mut()?;
+        obj.insert("stream".into(), Value::Bool(false));
+        obj.insert("max_tokens".into(), Value::from(0));
+        // The diagnosis id would compare this refresh against the reply it follows.
+        obj.remove("diagnostics");
+        Some(body)
+    }
+
     fn thinking_mode<'a>(&'a self, model: &str) -> Option<&'a str> {
         let entry = self.spec.model_entry(model)?;
         if let Some(ref mode) = entry.thinking_mode {
@@ -241,8 +307,12 @@ impl Provider for AnthropicProvider {
         }
     }
 
-    fn effort_preserves_cache(&self, model: &str) -> bool {
-        self.supports_effort(model) && self.thinking_mode(model) != Some("budget")
+    /// Always `false`: the top-level `output_config.effort` value is rendered into the prompt,
+    /// so changing it between two requests of a session invalidates the cached message blocks
+    /// (Anthropic prompt-caching invalidation table; arXiv:2612.11850). Vary effort across
+    /// sessions (a fresh subagent per role) instead of across turns.
+    fn effort_preserves_cache(&self, _model: &str) -> bool {
+        false
     }
 
     fn max_output_affects_cache(&self, model: &str) -> bool {
@@ -257,6 +327,77 @@ impl Provider for AnthropicProvider {
         true
     }
 
+    /// Sends the request again with `max_tokens: 0`: the API reads the prompt, restarts the
+    /// lifetime of every cache entry it hits, bills the read and returns no content.
+    fn keep_warm(
+        &self,
+        request: &ProviderRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Option<Usage>>> {
+        let Some(body) = self.keep_warm_body(request) else {
+            return Box::pin(async { Ok(None) });
+        };
+        let extra_headers = self.request_headers(request);
+        let pricing = self.spec.effective_pricing(&request.model);
+        let default_ttl = request.cache_ttl;
+        Box::pin(async move {
+            let raw_url = messages_url(&self.spec.base_url);
+            let exchange = async {
+                let resp = crate::send_authorized_json_post(
+                    &self.client,
+                    &self.spec,
+                    &raw_url,
+                    &extra_headers,
+                    &body,
+                    KEEP_WARM_TIMEOUT,
+                )
+                .await?;
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    return Err(CarnotError::Provider {
+                        provider: self.spec.provider_id.clone(),
+                        message: format!("cache keep-warm HTTP {status}: {text}"),
+                        retryable: is_retryable_status(status.as_u16()),
+                        retry_after_ms: None,
+                    });
+                }
+                let parsed: Value =
+                    serde_json::from_str(&text).map_err(|e| CarnotError::Provider {
+                        provider: self.spec.provider_id.clone(),
+                        message: format!("cache keep-warm returned invalid JSON: {e}"),
+                        retryable: false,
+                        retry_after_ms: None,
+                    })?;
+                let mut usage = Usage::default();
+                if let Some(u) = parsed.get("usage") {
+                    stream::add_prompt_usage(&mut usage, u, default_ttl);
+                    usage.output_tokens =
+                        u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                }
+                usage.compute_cost(pricing);
+                Ok(Some(usage))
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(CarnotError::Cancelled),
+                res = tokio::time::timeout(KEEP_WARM_TIMEOUT, exchange) => {
+                    res.unwrap_or_else(|_| {
+                        Err(CarnotError::Provider {
+                            provider: self.spec.provider_id.clone(),
+                            message: format!(
+                                "cache keep-warm timed out ({}s)",
+                                KEEP_WARM_TIMEOUT.as_secs()
+                            ),
+                            retryable: true,
+                            retry_after_ms: None,
+                        })
+                    })
+                }
+            }
+        })
+    }
+
     fn stream(
         &self,
         request: ProviderRequest,
@@ -265,49 +406,7 @@ impl Provider for AnthropicProvider {
         Box::pin(async move {
             let raw_url = messages_url(&self.spec.base_url);
             let body = self.build_body(&request);
-            let mut extra_headers: Vec<(String, String)> = Vec::new();
-            let has_header = |name: &str| {
-                self.spec
-                    .headers
-                    .keys()
-                    .any(|k| k.eq_ignore_ascii_case(name))
-            };
-            if !has_header("anthropic-version") {
-                extra_headers.push(("anthropic-version".into(), "2023-06-01".into()));
-            }
-            if let Some(hook) = self.wire_hook() {
-                for (name, value) in hook.extra_headers() {
-                    if !has_header(&name) {
-                        extra_headers.push((name, value));
-                    }
-                }
-            }
-            // Data-driven betas (empty by default so gateways/Bedrock/Vertex never 400!)
-            let mut betas = self.spec.betas.clone();
-            if let Some(hook) = self.wire_hook() {
-                for beta in hook.extra_betas() {
-                    if !betas.iter().any(|b| b == &beta) {
-                        betas.push(beta);
-                    }
-                }
-            }
-            let compat = self.spec.effective_compat(&request.model);
-            if request.native_web.fetch
-                && compat.supports_native_web_fetch.unwrap_or(false)
-                && let Some(ref wf_beta) = compat.native_web_fetch_beta
-                && !betas.iter().any(|b| b == wf_beta)
-            {
-                betas.push(wf_beta.clone());
-            }
-            if self.cache_diagnosis
-                && let Some(ref diag_beta) = self.spec.cache_diagnosis_beta
-                && !betas.iter().any(|b| b == diag_beta)
-            {
-                betas.push(diag_beta.clone());
-            }
-            if !betas.is_empty() {
-                extra_headers.push(("anthropic-beta".into(), betas.join(",")));
-            }
+            let extra_headers = self.request_headers(&request);
 
             let resp = crate::send_authorized_json_post(
                 &self.client,

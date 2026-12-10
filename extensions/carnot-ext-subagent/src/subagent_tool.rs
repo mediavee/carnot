@@ -15,6 +15,7 @@ use carnot_core::{
 };
 use carnot_ext::{
     Module,
+    microskills::ExecMicroSkillsModule,
     warm_fork::{IsolatedForkWorktree, LandOutcome},
 };
 use carnot_tools::{BoxFuture, Tool, ToolRegistry};
@@ -59,6 +60,48 @@ fn parse_effort(s: &str) -> Option<ReasoningEffort> {
         "max" => Some(ReasoningEffort::Max),
         _ => None,
     }
+}
+
+/// Effort a fresh worker starts at when its spawn names a role and no `effort`: read-heavy
+/// roles need less reasoning than the parent, and a fresh worker has no cached prefix an effort
+/// change could invalidate. `None` inherits the parent's effort.
+pub(crate) fn role_default_effort(role: &str) -> Option<ReasoningEffort> {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "explore" | "research" => Some(ReasoningEffort::Low),
+        "review" => Some(ReasoningEffort::Medium),
+        _ => None,
+    }
+}
+
+/// Why a `fork: true` spawn cannot reuse the parent's cached conversation, if it cannot: the
+/// cache is keyed on the provider, the model and the effort rendered into the prompt.
+pub(crate) fn fork_prefix_mismatch(
+    parent: (&str, &str, ReasoningEffort),
+    child: (&str, &str, ReasoningEffort),
+    effort_preserves_cache: bool,
+) -> Option<String> {
+    let (parent_provider, parent_model, parent_effort) = parent;
+    let (child_provider, child_model, child_effort) = child;
+    let mut diffs = Vec::new();
+    if !child_provider.eq_ignore_ascii_case(parent_provider) {
+        diffs.push(format!(
+            "provider `{child_provider}` (parent: `{parent_provider}`)"
+        ));
+    }
+    if child_model != parent_model {
+        diffs.push(format!("model `{child_model}` (parent: `{parent_model}`)"));
+    }
+    if child_effort != parent_effort && !effort_preserves_cache {
+        diffs.push(format!(
+            "effort `{child_effort:?}` (parent: `{parent_effort:?}`)"
+        ));
+    }
+    (!diffs.is_empty()).then(|| {
+        format!(
+            "`fork: true` workers must match the parent's prefix parameters (provider, model, effort), got {}: the inherited conversation would be rewritten to the cache from scratch. Drop `fork` to start a fresh worker with these settings, or drop the override.",
+            diffs.join(", ")
+        )
+    })
 }
 
 pub(crate) fn sanitize_worker_name(raw: &str) -> Option<String> {
@@ -185,8 +228,17 @@ impl SubagentTool {
         let parent_model = child_cfg.model.clone();
         let parent_effort = child_cfg.effort;
 
-        if let Some(eff_str) = input.get("effort").and_then(Value::as_str)
-            && let Some(eff) = parse_effort(eff_str)
+        if let Some(eff) = input
+            .get("effort")
+            .and_then(Value::as_str)
+            .and_then(parse_effort)
+        {
+            child_cfg.effort = eff;
+        } else if !fork
+            && let Some(eff) = input
+                .get("role")
+                .and_then(Value::as_str)
+                .and_then(role_default_effort)
         {
             child_cfg.effort = eff;
         }
@@ -266,34 +318,18 @@ impl SubagentTool {
             (live_provider, live_provider_id)
         };
 
-        // A fork only pays off when it reuses the parent's cached prefix; another model, provider,
-        // or a cache-busting effort would rewrite the whole inherited conversation cold.
-        if fork {
-            let reason = if !resolved_provider_id.eq_ignore_ascii_case(&parent_provider_id)
-                || child_cfg.model != parent_model
-            {
-                Some(format!(
-                    "`fork: true` must keep the parent's model `{parent_model}` (requested `{}` on `{resolved_provider_id}`)",
-                    child_cfg.model
-                ))
-            } else if child_cfg.effort != parent_effort
-                && !resolved_provider.effort_preserves_cache(&child_cfg.model)
-            {
-                Some(format!(
-                    "`fork: true` must keep the parent's effort `{parent_effort:?}` on `{}`, where effort changes the cached prefix",
-                    child_cfg.model
-                ))
-            } else {
-                None
-            };
-            if let Some(reason) = reason {
-                return Err(CarnotError::Tool {
-                    tool: "Subagent".into(),
-                    message: format!(
-                        "{reason}: its cached conversation would be rewritten from scratch. Drop `fork` to start a fresh worker instead."
-                    ),
-                });
-            }
+        // A fork only pays off when it reuses the parent's cached prefix.
+        if fork
+            && let Some(reason) = fork_prefix_mismatch(
+                (&parent_provider_id, &parent_model, parent_effort),
+                (&resolved_provider_id, &child_cfg.model, child_cfg.effort),
+                resolved_provider.effort_preserves_cache(&child_cfg.model),
+            )
+        {
+            return Err(CarnotError::Tool {
+                tool: "Subagent".into(),
+                message: reason,
+            });
         }
 
         Ok(ChildRuntimePlan {
@@ -331,6 +367,17 @@ impl SubagentTool {
             Arc::clone(&self.parent_agent),
         );
         let mut child_modules: Vec<Arc<dyn Module>> = vec![Arc::new(child_sub_mod)];
+        // A fresh worker starts from an empty conversation: give it the workspace facts and
+        // project instructions a fork inherits from the parent's first message.
+        if !plan.fork
+            && plan.config.modules.exec_microskills
+            && !self
+                .extra_modules
+                .iter()
+                .any(|m| m.name() == "exec_microskills")
+        {
+            child_modules.push(Arc::new(ExecMicroSkillsModule::new()));
+        }
         child_modules.extend(self.extra_modules.iter().cloned());
 
         let child = if plan.fork
@@ -355,6 +402,9 @@ impl SubagentTool {
             }
             known.insert("ToolSearch".to_string());
             known.insert("CallDeferredTool".to_string());
+            if fork_cfg.modules.compaction {
+                known.insert(carnot_agent::COMPACT_TOOL_NAME.to_string());
+            }
 
             for spec in snap.tool_specs {
                 if !known.contains(&spec.name) {
@@ -470,7 +520,7 @@ impl Tool for SubagentTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "Subagent".into(),
-            description: "Spawn and manage child agents (sync or `background`, `fork`, cross-provider `provider`/`model`/`effort`, `keep_alive`, `isolated_worktree` + `land`, `list`, `wait`, `kill`). Use `SendMessage` to talk to named workers.".into(),
+            description: "Spawn and manage child agents (sync or `background`, `fork`, `role`, cross-provider `provider`/`model`/`effort`, `keep_alive`, `isolated_worktree` + `land`, `list`, `wait`, `kill`). Use `SendMessage` to talk to named workers.".into(),
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -480,7 +530,8 @@ impl Tool for SubagentTool {
                     "provider": { "type": "string" },
                     "model": { "type": "string" },
                     "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
-                    "fork": { "type": "boolean", "description": "Inherit parent conversation" },
+                    "role": { "type": "string", "enum": ["explore", "research", "review", "implement"], "description": "Sets a fresh worker's default effort (explore/research low, review medium)" },
+                    "fork": { "type": "boolean", "description": "Inherit parent conversation; provider, model and effort must match the parent" },
                     "keep_alive": { "type": "boolean", "description": "Keep worker & worktree alive for follow-ups" },
                     "max_turns": { "type": "integer", "description": "Default 40, max 200" },
                     "isolated_worktree": { "type": "boolean", "description": "Run in isolated git worktree" },

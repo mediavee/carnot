@@ -113,21 +113,18 @@ pub(crate) fn list_rpc_models(
     reg: &ProviderRegistry,
     include_unconfigured: bool,
 ) -> Vec<RpcModelInfo> {
-    let cat = reg.catalog();
     reg.available_models(!include_unconfigured)
         .into_iter()
         .map(|m| {
-            let entry = cat.find_model(&m.id);
-            let supports_effort = entry.and_then(|e| e.supports_effort).unwrap_or(false);
-            let thinking_mode = entry.and_then(|e| e.thinking_mode.as_deref());
-            let effort_preserves_cache = supports_effort && thinking_mode != Some("budget");
             RpcModelInfo {
                 provider: m.provider,
                 id: m.id.clone(),
                 label: Some(m.label),
                 context_window: reg.context_window_for_model(&m.id),
                 max_output_tokens: reg.max_output_tokens_for_model(&m.id),
-                effort_preserves_cache,
+                // No adapter keeps its prompt cache across an effort change: the value is
+                // part of the cached request on every provider that exposes it.
+                effort_preserves_cache: false,
             }
         })
         .collect()

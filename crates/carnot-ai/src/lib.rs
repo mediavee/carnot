@@ -188,6 +188,17 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
         request: ProviderRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<mpsc::Receiver<StreamEvent>>>;
+
+    /// Re-sends `request` so the provider restarts the lifetime of the cache entries it reads,
+    /// without generating a reply. Returns the billed usage, or `None` when the provider or
+    /// model has no such request. Provider-side state kept for `stream` is left untouched.
+    fn keep_warm(
+        &self,
+        _request: &ProviderRequest,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Option<Usage>>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Sends a JSON POST request applying static `query_params`, provider headers, live auth
