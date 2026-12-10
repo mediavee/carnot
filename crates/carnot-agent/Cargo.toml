@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 description = "Prefix-invariant agent runtime, parallel tool scheduler, and compaction engine for Carnot"
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true
 

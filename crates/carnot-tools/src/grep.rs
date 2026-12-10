@@ -896,108 +896,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grep_finds_matches_and_skips_git_dir() {
-        let dir = std::env::temp_dir().join(format!("carnot-grep-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(dir.join("src")).expect("mkdir");
-        fs::create_dir_all(dir.join(".git")).expect("mkdir git");
-        fs::write(dir.join("src/main.rs"), "fn alpha() {}\nfn beta() {}\n").expect("w");
-        fs::write(dir.join(".git/HEAD"), "fn alpha() {}\n").expect("w2");
-
-        let grep = GrepTool::new(dir.clone(), Vec::new());
-        let out = grep
-            .execute(
+    async fn grep_applies_git_exclusions() {
+        for (files, query, hits, excluded) in [
+            (
+                &[
+                    ("src/main.rs", "fn alpha() {}\nfn beta() {}\n"),
+                    (".git/hidden.rs", "fn alpha() {}\n"),
+                ][..],
                 json!({"pattern": "fn alpha", "ext": "rs"}),
-                CancellationToken::new(),
-            )
-            .await
-            .expect("exec");
-        assert!(!out.is_error, "grep error: {}", out.text_only());
-        let txt = out.text_only();
-        assert!(
-            txt.contains("src/main.rs:\n  L1: fn alpha() {}"),
-            "got: {txt}"
-        );
-        assert!(!txt.contains(".git/HEAD"), "got: {txt}");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn grep_honors_gitignore_wildcards_dir_rules_negation_and_nested_files() {
-        let dir = std::env::temp_dir().join(format!("carnot-grep-gi-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(dir.join("src")).expect("mkdir");
-        fs::create_dir_all(dir.join("generated/sub")).expect("mkdir gen");
-        fs::create_dir_all(dir.join("logs")).expect("mkdir logs");
-        fs::write(
-            dir.join(".gitignore"),
-            "*.log\n!important.log\ngenerated/\n",
-        )
-        .expect("gi");
-        fs::write(dir.join("logs/.gitignore"), "local_ignored.txt\n").expect("nested gi");
-        fs::write(dir.join("src/app.rs"), "NEEDLE_TOKEN in src\n").expect("src");
-        fs::write(dir.join("debug.log"), "NEEDLE_TOKEN in ignored log\n").expect("log");
-        fs::write(dir.join("important.log"), "NEEDLE_TOKEN in kept log\n").expect("kept");
-        fs::write(dir.join("generated/sub/a.rs"), "NEEDLE_TOKEN in gen\n").expect("gen");
-        fs::write(
-            dir.join("logs/local_ignored.txt"),
-            "NEEDLE_TOKEN in nested\n",
-        )
-        .expect("nested");
-
-        let grep = GrepTool::new(dir.clone(), Vec::new());
-        let out = grep
-            .execute(json!({"pattern": "NEEDLE_TOKEN"}), CancellationToken::new())
-            .await
-            .expect("exec");
-        assert!(!out.is_error, "grep error: {}", out.text_only());
-        let txt = out.text_only();
-        assert!(txt.contains("src/app.rs:\n  L1:"), "got: {txt}");
-        assert!(
-            txt.contains("important.log:\n  L1:"),
-            "negated rule must match: {txt}"
-        );
-        assert!(
-            !txt.contains("debug.log"),
-            "ignored *.log must be skipped: {txt}"
-        );
-        assert!(
-            !txt.contains("generated/"),
-            "ignored dir must be skipped: {txt}"
-        );
-        assert!(
-            !txt.contains("local_ignored.txt"),
-            "nested .gitignore must apply: {txt}"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn grep_honors_git_info_exclude() {
-        let dir =
-            std::env::temp_dir().join(format!("carnot-grep-exclude-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(dir.join(".git/info")).expect("mkdir git info");
-        fs::write(dir.join(".git/info/exclude"), "secret_notes.txt\n").expect("exclude");
-        fs::write(dir.join("secret_notes.txt"), "EXCLUDE_NEEDLE\n").expect("secret");
-        fs::write(dir.join("public.txt"), "EXCLUDE_NEEDLE\n").expect("public");
-
-        let grep = GrepTool::new(dir.clone(), Vec::new());
-        let out = grep
-            .execute(
+                &["src/main.rs:\n  L1: fn alpha() {}"][..],
+                &[".git/hidden.rs"][..],
+            ),
+            (
+                &[
+                    (".gitignore", "*.log\n!important.log\ngenerated/\n"),
+                    ("logs/.gitignore", "local_ignored.txt\n"),
+                    ("src/app.rs", "NEEDLE_TOKEN in src\n"),
+                    ("debug.log", "NEEDLE_TOKEN in ignored log\n"),
+                    ("important.log", "NEEDLE_TOKEN in kept log\n"),
+                    ("generated/sub/a.rs", "NEEDLE_TOKEN in gen\n"),
+                    ("logs/local_ignored.txt", "NEEDLE_TOKEN in nested\n"),
+                ],
+                json!({"pattern": "NEEDLE_TOKEN"}),
+                &["src/app.rs:\n  L1:", "important.log:\n  L1:"],
+                &["debug.log", "generated/", "local_ignored.txt"],
+            ),
+            (
+                &[
+                    (".git/info/exclude", "secret_notes.txt\n"),
+                    ("secret_notes.txt", "EXCLUDE_NEEDLE\n"),
+                    ("public.txt", "EXCLUDE_NEEDLE\n"),
+                ],
                 json!({"pattern": "EXCLUDE_NEEDLE"}),
-                CancellationToken::new(),
-            )
-            .await
-            .expect("exec");
-        assert!(!out.is_error, "grep error: {}", out.text_only());
-        let txt = out.text_only();
-        assert!(txt.contains("public.txt:\n  L1:"), "got: {txt}");
-        assert!(
-            !txt.contains("secret_notes.txt"),
-            ".git/info/exclude must be honored: {txt}"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
+                &["public.txt:\n  L1:"],
+                &["secret_notes.txt"],
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!("carnot-grep-{}", uuid::Uuid::new_v4()));
+            for (path, content) in files {
+                let target = dir.join(path);
+                fs::create_dir_all(target.parent().expect("parent")).expect("mkdir");
+                fs::write(target, content).expect("write fixture");
+            }
+            let grep = GrepTool::new(dir.clone(), Vec::new());
+            let out = grep
+                .execute(query, CancellationToken::new())
+                .await
+                .expect("grep");
+            let text = out.text_only();
+            assert!(!out.is_error, "{text}");
+            for hit in hits {
+                assert!(text.contains(hit), "missing {hit:?}: {text}");
+            }
+            for path in excluded {
+                assert!(!text.contains(path), "unexpected hit in {path:?}: {text}");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[tokio::test]

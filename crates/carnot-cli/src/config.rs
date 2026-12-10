@@ -95,7 +95,7 @@ mod tests {
             provider = "openai"
             model = "gpt-5.4"
             effort = "medium"
-            cache_ttl = "5m"
+            cache_retention = "5m"
             profile = "standard"
             plain = true
             sandbox = false
@@ -103,6 +103,7 @@ mod tests {
             deny_env_files = true
             deny_workspace_paths = ["secrets/**"]
             egress_proxy = "http://127.0.0.1:8888"
+            egress_proxy_ca_cert = "certs/proxy.pem"
             egress_no_proxy = ["localhost", "127.0.0.1"]
             persist_session = false
             max_turns = 80
@@ -119,6 +120,8 @@ mod tests {
             subagent = false
             memory = false
             mcp = false
+            memory_dir = "local-memory"
+            future_extension = { enabled = true }
         "#;
         let cfg: UserConfig = toml::from_str(raw).expect("valid config");
         assert_eq!(cfg.provider.as_deref(), Some("openai"));
@@ -139,6 +142,10 @@ mod tests {
             cfg.egress_no_proxy.as_deref(),
             Some(&["localhost".to_string(), "127.0.0.1".to_string()][..])
         );
+        assert_eq!(
+            cfg.egress_proxy_ca_cert.as_deref(),
+            Some(Path::new("certs/proxy.pem"))
+        );
         assert_eq!(cfg.persist_session, Some(false));
         assert_eq!(cfg.max_turns, Some(80));
         assert_eq!(cfg.max_cost_usd, Some(2.5));
@@ -154,13 +161,15 @@ mod tests {
         assert_eq!(cfg.extensions.subagent, Some(false));
         assert_eq!(cfg.extensions.memory, Some(false));
         assert_eq!(cfg.extensions.mcp, Some(false));
-    }
+        assert_eq!(
+            cfg.extensions.memory_dir.as_deref(),
+            Some(Path::new("local-memory"))
+        );
+        assert_eq!(cfg.extensions.codemode, None);
 
-    #[test]
-    fn empty_toml_yields_all_none_defaults() {
-        let cfg: UserConfig = toml::from_str("").expect("empty toml");
-        assert!(cfg.provider.is_none());
-        assert!(cfg.model.is_none());
-        assert!(cfg.extensions.web.is_none());
+        let empty: UserConfig = toml::from_str("").expect("empty config must parse with defaults");
+        assert!(
+            empty.model.is_none() && empty.provider.is_none() && empty.extensions.web.is_none()
+        );
     }
 }

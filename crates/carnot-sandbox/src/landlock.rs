@@ -346,4 +346,33 @@ mod tests {
         assert_eq!(parsed, spec);
         assert!(!parsed.allow_network);
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_trampoline_rejects_invalid_policy() {
+        const INPUT: &str = "CARNOT_TEST_INVALID_LANDLOCK_SPEC";
+        if let Ok(raw) = std::env::var(INPUT) {
+            run_landlock_exec(&raw);
+        }
+
+        for (raw, diagnostic) in [
+            ("{", "EOF while parsing"),
+            (r#"{"workspace_root":"/tmp"}"#, "missing field"),
+        ] {
+            let out = std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "landlock::tests::landlock_trampoline_rejects_invalid_policy",
+                    "--nocapture",
+                ])
+                .env(INPUT, raw)
+                .output()
+                .expect("run trampoline");
+            assert_eq!(out.status.code(), Some(126), "{out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("invalid Landlock spec") && stderr.contains(diagnostic),
+                "{stderr}"
+            );
+        }
+    }
 }

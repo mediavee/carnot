@@ -494,7 +494,7 @@ async fn each_assistant_message_is_journaled_under_the_id_its_request_announced(
     assert_eq!(ids.journaled, ids.announced);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_retried_request_keeps_its_announced_id_and_a_failed_one_leaves_it_unused() {
     let (ids, outcome) = run_steps(
         "failed-ids",

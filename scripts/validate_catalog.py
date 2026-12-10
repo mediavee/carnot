@@ -118,17 +118,66 @@ def validate_catalog(path: Path) -> list[str]:
     return errors
 
 
+FORBIDDEN_PROVIDER_LITERALS = (
+    "api.x.ai",
+    "openrouter.ai",
+    "api.deepseek.com",
+    "api.llama.com",
+    "api.meta.ai",
+    "opencode.ai",
+    "api.groq.com",
+    "api.mistral.ai",
+    "api.fireworks.ai",
+    "api.together.xyz",
+    "api.cerebras.ai",
+    "api.moonshot.ai",
+    "dashscope-intl.aliyuncs.com",
+    "accounts.google.com",
+    "oauth2.googleapis.com",
+    "daily-cloudcode-pa",
+    "cloudcode-pa.googleapis.com",
+    "generativelanguage.googleapis.com",
+    "x-grok-conv-id",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "XAI_API_KEY",
+    "GEMINI_API_KEY",
+    "META_API_KEY",
+    "META_MODEL_API_KEY",
+    "MISTRAL_API_KEY",
+    "OPENCODE_API_KEY",
+    "OPENCODE_GO_API_KEY",
+)
+
+
+def validate_provider_literals(repo: Path) -> list[str]:
+    errors: list[str] = []
+    for source in ("crates/carnot-ai/src", "crates/carnot/src"):
+        for path in sorted((repo / source).rglob("*.rs")):
+            if path.suffix != ".rs" or not path.is_file() or path.name == "conformance_tests.rs":
+                continue
+            for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+                for literal in FORBIDDEN_PROVIDER_LITERALS:
+                    if literal in line:
+                        errors.append(
+                            f"{path.relative_to(repo)}:{number}: provider literal "
+                            f"`{literal}` must live in catalog/providers.json"
+                        )
+    return errors
+
+
 def main() -> int:
+    repo = Path(__file__).resolve().parent.parent
     catalog_path = (
         Path(sys.argv[1])
         if len(sys.argv) > 1
-        else Path(__file__).resolve().parent.parent
+        else repo
         / "crates"
         / "carnot-ai"
         / "catalog"
         / "providers.json"
     )
-    errors = validate_catalog(catalog_path)
+    errors = validate_catalog(catalog_path) + validate_provider_literals(repo)
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)

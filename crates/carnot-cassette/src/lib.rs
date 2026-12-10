@@ -115,12 +115,48 @@ mod tests {
         panic!("stream ended without Done");
     }
 
-    #[tokio::test]
-    async fn record_deduplicates_blake3_blobs_links_cas_redacts_secrets_and_replays_offline() {
+    fn trace_fixture() -> (std::path::PathBuf, std::path::PathBuf, Arc<CasStore>) {
         let dir = std::env::temp_dir().join(format!("carnot-cassette-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("mkdir");
-        let cassette_path = dir.join("run.cassette.jsonl");
+        let trace = dir.join("run.cassette.jsonl");
         let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+        (dir, trace, cas)
+    }
+
+    fn echo_registry(
+        dir: &std::path::Path,
+        cas: &Arc<CasStore>,
+        wrapper: Arc<dyn carnot_tools::ToolWrapper>,
+    ) -> (ToolRegistry, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::with_canonical_lid_tools(
+            &carnot_core::CarnotConfig::new(dir.to_path_buf()),
+            Arc::clone(cas),
+        );
+        registry.set_wrapper(wrapper);
+        registry.register(Arc::new(CountingEchoTool {
+            calls: Arc::clone(&calls),
+            cas: Arc::clone(cas),
+        }));
+        (registry, calls)
+    }
+
+    async fn run_turn(
+        provider: &dyn Provider,
+        request: ProviderRequest,
+    ) -> (Message, carnot_core::Usage) {
+        drain_done(
+            provider
+                .stream(request, CancellationToken::new())
+                .await
+                .expect("stream"),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn record_deduplicates_blake3_blobs_links_cas_redacts_secrets_and_replays_offline() {
+        let (dir, cassette_path, cas) = trace_fixture();
 
         let faux = Arc::new(FauxProvider::new(vec![
             ScriptedTurn::tool_calls(vec![
@@ -138,16 +174,7 @@ mod tests {
         .expect("create recorder");
         let rec_provider = recorder.wrap_provider(Arc::clone(&faux) as Arc<dyn Provider>);
 
-        let live_calls = Arc::new(AtomicUsize::new(0));
-        let mut reg = ToolRegistry::with_canonical_lid_tools(
-            &carnot_core::CarnotConfig::new(dir.clone()),
-            Arc::clone(&cas),
-        );
-        reg.set_wrapper(recorder.tool_wrapper());
-        reg.register(Arc::new(CountingEchoTool {
-            calls: Arc::clone(&live_calls),
-            cas: Arc::clone(&cas),
-        }));
+        let (reg, live_calls) = echo_registry(&dir, &cas, recorder.tool_wrapper());
 
         // Turn 1: LLM calls Echo twice with identical payload -> CAS blob + tool output deduplicated!
         let req1 = sample_request(
@@ -212,7 +239,6 @@ mod tests {
         );
 
         // Replay offline at $0: live tool counter MUST stay 0!
-        let replay_calls = Arc::new(AtomicUsize::new(0));
         let handle = ReplayHandle::from_cassette(
             Arc::clone(&loaded),
             ReplayConfig {
@@ -221,15 +247,7 @@ mod tests {
             },
         );
         let rep_provider = handle.provider(None, None);
-        let mut rep_reg = ToolRegistry::with_canonical_lid_tools(
-            &carnot_core::CarnotConfig::new(dir.clone()),
-            Arc::clone(&cas),
-        );
-        rep_reg.set_wrapper(handle.tool_wrapper());
-        rep_reg.register(Arc::new(CountingEchoTool {
-            calls: Arc::clone(&replay_calls),
-            cas: Arc::clone(&cas),
-        }));
+        let (rep_reg, replay_calls) = echo_registry(&dir, &cas, handle.tool_wrapper());
 
         let r1 = rep_provider
             .stream(
@@ -304,12 +322,15 @@ mod tests {
 
     #[tokio::test]
     async fn fork_at_turn_2_keeps_turn_1_frozen_and_switches_to_live_provider_and_tools() {
-        let dir =
-            std::env::temp_dir().join(format!("carnot-cassette-fork-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).expect("mkdir");
-        let cassette_path = dir.join("fork.cassette.jsonl");
-        let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+        let (dir, cassette_path, cas) = trace_fixture();
 
+        let request = || {
+            sample_request(
+                "claude-sonnet-5-5",
+                "pfx-1",
+                vec![Message::user_text("Start")],
+            )
+        };
         // Record a 2-turn cassette
         let orig_faux = Arc::new(FauxProvider::new(vec![
             ScriptedTurn::tool_calls(vec![("c1", "Echo", json!({"text": "turn1"}))]),
@@ -322,56 +343,22 @@ mod tests {
         )
         .expect("recorder");
         let rp = recorder.wrap_provider(orig_faux);
-        let rec_calls = Arc::new(AtomicUsize::new(0));
-        let mut reg = ToolRegistry::with_canonical_lid_tools(
-            &carnot_core::CarnotConfig::new(dir.clone()),
-            Arc::clone(&cas),
-        );
-        reg.set_wrapper(recorder.tool_wrapper());
-        reg.register(Arc::new(CountingEchoTool {
-            calls: Arc::clone(&rec_calls),
-            cas: Arc::clone(&cas),
-        }));
+        let (reg, _) = echo_registry(&dir, &cas, recorder.tool_wrapper());
 
-        let _ = drain_done(
-            rp.stream(
-                sample_request(
-                    "claude-sonnet-5-5",
-                    "pfx-1",
-                    vec![Message::user_text("Start")],
-                ),
-                CancellationToken::new(),
-            )
-            .await
-            .expect("t1"),
-        )
-        .await;
+        let _ = run_turn(rp.as_ref(), request()).await;
         let _ = reg
             .get("Echo")
             .expect("Echo")
             .execute_with_id("c1", json!({"text": "turn1"}), CancellationToken::new())
             .await
             .expect("c1");
-        let _ = drain_done(
-            rp.stream(
-                sample_request(
-                    "claude-sonnet-5-5",
-                    "pfx-1",
-                    vec![Message::user_text("Start")],
-                ),
-                CancellationToken::new(),
-            )
-            .await
-            .expect("t2"),
-        )
-        .await;
+        let _ = run_turn(rp.as_ref(), request()).await;
 
         // Now fork at turn 2 with a NEW live provider + model override + fork_prompt!
         let loaded = Arc::new(Cassette::load(&cassette_path).expect("load"));
         let live_faux = Arc::new(FauxProvider::new(vec![ScriptedTurn::text(
             "Forked live reply from opus",
         )]));
-        let fork_calls = Arc::new(AtomicUsize::new(0));
         let handle = ReplayHandle::from_cassette(
             loaded,
             ReplayConfig {
@@ -385,30 +372,10 @@ mod tests {
             Some(Arc::clone(&live_faux) as Arc<dyn Provider>),
             Some("claude-opus-5-5".into()),
         );
-        let mut fork_reg = ToolRegistry::with_canonical_lid_tools(
-            &carnot_core::CarnotConfig::new(dir.clone()),
-            Arc::clone(&cas),
-        );
-        fork_reg.set_wrapper(handle.tool_wrapper());
-        fork_reg.register(Arc::new(CountingEchoTool {
-            calls: Arc::clone(&fork_calls),
-            cas: Arc::clone(&cas),
-        }));
+        let (fork_reg, fork_calls) = echo_registry(&dir, &cas, handle.tool_wrapper());
 
         // Turn 1: FROZEN (live provider NOT called, live tool NOT called!)
-        let _ = drain_done(
-            fp.stream(
-                sample_request(
-                    "claude-sonnet-5-5",
-                    "pfx-1",
-                    vec![Message::user_text("Start")],
-                ),
-                CancellationToken::new(),
-            )
-            .await
-            .expect("fork t1"),
-        )
-        .await;
+        let _ = run_turn(fp.as_ref(), request()).await;
         let t1_tool = fork_reg
             .get("Echo")
             .expect("Echo")
@@ -423,19 +390,7 @@ mod tests {
         );
 
         // Turn 2: LIVE! Uses live provider with model override & fork_prompt, and live tools!
-        let (m2, _) = drain_done(
-            fp.stream(
-                sample_request(
-                    "claude-sonnet-5-5",
-                    "pfx-1",
-                    vec![Message::user_text("Start")],
-                ),
-                CancellationToken::new(),
-            )
-            .await
-            .expect("fork t2"),
-        )
-        .await;
+        let (m2, _) = run_turn(fp.as_ref(), request()).await;
         assert_eq!(m2.text_concat(), "Forked live reply from opus");
         let live_reqs = live_faux.recorded_requests();
         assert_eq!(live_reqs.len(), 1);

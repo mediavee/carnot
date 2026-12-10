@@ -22,6 +22,8 @@ pub mod subprocess;
 
 #[cfg(test)]
 mod conformance_tests;
+#[cfg(test)]
+mod test_support;
 
 use carnot_core::{
     CacheTtl, Message, NativeWebConfig, ProviderWebCapabilities, RateLimitWindow, ReasoningEffort,

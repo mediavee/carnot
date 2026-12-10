@@ -7,144 +7,88 @@ use serde_json::{Value, json};
 #[test]
 fn places_four_cache_breakpoints_and_skips_thinking_blocks() {
     let p = AnthropicProvider::new("test-key".into());
-    let req = ProviderRequest {
-        model: "claude-opus-5-5".into(),
-        static_system_prompt: "STATIC".into(),
-        tools: vec![ToolSpec {
-            name: "Read".into(),
-            description: "Read file".into(),
-            input_schema: json!({"type": "object"}),
-            defer_loading: false,
-        }],
-        prefix_hash: "abc".into(),
-        session_id: "sess-1".into(),
-        messages: vec![
-            Arc::new(Message::user_text("cp")),
-            Arc::new(Message::system_note("receipt")),
-        ],
-        checkpoint_index: Some(0),
-        cache_ttl: CacheTtl::Long,
-        effort: ReasoningEffort::High,
-        max_output_tokens: 32_768,
-        skip_tail_cache_write: false,
-        native_web: carnot_core::NativeWebConfig::default(),
-        ephemeral_tail_notes: Vec::new(),
-        diagnosis_session_id: None,
-    };
-    let body = p.build_body(&req);
-    // BP1 on system[0] covers tools + static system prompt; BP2 on messages[0] covers Turn-1;
-    // BP3/4 on rolling messages. Never attach cache_control onto tools directly.
-    assert!(body.pointer("/tools/0/cache_control").is_none());
-    assert!(body.pointer("/system/0/cache_control").is_some());
-    assert!(
-        body.pointer("/messages/0/content/0/cache_control")
-            .is_some()
-    );
-    assert!(
-        body.pointer("/messages/1/content/0/cache_control")
-            .is_some()
-    );
-    assert_eq!(
-        body.pointer("/messages/1/role").and_then(Value::as_str),
-        Some("system")
-    );
-}
-
-#[test]
-fn hybrid_4slot_ladder_promotes_turn1_to_1h_with_monotonic_ttls() {
-    let p = AnthropicProvider::new("test-key".into());
-    let req = ProviderRequest {
-        model: "claude-sonnet-5-5".into(),
-        static_system_prompt: "STATIC".into(),
-        tools: vec![ToolSpec {
-            name: "Read".into(),
-            description: "Read file".into(),
-            input_schema: json!({"type": "object"}),
-            defer_loading: false,
-        }],
-        prefix_hash: "abc".into(),
-        session_id: "sess-1".into(),
-        messages: vec![
-            Arc::new(Message::user_text("turn1 workspace facts + AGENTS.md")),
-            Arc::new(Message::assistant_text("a0")),
-            Arc::new(Message::user_text("u1_checkpoint")),
-            Arc::new(Message::assistant_text("a1")),
-            Arc::new(Message::user_text("u2_tail")),
-        ],
-        checkpoint_index: Some(2),
-        cache_ttl: CacheTtl::Hybrid,
-        effort: ReasoningEffort::High,
-        max_output_tokens: 32_768,
-        skip_tail_cache_write: false,
-        native_web: carnot_core::NativeWebConfig::default(),
-        ephemeral_tail_notes: Vec::new(),
-        diagnosis_session_id: None,
-    };
-    let body = p.build_body(&req);
-    // Exactly 4 breakpoints with strictly monotonic TTLs: 1h -> 1h -> 5m -> 5m
-    assert_eq!(
-        body.pointer("/system/0/cache_control/ttl")
-            .and_then(Value::as_str),
-        Some("1h")
-    );
-    assert_eq!(
-        body.pointer("/messages/0/content/0/cache_control/ttl")
-            .and_then(Value::as_str),
-        Some("1h")
-    );
-    assert_eq!(
-        body.pointer("/messages/2/content/0/cache_control/ttl")
-            .and_then(Value::as_str),
-        Some("5m")
-    );
-    assert_eq!(
-        body.pointer("/messages/4/content/0/cache_control/ttl")
-            .and_then(Value::as_str),
-        Some("5m")
-    );
-    // Count total cache_control blocks across entire payload (Anthropic hard max = 4)
-    let s = serde_json::to_string(&body).expect("json");
-    assert_eq!(s.matches("\"cache_control\"").count(), 4);
+    let mut req = cache_request(vec![
+        Message::user_text("turn 1 workspace facts"),
+        Message::assistant_text("step 1"),
+        Message::user_text("checkpoint"),
+        Message::system_note("receipt"),
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Thinking {
+                thinking: "plan".into(),
+                signature: Some("sig-1".into()),
+                origin: Some(ContentOrigin::new(
+                    "anthropic-messages",
+                    "anthropic",
+                    "claude-opus-5-5",
+                )),
+            }],
+        },
+    ]);
+    req.checkpoint_index = Some(2);
+    for (mode, expected) in [
+        (CacheTtl::Long, ["1h"; 4]),
+        (CacheTtl::Hybrid, ["1h", "1h", "5m", "5m"]),
+    ] {
+        req.cache_ttl = mode;
+        let has_thinking = mode == CacheTtl::Long;
+        if !has_thinking {
+            req.model = "claude-sonnet-5-5".into();
+            req.messages[3] = Arc::new(Message::assistant_text("step 2"));
+            req.messages[4] = Arc::new(Message::user_text("rolling tail"));
+        }
+        let body = p.build_body(&req);
+        let tail = if has_thinking {
+            // The signed thinking-only tail is sent, and BP4 falls back to the system note.
+            assert_eq!(body["messages"][3]["role"], "system");
+            assert_eq!(body["messages"][4]["content"][0]["type"], "thinking");
+            assert_eq!(body["messages"][4]["content"][0]["signature"], "sig-1");
+            assert!(
+                body.pointer("/messages/4/content/0/cache_control")
+                    .is_none()
+            );
+            "/messages/3/content/0/cache_control/ttl"
+        } else {
+            "/messages/4/content/0/cache_control/ttl"
+        };
+        assert!(body.pointer("/tools/0/cache_control").is_none());
+        for (path, ttl) in [
+            "/system/0/cache_control/ttl",
+            "/messages/0/content/0/cache_control/ttl",
+            "/messages/2/content/0/cache_control/ttl",
+            tail,
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            assert_eq!(
+                body.pointer(path).and_then(Value::as_str),
+                Some(ttl),
+                "{mode:?} at {path}"
+            );
+        }
+        assert_eq!(body.to_string().matches("\"cache_control\"").count(), 4);
+    }
 }
 
 #[test]
 fn skip_tail_cache_write_keeps_warm_prefix_without_writing_dead_tail() {
     let p = AnthropicProvider::new("test-key".into());
-    let req = ProviderRequest {
-        model: "claude-sonnet-5-5".into(),
-        static_system_prompt: "STATIC".into(),
-        tools: vec![],
-        prefix_hash: "abc".into(),
-        session_id: "sess-1".into(),
-        messages: vec![
-            Arc::new(Message::user_text("u0")),
-            Arc::new(Message::assistant_text("a0")),
-            Arc::new(Message::user_text("u1_warm")),
-            Arc::new(Message::assistant_text("a1_new")),
-            Arc::new(Message::user_text("u2_compact_prompt")),
-        ],
-        checkpoint_index: Some(0),
-        cache_ttl: CacheTtl::Hybrid,
-        effort: ReasoningEffort::Low,
-        max_output_tokens: 64_000,
-        skip_tail_cache_write: true,
-        native_web: carnot_core::NativeWebConfig::default(),
-        ephemeral_tail_notes: Vec::new(),
-        diagnosis_session_id: None,
-    };
+    let mut req = server_call_request(vec![
+        Message::user_text("u0"),
+        Message::assistant_text("a0"),
+        Message::user_text("u1_warm"),
+        Message::assistant_text("a1_new"),
+        Message::user_text("u2_compact_prompt"),
+    ]);
+    req.model = "claude-sonnet-5-5".into();
+    req.checkpoint_index = Some(0);
+    req.cache_ttl = CacheTtl::Hybrid;
+    req.effort = ReasoningEffort::Low;
+    req.max_output_tokens = 64_000;
+    req.skip_tail_cache_write = true;
     let body = p.build_body(&req);
-    assert!(
-        body.pointer("/messages/0/content/0/cache_control")
-            .is_some()
-    );
-    assert!(
-        body.pointer("/messages/2/content/0/cache_control")
-            .is_some()
-    );
-    assert!(
-        body.pointer("/messages/4/content/0/cache_control")
-            .is_none()
-    );
+    assert_eq!(cache_marks(&body), [(0, 0), (2, 0)]);
 }
 
 #[test]
@@ -363,32 +307,28 @@ fn effort_never_preserves_cache_because_it_is_rendered_into_the_prompt() {
     assert_eq!(low["output_config"]["effort"], "low");
 }
 
-fn warm_request(model: &str) -> ProviderRequest {
-    let [call, result] = tool_turn("t1");
+fn cache_request(messages: Vec<Message>) -> ProviderRequest {
     ProviderRequest {
-        model: model.into(),
-        static_system_prompt: "STATIC SYSTEM PROMPT".into(),
         tools: vec![ToolSpec {
             name: "Read".into(),
             description: "Read file".into(),
             input_schema: json!({"type": "object"}),
             defer_loading: false,
         }],
-        prefix_hash: "abc".into(),
-        session_id: "sess-warm".into(),
-        messages: vec![
-            Arc::new(Message::user_text("turn 1 task")),
-            Arc::new(call),
-            Arc::new(result),
-        ],
         checkpoint_index: Some(0),
         cache_ttl: CacheTtl::Hybrid,
         effort: ReasoningEffort::High,
-        max_output_tokens: 32_768,
-        skip_tail_cache_write: false,
-        native_web: carnot_core::NativeWebConfig::default(),
-        ephemeral_tail_notes: Vec::new(),
-        diagnosis_session_id: None,
+        ..server_call_request(messages)
+    }
+}
+
+fn warm_request(model: &str) -> ProviderRequest {
+    let [call, result] = tool_turn("t1");
+    ProviderRequest {
+        model: model.into(),
+        static_system_prompt: "STATIC SYSTEM PROMPT".into(),
+        session_id: "sess-warm".into(),
+        ..cache_request(vec![Message::user_text("turn 1 task"), call, result])
     }
 }
 
@@ -436,7 +376,7 @@ type RawRequests = Arc<std::sync::Mutex<Vec<String>>>;
 /// A local HTTP/1.1 server answering each request with the next `(status, body)`; `None`
 /// holds the connection open without answering.
 async fn spawn_json_mock(responses: Vec<Option<(u16, String)>>) -> (String, RawRequests) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt as _;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -446,29 +386,10 @@ async fn spawn_json_mock(responses: Vec<Option<(u16, String)>>) -> (String, RawR
     tokio::spawn(async move {
         let mut queue = std::collections::VecDeque::from(responses);
         while let Ok((mut stream, _)) = listener.accept().await {
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 8192];
-            while let Ok(n) = stream.read(&mut tmp).await {
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-                    continue;
-                };
-                let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
-                let len: usize = head
-                    .lines()
-                    .find_map(|l| l.strip_prefix("content-length:"))
-                    .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(0);
-                if buf.len() >= head_end + 4 + len {
-                    break;
-                }
-            }
+            let (_, headers, body) = crate::test_support::read_http_request(&mut stream).await;
             sink.lock()
                 .expect("captured")
-                .push(String::from_utf8_lossy(&buf).into_owned());
+                .push(format!("{headers}{body}"));
             match queue.pop_front().flatten() {
                 Some((status, body)) => {
                     let raw = format!(
@@ -603,19 +524,13 @@ fn ephemeral_tail_notes_never_capture_cache_breakpoints_on_turn1_or_multiturn() 
     // Turn 1: BP2 (1h) must stay on persisted user prompt, ephemeral note uncached after it!
     let req_t1 = ProviderRequest {
         model: "claude-sonnet-5-5".into(),
-        static_system_prompt: "STATIC".into(),
-        tools: Vec::new(),
-        prefix_hash: "abc".into(),
-        session_id: "sess-1".into(),
         messages: vec![Arc::new(Message::user_text("persisted turn 1 goal"))],
         checkpoint_index: Some(0),
         cache_ttl: CacheTtl::Hybrid,
         effort: ReasoningEffort::High,
         max_output_tokens: 4096,
-        skip_tail_cache_write: false,
-        native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: vec!["[ephemeral] unattended turn".into()],
-        diagnosis_session_id: None,
+        ..server_call_request(Vec::new())
     };
     let b1 = p.build_body(&req_t1);
     assert!(b1.pointer("/messages/0/content/0/cache_control").is_some());
@@ -655,11 +570,6 @@ fn ephemeral_tail_notes_never_capture_cache_breakpoints_on_turn1_or_multiturn() 
 fn ephemeral_tail_notes_join_a_trailing_system_turn() {
     let p = AnthropicProvider::new("test-key".into());
     let req = ProviderRequest {
-        model: "claude-opus-5-5".into(),
-        static_system_prompt: "STATIC".into(),
-        tools: Vec::new(),
-        prefix_hash: "abc".into(),
-        session_id: "sess-1".into(),
         messages: vec![
             Arc::new(Message::user_text("goal")),
             Arc::new(Message {
@@ -687,10 +597,8 @@ fn ephemeral_tail_notes_join_a_trailing_system_turn() {
         cache_ttl: CacheTtl::Hybrid,
         effort: ReasoningEffort::High,
         max_output_tokens: 4096,
-        skip_tail_cache_write: false,
-        native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: vec!["[ephemeral] unattended turn".into()],
-        diagnosis_session_id: None,
+        ..server_call_request(Vec::new())
     };
     let body = p.build_body(&req);
     let messages = body["messages"].as_array().expect("messages array");
@@ -721,11 +629,6 @@ fn unanswered_server_tool_use_is_not_replayed() {
         origin: origin.clone(),
     };
     let req = ProviderRequest {
-        model: "claude-opus-5-5".into(),
-        static_system_prompt: "STATIC".into(),
-        tools: Vec::new(),
-        prefix_hash: "abc".into(),
-        session_id: "sess-1".into(),
         messages: vec![
             Arc::new(Message::user_text("go")),
             Arc::new(Message {
@@ -760,14 +663,7 @@ fn unanswered_server_tool_use_is_not_replayed() {
                 }],
             }),
         ],
-        checkpoint_index: None,
-        cache_ttl: CacheTtl::Short,
-        effort: ReasoningEffort::Medium,
-        max_output_tokens: 32_768,
-        skip_tail_cache_write: false,
-        native_web: carnot_core::NativeWebConfig::default(),
-        ephemeral_tail_notes: Vec::new(),
-        diagnosis_session_id: None,
+        ..server_call_request(Vec::new())
     };
     let body = p.build_body(&req);
     let ids: Vec<&str> = body
@@ -928,12 +824,8 @@ fn wire_hook_relocates_static_prompt_and_preserves_4slot_cache_ladder() {
         ],
         checkpoint_index: Some(1),
         cache_ttl: CacheTtl::Hybrid,
-        effort: ReasoningEffort::Medium,
         max_output_tokens: 1024,
-        skip_tail_cache_write: false,
-        native_web: carnot_core::NativeWebConfig::default(),
-        ephemeral_tail_notes: Vec::new(),
-        diagnosis_session_id: None,
+        ..server_call_request(Vec::new())
     };
 
     let body = p.build_body(&req);
