@@ -22,6 +22,7 @@
         "supports_prompt_cache_key": false,
         "supports_eager_input_streaming": true,
         "requires_thinking_signature": true,
+        "gateway_session_id_header": "x-session-affinity",
         "supports_native_web_search": true,
         "supports_native_web_fetch": true,
         "native_web_fetch_beta": "web-fetch-2025-09-10"
@@ -46,6 +47,7 @@
         "supports_prompt_cache_key": true,
         "supports_prompt_cache_retention": true,
         "session_id_header": "session_id",
+        "gateway_session_id_header": "x-session-affinity",
         "send_stream_options": true
       },
       "usage_map": {
@@ -111,6 +113,7 @@
         "supports_prompt_cache_key": true,
         "supports_prompt_cache_retention": false,
         "session_id_header": "session_id",
+        "gateway_session_id_header": "x-session-affinity",
         "sticky_response_header": "x-codex-turn-state",
         "supports_native_web_search": true,
         "supports_native_web_fetch": true
@@ -243,6 +246,7 @@
         "thinking_style": "level",
         "include_thoughts": true,
         "sanitize_tool_schemas": false,
+        "gateway_session_id_header": "x-session-affinity",
         "supports_native_web_search": true,
         "supports_native_web_fetch": true
       }
@@ -912,7 +916,7 @@
       "order": 10,
       "pricing": { "input_per_mtok": 4.0, "output_per_mtok": 20.0, "cache_read_mult": 0.05, "cache_write_5m_mult": 1.25, "cache_write_1h_mult": 2.0 },
       "context_window": 1000000,
-      "max_output_tokens": 64000,
+      "max_output_tokens": 128000,
       "supports_mid_system_role": true,
       "supports_effort": true,
       "supports_xhigh": true,
@@ -1035,7 +1039,7 @@
       "order": 13,
       "pricing": { "input_per_mtok": 8.0, "output_per_mtok": 40.0, "cache_read_mult": 0.025, "cache_write_5m_mult": 1.25, "cache_write_1h_mult": 2.0 },
       "context_window": 1000000,
-      "max_output_tokens": 64000,
+      "max_output_tokens": 128000,
       "supports_mid_system_role": true,
       "supports_effort": true,
       "supports_xhigh": true,
@@ -1170,6 +1174,41 @@
       "max_output_tokens": 65536,
       "supports_effort": true
     },
+    "gemini-4-carbon": {
+      "provider": "gemini",
+      "label": "Gemini 4 Carbon",
+      "order": 30,
+      "pricing": { "input_per_mtok": 4.0, "output_per_mtok": 20.0, "cache_read_mult": 0.05, "cache_write_5m_mult": 1.0, "cache_write_1h_mult": 1.0 },
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "compat_override": {
+        "thinking_style": "level"
+      }
+    },
+    "gemini-4-neon": {
+      "provider": "gemini",
+      "label": "Gemini 4 Neon",
+      "order": 31,
+      "pricing": { "input_per_mtok": 3.0, "output_per_mtok": 15.0, "cache_read_mult": 0.05, "cache_write_5m_mult": 1.0, "cache_write_1h_mult": 1.0 },
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "compat_override": {
+        "thinking_style": "level",
+        "supports_xhigh_reasoning": true
+      }
+    },
+    "gemini-4-hydrogen": {
+      "provider": "gemini",
+      "label": "Gemini 4 Hydrogen",
+      "order": 32,
+      "pricing": { "input_per_mtok": 1.50, "output_per_mtok": 7.50, "cache_read_mult": 0.05, "cache_write_5m_mult": 1.0, "cache_write_1h_mult": 1.0 },
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "compat_override": {
+        "thinking_style": "level",
+        "supports_xhigh_reasoning": true
+      }
+    },
     "gemini-2.5-pro": {
       "pricing": { "input_per_mtok": 1.25, "output_per_mtok": 10.0, "cache_read_mult": 0.25, "cache_write_5m_mult": 1.0, "cache_write_1h_mult": 1.0 },
       "context_window": 1048576,
@@ -1212,6 +1251,30 @@
       "max_output_tokens": 65536,
       "compat_override": {
         "thinking_style": "level"
+      }
+    },
+    "gpt-6.2-astra": {
+      "provider": "openai",
+      "label": "GPT-6.2 Astra",
+      "order": 21,
+      "pricing": { "input_per_mtok": 8.0, "output_per_mtok": 40.0, "cache_read_mult": 0.05, "cache_write_5m_mult": 1.0, "cache_write_1h_mult": 1.0 },
+      "context_window": 922000,
+      "max_output_tokens": 128000,
+      "compat_override": {
+        "supports_xhigh_reasoning": true,
+        "supports_max_reasoning": true
+      }
+    },
+    "gpt-6.2-sol": {
+      "provider": "openai",
+      "label": "GPT-6.2 Sol",
+      "order": 22,
+      "pricing": { "input_per_mtok": 2.0, "output_per_mtok": 10.0, "cache_read_mult": 0.05, "cache_write_5m_mult": 1.0, "cache_write_1h_mult": 1.0 },
+      "context_window": 922000,
+      "max_output_tokens": 128000,
+      "compat_override": {
+        "supports_xhigh_reasoning": true,
+        "supports_max_reasoning": true
       }
     },
     "gpt-5.4": {

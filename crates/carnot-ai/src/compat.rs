@@ -3,7 +3,7 @@
 //!
 //! ZERO provider names or URLs live in this module.
 
-use crate::catalog::UsageMap;
+use crate::catalog::{CompatFlags, UsageMap};
 use carnot_core::{ContentOrigin, RateLimitWindow, ReasoningEffort, Usage};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -308,13 +308,44 @@ pub fn parse_tool_args(args: &str) -> (Value, Option<String>) {
     }
 }
 
-/// `OpenAI`-style effort value: `xhigh` and `max` are sent as `xhigh` where the model accepts
-/// it, as `high` elsewhere.
-pub(crate) fn openai_effort_label(effort: ReasoningEffort, allow_xhigh: bool) -> &'static str {
+/// `OpenAI`-style effort value: sends `max` when `allow_max` is set, `xhigh` when `allow_xhigh`
+/// is set, and falls back to `high` elsewhere.
+pub(crate) fn openai_effort_label(
+    effort: ReasoningEffort,
+    allow_xhigh: bool,
+    allow_max: bool,
+) -> &'static str {
     match effort {
+        ReasoningEffort::Max if allow_max => "max",
         ReasoningEffort::Xhigh | ReasoningEffort::Max if allow_xhigh => "xhigh",
         ReasoningEffort::Xhigh | ReasoningEffort::Max => "high",
         other => other.as_str(),
+    }
+}
+
+/// Appends declarative `session_id_header` and custom-gateway `gateway_session_id_header`
+/// without duplicating static headers or repeating the same header name twice.
+pub(crate) fn append_session_affinity_headers(
+    compat: &CompatFlags,
+    static_headers: &std::collections::BTreeMap<String, String>,
+    cache_key: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    let already_present = |name: &str, out: &[(String, String)]| {
+        static_headers.keys().any(|k| k.eq_ignore_ascii_case(name))
+            || out.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+    };
+    if let Some(ref hdr) = compat.session_id_header
+        && !hdr.is_empty()
+        && !already_present(hdr, out)
+    {
+        out.push((hdr.clone(), cache_key.to_string()));
+    }
+    if let Some(ref hdr) = compat.gateway_session_id_header
+        && !hdr.is_empty()
+        && !already_present(hdr, out)
+    {
+        out.push((hdr.clone(), cache_key.to_string()));
     }
 }
 

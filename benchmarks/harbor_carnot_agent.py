@@ -47,6 +47,8 @@ FORWARD_ENV_KEYS = (
     "GROK_API_KEY",
     "MUSE_BASE_URL",
     "MUSE_API_KEY",
+    "GOOGLE_GEMINI_BASE_URL",
+    "GEMINI_BASE_URL",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "OPENROUTER_API_KEY",
@@ -148,7 +150,12 @@ class CarnotHarborAgent(BaseAgent):
                 "XAI_API_KEY",
                 "GEMINI_API_KEY",
             ],
-            base_url_candidate_names=["ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"],
+            base_url_candidate_names=[
+                "ANTHROPIC_BASE_URL",
+                "OPENAI_BASE_URL",
+                "GOOGLE_GEMINI_BASE_URL",
+                "GEMINI_BASE_URL",
+            ],
         ),
         api_key_destination_names={"default": "ANTHROPIC_API_KEY"},
         base_url_destination_names={"default": "ANTHROPIC_BASE_URL"},
@@ -227,6 +234,8 @@ class CarnotHarborAgent(BaseAgent):
             provider, _ = self._resolve_provider_and_model()
             if provider == "anthropic":
                 env["ANTHROPIC_BASE_URL"] = self._base_url
+            elif provider in ("gemini", "google", "google-gemini"):
+                env["GOOGLE_GEMINI_BASE_URL"] = self._base_url
             else:
                 env["OPENAI_BASE_URL"] = self._base_url
         return env

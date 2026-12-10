@@ -16,8 +16,8 @@
 use crate::catalog::UsageMap;
 use crate::catalog::{ProviderCatalog, ResolvedAuth, ResolvedProviderSpec};
 use crate::compat::{
-    apply_usage_map, can_replay_origin, format_tool_call_id, openai_effort_label, parse_tool_args,
-    session_cache_key,
+    append_session_affinity_headers, apply_usage_map, can_replay_origin, format_tool_call_id,
+    openai_effort_label, parse_tool_args, session_cache_key,
 };
 use crate::registry::ApiAdapter;
 use crate::sse::{
@@ -337,7 +337,8 @@ impl OpenAiProvider {
                 m.insert("prompt_cache_retention".into(), json!("24h"));
             }
             let allow_xhigh = compat.supports_xhigh_reasoning.unwrap_or(false);
-            let effort_str = openai_effort_label(req.effort, allow_xhigh);
+            let allow_max = compat.supports_max_reasoning.unwrap_or(false);
+            let effort_str = openai_effort_label(req.effort, allow_xhigh, allow_max);
             if compat.supports_reasoning_effort.unwrap_or(false) {
                 m.insert("reasoning_effort".into(), json!(effort_str));
             } else if compat.reasoning_object_effort.unwrap_or(false) {
@@ -387,12 +388,13 @@ impl Provider for OpenAiProvider {
             let compat = self.spec.effective_compat(&request.model);
 
             let mut extra_headers: Vec<(String, String)> = Vec::new();
-            if let Some(ref hdr) = compat.session_id_header {
-                extra_headers.push((
-                    hdr.clone(),
-                    session_cache_key(&request.prefix_hash, &request.session_id),
-                ));
-            }
+            let cache_key = session_cache_key(&request.prefix_hash, &request.session_id);
+            append_session_affinity_headers(
+                &compat,
+                &self.spec.headers,
+                &cache_key,
+                &mut extra_headers,
+            );
 
             let resp = crate::send_authorized_json_post(
                 &self.client,

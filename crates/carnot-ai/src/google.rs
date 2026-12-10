@@ -17,7 +17,10 @@
 //!   `chunk.response` unwrapping, Gemini schema sanitizer, and `fallback_base_urls` failover on 403/404.
 
 use crate::catalog::ResolvedProviderSpec;
-use crate::compat::{can_replay_origin, is_retryable_status, sanitize_gemini_schema};
+use crate::compat::{
+    append_session_affinity_headers, can_replay_origin, is_retryable_status,
+    sanitize_gemini_schema, session_cache_key,
+};
 use crate::registry::ApiAdapter;
 use crate::sse::{
     Flow, HTTP_HEADERS_TIMEOUT, SseOutcome, SseSink, SseUnit, drive_sse, http_error, send_done,
@@ -318,9 +321,11 @@ impl GoogleProvider {
             let include_thoughts = compat.include_thoughts.unwrap_or(true);
             match compat.thinking_style.as_deref() {
                 Some("level") => {
+                    let allow_xhigh = compat.supports_xhigh_reasoning.unwrap_or(false);
                     let level = match req.effort {
                         ReasoningEffort::Low => "LOW",
                         ReasoningEffort::Medium => "MEDIUM",
+                        ReasoningEffort::Xhigh | ReasoningEffort::Max if allow_xhigh => "XHIGH",
                         ReasoningEffort::High | ReasoningEffort::Xhigh | ReasoningEffort::Max => {
                             "HIGH"
                         }
@@ -468,12 +473,22 @@ impl Provider for GoogleProvider {
             let mut resp_opt: Option<reqwest::Response> = None;
             let mut last_err: Option<CarnotError> = None;
 
+            let compat = self.spec.effective_compat(&request.model);
+            let mut extra_headers: Vec<(String, String)> = Vec::new();
+            let cache_key = session_cache_key(&request.prefix_hash, &request.session_id);
+            append_session_affinity_headers(
+                &compat,
+                &self.spec.headers,
+                &cache_key,
+                &mut extra_headers,
+            );
+
             for (idx, raw_url) in urls.iter().enumerate() {
                 let send_res = match crate::send_authorized_json_post(
                     &self.client,
                     &self.spec,
                     raw_url,
-                    &[],
+                    &extra_headers,
                     &body,
                     HTTP_HEADERS_TIMEOUT,
                 )
@@ -939,6 +954,33 @@ mod tests {
                     if name == "Read" && meta.get("thoughtSignature") == Some(&json!("sig_xyz"))
             )),
             "functionCall thoughtSignature must be captured in provider_meta"
+        );
+    }
+
+    #[test]
+    fn gemini_4_neon_emits_xhigh_thinking_level_while_carbon_clamps_to_high() {
+        let spec = ResolvedProviderSpec::from_catalog(
+            "gemini",
+            "google-generative",
+            "https://gateway.example.internal",
+            ResolvedAuth::None,
+        );
+        let provider = GoogleProvider::from_spec(spec, false);
+
+        let mut req_neon = crate::test_support::stream_request("gemini-4-neon", "ph");
+        req_neon.effort = ReasoningEffort::Xhigh;
+        let body_neon = provider.build_body(&req_neon);
+        assert_eq!(
+            body_neon.pointer("/generationConfig/thinkingConfig/thinkingLevel"),
+            Some(&json!("XHIGH"))
+        );
+
+        let mut req_carbon = crate::test_support::stream_request("gemini-4-carbon", "ph");
+        req_carbon.effort = ReasoningEffort::Xhigh;
+        let body_carbon = provider.build_body(&req_carbon);
+        assert_eq!(
+            body_carbon.pointer("/generationConfig/thinkingConfig/thinkingLevel"),
+            Some(&json!("HIGH"))
         );
     }
 }

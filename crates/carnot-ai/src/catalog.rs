@@ -374,9 +374,12 @@ pub struct CompatFlags {
     /// `OpenAI` 24-hour prompt cache retention (`"prompt_cache_retention": "24h"`).
     #[serde(default)]
     pub supports_prompt_cache_retention: Option<bool>,
-    /// `OpenAI` / Responses `xhigh` reasoning effort support.
+    /// `OpenAI` / Responses / Gemini `xhigh` reasoning effort support.
     #[serde(default)]
     pub supports_xhigh_reasoning: Option<bool>,
+    /// `OpenAI` / Responses `max` reasoning effort support (distinct from `xhigh`).
+    #[serde(default)]
+    pub supports_max_reasoning: Option<bool>,
     /// Anthropic `eager_input_streaming: true` on `Edit`/`Write` (default true on official Anthropic).
     #[serde(default)]
     pub supports_eager_input_streaming: Option<bool>,
@@ -387,6 +390,11 @@ pub struct CompatFlags {
     pub send_stream_options: Option<bool>,
     #[serde(default)]
     pub session_id_header: Option<String>,
+    /// Session-affinity header emitted only when `base_url` is overridden away from the catalog's
+    /// canonical upstream endpoint (keeps pooled multi-account gateways cache-sticky without
+    /// altering direct upstream wire requests).
+    #[serde(default)]
+    pub gateway_session_id_header: Option<String>,
     /// Optional server response header echoed back on subsequent requests of the same cache session
     /// for sticky backend cache-shard routing (e.g. `x-codex-turn-state`).
     #[serde(default)]
@@ -477,10 +485,12 @@ impl CompatFlags {
             supports_prompt_cache_key,
             supports_prompt_cache_retention,
             supports_xhigh_reasoning,
+            supports_max_reasoning,
             supports_eager_input_streaming,
             requires_thinking_signature,
             send_stream_options,
             session_id_header,
+            gateway_session_id_header,
             sticky_response_header,
             store,
             include_encrypted_reasoning,
@@ -705,11 +715,25 @@ impl ResolvedProviderSpec {
         if let Ok(catalog) = ProviderCatalog::embedded_arc()
             && let Some((_, entry)) = catalog.find_provider(&spec.provider_id)
         {
+            let is_custom_base = !spec.base_url.is_empty()
+                && !entry.base_url.is_empty()
+                && spec.base_url.trim_end_matches('/') != entry.base_url.trim_end_matches('/');
             spec.headers.clone_from(&entry.headers);
             spec.query_params.clone_from(&entry.query_params);
             spec.compat.clone_from(&entry.compat);
-            spec.base_compat = Some(entry.compat.clone());
-            spec.model_routes.clone_from(&entry.model_routes);
+            let mut base_compat = entry.compat.clone();
+            let mut routes = entry.model_routes.clone();
+            if !is_custom_base {
+                spec.compat.gateway_session_id_header = None;
+                base_compat.gateway_session_id_header = None;
+                for r in &mut routes {
+                    if let Some(ref mut rc) = r.compat {
+                        rc.gateway_session_id_header = None;
+                    }
+                }
+            }
+            spec.base_compat = Some(base_compat);
+            spec.model_routes = routes;
             spec.usage_map.clone_from(&entry.usage_map);
             spec.body_patch.clone_from(&entry.body_patch);
         }
@@ -1083,11 +1107,12 @@ impl ProviderCatalog {
             .or(entry.default_model.as_deref());
         let route = effective_model.and_then(|m| entry.match_model_route(m));
 
-        let mut base_url = route
+        let default_base_url = route
             .and_then(|r| r.base_url.as_ref())
             .filter(|u| !u.is_empty())
             .cloned()
             .unwrap_or_else(|| entry.base_url.clone());
+        let mut base_url = default_base_url.clone();
         for env_name in &entry.base_url_envs {
             if let Ok(val) = std::env::var(env_name)
                 && !val.trim().is_empty()
@@ -1096,6 +1121,9 @@ impl ProviderCatalog {
                 break;
             }
         }
+        let is_custom_base = !base_url.is_empty()
+            && !default_base_url.is_empty()
+            && base_url.trim_end_matches('/') != default_base_url.trim_end_matches('/');
 
         let project_id = entry.project_env.as_deref().and_then(|env_name| {
             std::env::var(env_name)
@@ -1136,10 +1164,21 @@ impl ProviderCatalog {
             .and_then(|r| r.betas.clone())
             .unwrap_or_else(|| entry.betas.clone());
 
-        let compat = match route.and_then(|r| r.compat.as_ref()) {
+        let mut compat = match route.and_then(|r| r.compat.as_ref()) {
             Some(rc) => entry.compat.merge_override(rc),
             None => entry.compat.clone(),
         };
+        let mut base_compat = entry.compat.clone();
+        let mut model_routes = entry.model_routes.clone();
+        if !is_custom_base {
+            compat.gateway_session_id_header = None;
+            base_compat.gateway_session_id_header = None;
+            for r in &mut model_routes {
+                if let Some(ref mut rc) = r.compat {
+                    rc.gateway_session_id_header = None;
+                }
+            }
+        }
 
         let usage_map = route
             .and_then(|r| r.usage_map.clone())
@@ -1173,8 +1212,8 @@ impl ProviderCatalog {
             cache_diagnosis_beta: entry.cache_diagnosis_beta.clone(),
             native_tool_search,
             compat,
-            base_compat: Some(entry.compat.clone()),
-            model_routes: entry.model_routes.clone(),
+            base_compat: Some(base_compat),
+            model_routes,
             usage_map,
             body_patch,
             subprocess: entry.subprocess.clone(),
@@ -1497,5 +1536,98 @@ mod tests {
         let (_, go) = cat.find_provider("opencode-go").expect("opencode-go");
         assert_eq!(go.base_url, "https://proxy.example.internal/v1");
         assert!(go.model_routes.is_empty());
+    }
+
+    #[test]
+    fn frontier_models_and_gateway_session_affinity_resolve_cleanly() {
+        let cat = ProviderCatalog::embedded().expect("embedded catalog");
+        for (model, exp_ctx, exp_out, exp_in_price, exp_max, exp_xhigh) in [
+            (
+                "gpt-6.2-sol",
+                922_000u64,
+                128_000u32,
+                2.0,
+                Some(true),
+                Some(true),
+            ),
+            (
+                "gpt-6.2-astra",
+                922_000,
+                128_000,
+                8.0,
+                Some(true),
+                Some(true),
+            ),
+            ("gemini-4-carbon", 1_048_576, 65_536, 4.0, None, None),
+            ("gemini-4-neon", 1_048_576, 65_536, 3.0, None, Some(true)),
+            (
+                "gemini-4-hydrogen",
+                1_048_576,
+                65_536,
+                1.5,
+                None,
+                Some(true),
+            ),
+        ] {
+            let entry = cat
+                .find_model(model)
+                .unwrap_or_else(|| panic!("missing catalog entry for {model}"));
+            assert_eq!(
+                entry.context_window,
+                Some(exp_ctx),
+                "{model} context_window"
+            );
+            assert_eq!(
+                entry.max_output_tokens,
+                Some(exp_out),
+                "{model} max_output_tokens"
+            );
+            let pricing = entry.pricing.expect("pricing");
+            assert!(
+                (pricing.input_per_mtok - exp_in_price).abs() < 1e-9,
+                "{model} input price"
+            );
+            assert!(
+                (pricing.cache_read_mult - 0.05).abs() < 1e-9,
+                "{model} cache read mult"
+            );
+            let ov = entry.compat_override.as_ref().expect("compat_override");
+            assert_eq!(
+                ov.supports_max_reasoning, exp_max,
+                "{model} supports_max_reasoning"
+            );
+            assert_eq!(
+                ov.supports_xhigh_reasoning, exp_xhigh,
+                "{model} supports_xhigh_reasoning"
+            );
+        }
+
+        // Canonical upstream base_url strips gateway_session_id_header; custom gateway keeps it.
+        let direct = ResolvedProviderSpec::from_catalog(
+            "anthropic",
+            "anthropic-messages",
+            "https://api.anthropic.com",
+            ResolvedAuth::None,
+        );
+        assert_eq!(
+            direct
+                .effective_compat("claude-opus-5-5")
+                .gateway_session_id_header,
+            None
+        );
+
+        let proxied = ResolvedProviderSpec::from_catalog(
+            "anthropic",
+            "anthropic-messages",
+            "https://gateway.example.internal",
+            ResolvedAuth::None,
+        );
+        assert_eq!(
+            proxied
+                .effective_compat("claude-opus-5-5")
+                .gateway_session_id_header
+                .as_deref(),
+            Some("x-session-affinity")
+        );
     }
 }

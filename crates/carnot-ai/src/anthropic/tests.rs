@@ -1001,3 +1001,35 @@ fn bp3_and_bp4_fall_back_when_target_has_no_cacheable_blocks() {
         "empty checkpoint falls back to preceding user block, thinking-only tail falls back to merged user block"
     );
 }
+
+#[test]
+fn gateway_session_affinity_header_only_sent_on_custom_base_url() {
+    let direct_spec = crate::catalog::ResolvedProviderSpec::from_catalog(
+        "anthropic",
+        "anthropic-messages",
+        "https://api.anthropic.com",
+        crate::catalog::ResolvedAuth::None,
+    );
+    let direct = AnthropicProvider::from_spec(direct_spec);
+    let req = server_call_request(vec![Message::user_text("hi")]);
+    assert!(
+        !direct
+            .request_headers(&req)
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-session-affinity"))
+    );
+
+    let gateway_spec = crate::catalog::ResolvedProviderSpec::from_catalog(
+        "anthropic",
+        "anthropic-messages",
+        "https://gateway.example.internal",
+        crate::catalog::ResolvedAuth::None,
+    );
+    let gateway = AnthropicProvider::from_spec(gateway_spec);
+    assert!(
+        gateway
+            .request_headers(&req)
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-session-affinity") && v.starts_with("carnot-"))
+    );
+}
