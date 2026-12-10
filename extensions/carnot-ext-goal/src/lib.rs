@@ -541,9 +541,12 @@ impl Module for GoalModule {
                     let would_stagnate = g.config.stagnation_limit > 0
                         && g.consecutive_same_failure.saturating_add(1)
                             >= g.config.stagnation_limit;
+                    let would_hit_max_iter =
+                        g.iterations.saturating_add(1) > g.config.max_iterations;
                     if g.revision == start_revision
                         && g.status == GoalStatus::Running
                         && !would_stagnate
+                        && !would_hit_max_iter
                         && g.last_failed_det_state_hash == Some(evidence.state_hash)
                     {
                         g.last_failed_det_fingerprint

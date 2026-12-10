@@ -731,9 +731,10 @@ impl Agent {
                         provider,
                         message,
                     }) if quota_parks < MAX_QUOTA_PARKS
-                        && let Some(wait_ms) =
-                            quota_park_wait_ms(ms, eff_cfg.quota_park_max_secs) =>
+                        && quota_park_wait_ms(ms, eff_cfg.quota_park_max_secs).is_some() =>
                     {
+                        let wait_ms =
+                            quota_park_wait_ms(ms, eff_cfg.quota_park_max_secs).unwrap_or(ms);
                         quota_parks = quota_parks.saturating_add(1);
                         let wait_secs = wait_ms.div_ceil(1_000);
                         let resume_at_ms = now_unix_ms().saturating_add(wait_ms);
@@ -955,6 +956,15 @@ impl Agent {
                     m.total_usage.add_assign(&usage);
                     add_cost_micros(&self.total_cost_micros, usage.cost_usd);
                 }
+                self.session
+                    .lock()
+                    .await
+                    .record_usage(turn_num, usage.clone())?;
+                self.events.push(AgentEvent::UsageRecorded {
+                    turn: turn_num,
+                    usage,
+                    rate_limits,
+                });
                 consecutive_emergency_compactions += 1;
                 last_compaction_turn = Some(turn_num);
                 self.discard_eager_launches(eager_launches);
