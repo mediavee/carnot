@@ -268,7 +268,9 @@ impl LspConn {
                 Duration::from_secs(QUERY_TIMEOUT_SECS),
             )
             .await;
-        init_res.as_ref()?;
+        if !matches!(init_res, Some(Ok(_))) {
+            return None;
+        }
         conn.notify("initialized", json!({})).await;
         Some(conn)
     }
@@ -285,11 +287,24 @@ impl LspConn {
         params: Value,
         timeout: Duration,
     ) -> Option<std::result::Result<Value, Value>> {
-        let never = std::future::pending();
-        match self.peer.request(method, params, timeout, never).await {
-            Ok(result) => Some(Ok(result)),
-            Err(PeerError::Rpc(error)) => Some(Err(error)),
-            Err(_) => None,
+        self.request_cancellable(method, params, timeout, std::future::pending())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn request_cancellable(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancel: impl std::future::Future<Output = ()>,
+    ) -> std::result::Result<Option<std::result::Result<Value, Value>>, CarnotError> {
+        match self.peer.request(method, params, timeout, cancel).await {
+            Ok(result) => Ok(Some(Ok(result))),
+            Err(PeerError::Rpc(error)) => Ok(Some(Err(error))),
+            Err(PeerError::Cancelled) => Err(CarnotError::Cancelled),
+            Err(_) => Ok(None),
         }
     }
 
@@ -696,10 +711,14 @@ impl LspQueryTool {
             }
         };
 
-        let resp = tokio::select! {
-            () = cancel.cancelled() => return Err(CarnotError::Cancelled),
-            r = conn.request(method, params, Duration::from_secs(QUERY_TIMEOUT_SECS)) => r,
-        };
+        let resp = conn
+            .request_cancellable(
+                method,
+                params,
+                Duration::from_secs(QUERY_TIMEOUT_SECS),
+                cancel.cancelled(),
+            )
+            .await?;
         let result = match resp {
             Some(Ok(result)) => result,
             Some(Err(err)) => return Ok(ToolOutput::err_text(format!("LSP error: {err}"))),

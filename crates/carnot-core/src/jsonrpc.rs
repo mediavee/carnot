@@ -68,6 +68,7 @@ mod peer {
     pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
     const WRITE_QUEUE: usize = 256;
+    const REPLY_QUEUE: usize = 64;
 
     /// How messages are delimited on the wire.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +185,18 @@ mod peer {
         Ok(serde_json::from_slice(buf).ok())
     }
 
+    /// Removes `id` from `pending` whenever a request returns or its future is dropped.
+    struct PendingGuard<'a> {
+        pending: &'a Pending,
+        id: u64,
+    }
+
+    impl Drop for PendingGuard<'_> {
+        fn drop(&mut self) {
+            lock(self.pending).remove(&self.id);
+        }
+    }
+
     /// Multiplexed JSON-RPC 2.0 connection: any number of requests may be in flight, each matched
     /// to its reply by `id`, while a [`PeerHandler`] serves what the remote side initiates.
     ///
@@ -221,12 +234,29 @@ mod peer {
             W: AsyncWrite + Unpin + Send + 'static,
         {
             let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(WRITE_QUEUE);
+            let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(REPLY_QUEUE);
             let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
             let read_closed = Arc::new(AtomicBool::new(false));
 
-            // Dropping `write_rx` when the sink fails is what marks the write side closed.
+            // Dropping `write_rx` when the sink fails marks the write side closed. Server-request
+            // replies travel on their own bounded channel and take priority over client traffic so
+            // a saturated outgoing queue never stalls the reader or spawns unbounded tasks.
             tokio::spawn(async move {
-                while let Some(bytes) = write_rx.recv().await {
+                loop {
+                    let bytes = tokio::select! {
+                        biased;
+                        reply = reply_rx.recv() => match reply {
+                            Some(b) => b,
+                            None => match write_rx.recv().await {
+                                Some(b) => b,
+                                None => break,
+                            },
+                        },
+                        req = write_rx.recv() => match req {
+                            Some(b) => b,
+                            None => break,
+                        },
+                    };
                     if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
                         break;
                     }
@@ -235,14 +265,14 @@ mod peer {
 
             let closed_r = Arc::clone(&read_closed);
             let pending_r = Arc::clone(&pending);
-            let reply_tx = write_tx.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(reader);
                 let mut buf = Vec::with_capacity(4096);
                 loop {
                     match read_message(&mut reader, framing, max_message_bytes, &mut buf).await {
                         Ok(Some(message)) => {
-                            dispatch(&message, framing, handler.as_ref(), &pending_r, &reply_tx);
+                            dispatch(&message, framing, handler.as_ref(), &pending_r, &reply_tx)
+                                .await;
                         }
                         Ok(None) => {}
                         Err(()) => break,
@@ -305,29 +335,38 @@ mod peer {
         ) -> Reply {
             let (tx, rx) = oneshot::channel();
             lock(&self.pending).insert(id, tx);
+            let _guard = PendingGuard {
+                pending: &self.pending,
+                id,
+            };
             if self.read_closed.load(Ordering::Acquire) {
-                lock(&self.pending).remove(&id);
                 return Err(PeerError::ReadClosed);
             }
             let frame = encode(self.framing, &rpc_request(id, method, params));
-            if self.write_tx.send(frame).await.is_err() {
-                lock(&self.pending).remove(&id);
+            let sleep = tokio::time::sleep(timeout);
+            tokio::pin!(sleep);
+            tokio::pin!(cancel);
+
+            let sent = tokio::select! {
+                () = &mut cancel => return Err(PeerError::Cancelled),
+                () = &mut sleep => return Err(PeerError::Timeout),
+                res = self.write_tx.send(frame) => res,
+            };
+            if sent.is_err() {
                 return Err(PeerError::WriteClosed);
             }
-            let reply = tokio::select! {
-                () = cancel => Err(PeerError::Cancelled),
-                waited = tokio::time::timeout(timeout, rx) => match waited {
-                    Ok(Ok(reply)) => reply,
-                    Ok(Err(_)) => Err(PeerError::ReadClosed),
-                    Err(_) => Err(PeerError::Timeout),
+            tokio::select! {
+                () = &mut cancel => Err(PeerError::Cancelled),
+                () = &mut sleep => Err(PeerError::Timeout),
+                waited = rx => match waited {
+                    Ok(reply) => reply,
+                    Err(_) => Err(PeerError::ReadClosed),
                 },
-            };
-            lock(&self.pending).remove(&id);
-            reply
+            }
         }
     }
 
-    fn dispatch(
+    async fn dispatch(
         message: &Value,
         framing: Framing,
         handler: &dyn PeerHandler,
@@ -345,14 +384,9 @@ mod peer {
                     Err((code, text)) => rpc_err(id.clone(), code, text),
                 };
                 let frame = encode(framing, &reply);
-                // A full queue must not stall the reader: the replies it is waiting to route
-                // may be what unblocks the writer's peer.
-                if let Err(mpsc::error::TrySendError::Full(frame)) = reply_tx.try_send(frame) {
-                    let reply_tx = reply_tx.clone();
-                    tokio::spawn(async move {
-                        let _ = reply_tx.send(frame).await;
-                    });
-                }
+                // Bounded backpressure on the dedicated reply channel: avoids spawning unbounded
+                // tasks while remaining independent of a full client request queue.
+                let _ = reply_tx.send(frame).await;
             }
             (Some(method), None) => handler.on_notification(method, params),
             (None, Some(id)) => {
@@ -510,6 +544,50 @@ mod peer {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             assert!(peer.is_closed(), "a message over the limit ends the stream");
+        }
+
+        #[tokio::test]
+        async fn dropped_request_and_saturated_writer_enforce_bounds_without_leaks() {
+            let (peer, _handler, mut to_peer, _from_peer) = peer(Framing::Lines);
+
+            // Dropping a pending request future immediately removes its waiter.
+            let _ = tokio::time::timeout(
+                Duration::from_millis(10),
+                peer.request("dropped", json!({}), Duration::from_secs(5), pending()),
+            )
+            .await;
+            assert!(
+                lock(&peer.pending).is_empty(),
+                "dropped future must not leak a pending waiter"
+            );
+
+            // Saturate the outgoing duplex buffer + bounded write queue without reading `_from_peer`.
+            let big = json!({ "pad": "x".repeat(4096) });
+            for _ in 0..(WRITE_QUEUE + 32) {
+                let frame = encode(Framing::Lines, &rpc_notify("flood", big.clone()));
+                if peer.write_tx.try_send(frame).is_err() {
+                    break;
+                }
+            }
+            // Even when write_tx is full, timeout and cancel still take effect promptly.
+            let timed_out = peer
+                .request("blocked", json!({}), Duration::from_millis(20), pending())
+                .await;
+            assert!(matches!(timed_out, Err(PeerError::Timeout)));
+            let cancelled = peer
+                .request("blocked", json!({}), Duration::from_secs(5), async {})
+                .await;
+            assert!(matches!(cancelled, Err(PeerError::Cancelled)));
+            assert!(
+                lock(&peer.pending).is_empty(),
+                "timed-out and cancelled requests while writer is full must not leak"
+            );
+
+            // Incoming server request still parses and queues cleanly on the dedicated reply channel.
+            to_peer
+                .write_all(format!("{}\n", rpc_request(99, "echo", json!({"ok": 1}))).as_bytes())
+                .await
+                .expect("write server request");
         }
     }
 }

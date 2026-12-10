@@ -193,6 +193,21 @@ impl StdioActor {
         cancel: CancellationToken,
         on_progress: Option<ProgressCallback>,
     ) -> std::result::Result<Value, TransportError> {
+        struct ProgressGuard<'a> {
+            progress: &'a Mutex<HashMap<String, ProgressCallback>>,
+            token: Option<String>,
+        }
+
+        impl Drop for ProgressGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(tok) = self.token.take()
+                    && let Ok(mut pm) = self.progress.lock()
+                {
+                    pm.remove(&tok);
+                }
+            }
+        }
+
         let id = self.peer.reserve_id();
         let prog_token = on_progress.map(|cb| {
             let tok = format!("pt-{id}");
@@ -202,16 +217,15 @@ impl StdioActor {
             }
             tok
         });
+        let _progress_guard = ProgressGuard {
+            progress: &self.progress,
+            token: prog_token,
+        };
 
         let reply = self
             .peer
             .request_with_id(id, method, params, timeout, cancel.cancelled())
             .await;
-        if let Some(tok) = &prog_token
-            && let Ok(mut pm) = self.progress.lock()
-        {
-            pm.remove(tok);
-        }
 
         let failure = match reply {
             Ok(result) => return Ok(result),

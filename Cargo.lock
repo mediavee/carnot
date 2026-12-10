@@ -298,6 +298,7 @@ dependencies = [
  "blake3",
  "carnot-core",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "uuid",

@@ -112,15 +112,18 @@ pub fn atomic_write(
         FileMode::Private => None,
     };
     let tmp = temp_sibling(path);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if mode == FileMode::Private || existing_perms.is_some() {
+        // Create owner-only while writing so replacing a private file never briefly exposes
+        // content under a wider umask; `PreserveExisting` restores the target mode before rename.
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    // Open before installing cleanup so an `AlreadyExists` error never removes someone else's file.
+    let mut file = opts.open(&tmp)?;
     let written = (|| {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        if mode == FileMode::Private {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
         file.write_all(bytes)?;
         match durability {
             Durability::None => {}
@@ -141,16 +144,22 @@ pub fn atomic_write(
     written
 }
 
-/// Exclusive advisory lock on a lockfile, released when the guard drops.
+/// Advisory lock on a lockfile (exclusive or shared), released when the guard drops.
 #[derive(Debug)]
 pub struct FileLock {
     file: File,
 }
 
 impl FileLock {
-    /// Opens (creating it owner-only if missing) and locks `lock_path`, blocking until the lock
-    /// is free. The parent directory must exist.
-    pub fn acquire(lock_path: &Path) -> io::Result<Self> {
+    fn open_lockfile(lock_path: &Path) -> io::Result<File> {
+        if let Ok(meta) = fs::symlink_metadata(lock_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to lock symlink",
+            ));
+        }
         let mut opts = OpenOptions::new();
         opts.create(true).truncate(false).read(true).write(true);
         #[cfg(unix)]
@@ -158,8 +167,22 @@ impl FileLock {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let file = opts.open(lock_path)?;
+        opts.open(lock_path)
+    }
+
+    /// Opens (creating it owner-only if missing) and exclusively locks `lock_path`, blocking
+    /// until the lock is free. The parent directory must exist.
+    pub fn acquire(lock_path: &Path) -> io::Result<Self> {
+        let file = Self::open_lockfile(lock_path)?;
         file.lock()?;
+        Ok(Self { file })
+    }
+
+    /// Opens (creating it owner-only if missing) and takes a shared lock on `lock_path`,
+    /// blocking while an exclusive holder owns it. The parent directory must exist.
+    pub fn acquire_shared(lock_path: &Path) -> io::Result<Self> {
+        let file = Self::open_lockfile(lock_path)?;
+        file.lock_shared()?;
         Ok(Self { file })
     }
 }

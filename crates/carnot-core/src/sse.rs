@@ -2,20 +2,68 @@
 
 use std::borrow::Cow;
 
-/// Finds the next blank-line delimiter (`\n\n` or `\r\n\r\n`) in `buf`, as
-/// `(frame_len, delimiter_len)`.
+/// Finds the next SSE blank-line delimiter (two consecutive EOLs where an EOL is `\r\n`, `\n`,
+/// or `\r`) in `buf`, returning `(frame_len, delimiter_len)`.
+///
+/// When a trailing `\r` could still combine with a following `\n` from the next chunk, returns
+/// `None` so callers wait for the next byte (or flush via `SseDecoder::finish` at EOF).
 pub fn find_frame_end(buf: &[u8]) -> Option<(usize, usize)> {
     let mut i = 0;
     while i + 1 < buf.len() {
-        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
-            return Some((i, 2));
-        }
-        if buf[i] == b'\r' && buf[i..].starts_with(b"\r\n\r\n") {
-            return Some((i, 4));
+        match (buf[i], buf[i + 1]) {
+            (b'\n', b'\n') => return Some((i, 2)),
+            (b'\n' | b'\r', b'\r') => {
+                if i + 2 < buf.len() {
+                    let delim = if buf[i + 2] == b'\n' { 3 } else { 2 };
+                    return Some((i, delim));
+                }
+                return None;
+            }
+            (b'\r', b'\n') => {
+                if i + 2 < buf.len() {
+                    if buf[i + 2] == b'\n' {
+                        return Some((i, 3));
+                    }
+                    if buf[i + 2] == b'\r' {
+                        if i + 3 < buf.len() {
+                            let delim = if buf[i + 3] == b'\n' { 4 } else { 3 };
+                            return Some((i, delim));
+                        }
+                        return None;
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            _ => {}
         }
         i += 1;
     }
     None
+}
+
+/// Splits SSE text on any WHATWG line ending (`\r\n`, `\n`, or standalone `\r`).
+fn sse_lines(text: &str) -> impl Iterator<Item = &str> {
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        if pos >= bytes.len() {
+            return None;
+        }
+        let start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+            pos += 1;
+        }
+        let line = &text[start..pos];
+        if pos < bytes.len() {
+            if bytes[pos] == b'\r' && pos + 1 < bytes.len() && bytes[pos + 1] == b'\n' {
+                pos += 2;
+            } else {
+                pos += 1;
+            }
+        }
+        Some(line)
+    })
 }
 
 /// Value of `field` on one SSE line (`field:value`). The specification removes a single leading
@@ -44,9 +92,7 @@ impl<'a> SseEvent<'a> {
     }
 
     fn fields<'s>(&'s self, field: &'s str) -> impl Iterator<Item = &'s str> {
-        self.raw
-            .lines()
-            .filter_map(move |line| field_value(line.trim_end_matches('\r'), field))
+        sse_lines(&self.raw).filter_map(move |line| field_value(line, field))
     }
 
     /// The `data` lines joined with `\n`, or `None` for an event that carries none (comments,
@@ -160,7 +206,37 @@ mod tests {
     fn finds_lf_and_crlf_delimiters() {
         assert_eq!(find_frame_end(b"data: {}\n\nrest"), Some((8, 2)));
         assert_eq!(find_frame_end(b"data: {}\r\n\r\nrest"), Some((8, 4)));
+        assert_eq!(find_frame_end(b"data: {}\n\r\nrest"), Some((8, 3)));
+        assert_eq!(find_frame_end(b"data: {}\r\n\nrest"), Some((8, 3)));
+        assert_eq!(find_frame_end(b"data: {}\r\rrest"), Some((8, 2)));
+        assert_eq!(find_frame_end(b"data: {}\r\r\nrest"), Some((8, 3)));
         assert_eq!(find_frame_end(b"data: {}\r\n"), None);
+    }
+
+    #[test]
+    fn decodes_mixed_and_cr_only_line_endings_at_every_byte_boundary() {
+        let wire = "data: a\n\r\ndata: b\r\n\ndata: c1\rdata: c2\r\rdata: d\r\r\ndata: e\n\n";
+        let expected = vec![
+            Some("a".to_string()),
+            Some("b".to_string()),
+            Some("c1\nc2".to_string()),
+            Some("d".to_string()),
+            Some("e".to_string()),
+        ];
+        for split in 1..wire.len() {
+            let mut dec = SseDecoder::new();
+            let mut got = Vec::new();
+            for chunk in wire.as_bytes().chunks(split) {
+                dec.push(chunk);
+                got.extend(events(&mut dec));
+            }
+            if let Some(tail) = dec.finish()
+                && let Some(d) = tail.data()
+            {
+                got.push(Some(d.into_owned()));
+            }
+            assert_eq!(got, expected, "chunk size {split}");
+        }
     }
 
     #[test]

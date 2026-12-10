@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const HTTP_HEADERS_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Turns a non-success HTTP response into the error `Provider::stream` returns.
 pub(crate) async fn http_error(provider_id: &str, resp: reqwest::Response) -> CarnotError {
@@ -134,6 +135,10 @@ pub(crate) async fn drive_sse<S: SseSink>(
         };
         let eof = match chunk {
             Some(Ok(bytes)) => {
+                if decoder.pending_len().saturating_add(bytes.len()) > MAX_SSE_EVENT_BYTES {
+                    send_error(tx, "SSE stream buffer exceeded 16 MiB limit", true).await;
+                    return false;
+                }
                 decoder.push(&bytes);
                 false
             }

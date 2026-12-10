@@ -279,7 +279,7 @@ fn enforce_landlock(spec: &LandlockSpec) -> std::result::Result<(), String> {
         ro_paths.push(ca.clone());
     }
 
-    let ro_paths: Vec<PathBuf> = ro_paths.into_iter().filter(|p| p.exists()).collect();
+    ro_paths.retain(|p| p.exists());
 
     let mut rw_paths: Vec<PathBuf> =
         Vec::with_capacity(1 + spec.extra_writable_roots.len() + spec.frozen_git_write_dirs.len());
