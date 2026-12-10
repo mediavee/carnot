@@ -1289,16 +1289,30 @@ async fn conformance_grok_4_7_responses_sticky_conv_header_and_muse_meta_respons
         310_000
     );
 
-    let oai_raw: Arc<dyn Provider> = Arc::new(OpenAiResponsesProvider::from_spec(spec_for(
-        &catalog,
-        "openai-responses",
-        "http://127.0.0.1:9".into(),
-    )));
+    let oai_raw: Arc<dyn Provider> =
+        Arc::new(OpenAiResponsesProvider::from_spec(resolve_spec_no_env(
+            &catalog,
+            "openai-responses",
+            "gpt-5.4",
+            Some("http://127.0.0.1:9"),
+        )));
     let oai_resilient = crate::retry::ResilientProvider::new(vec![oai_raw]);
     assert_eq!(
         oai_resilient.rolling_cache_ttl_ms("gpt-5.4", CacheTtl::Hybrid),
         86_410_000,
         "OpenAI 24h prompt_cache_retention must not be cold-pruned after 5m"
+    );
+    let oai_57: Arc<dyn Provider> =
+        Arc::new(OpenAiResponsesProvider::from_spec(resolve_spec_no_env(
+            &catalog,
+            "openai-responses",
+            "gpt-5.7",
+            Some("http://127.0.0.1:9"),
+        )));
+    assert_eq!(
+        oai_57.rolling_cache_ttl_ms("gpt-5.7", CacheTtl::Hybrid),
+        310_000,
+        "models without prompt_cache_retention must use the default rolling TTL"
     );
 }
 
@@ -1307,6 +1321,8 @@ fn conformance_openai_routes_reasoning_models_to_responses_with_sticky_headers()
     let catalog = ProviderCatalog::embedded().expect("embedded catalog");
     for model in [
         "gpt-6.2-sol",
+        "gpt-5.7",
+        "gpt-5.6",
         "gpt-5.4",
         "o3",
         "o4-mini",

@@ -66,26 +66,28 @@ impl OpenAiResponsesProvider {
             .ok()
             .and_then(|g| g.get(cache_key).cloned())
     }
+}
 
-    fn record_sticky_header(&self, cache_key: String, raw: &str) {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > MAX_STICKY_HEADER_BYTES
-            || !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
-        {
-            return;
-        }
-        if let Ok(mut g) = self.sticky_headers.lock() {
-            if g.len() >= MAX_TRACKED_SESSIONS
-                && !g.contains_key(&cache_key)
-                && let Some(evict_key) = g.keys().next().cloned()
-            {
-                g.remove(&evict_key);
-            }
-            g.insert(cache_key, trimmed.to_string());
-        }
+fn record_sticky_value(map: &Mutex<HashMap<String, String>>, key: String, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_STICKY_HEADER_BYTES
+        || !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        return;
     }
+    if let Ok(mut g) = map.lock() {
+        if g.len() >= MAX_TRACKED_SESSIONS
+            && !g.contains_key(&key)
+            && let Some(evict_key) = g.keys().next().cloned()
+        {
+            g.remove(&evict_key);
+        }
+        g.insert(key, trimmed.to_string());
+    }
+}
 
+impl OpenAiResponsesProvider {
     pub fn build_body(&self, req: &ProviderRequest) -> Value {
         let compat = self.spec.effective_compat(&req.model);
         let sys_role = if compat.supports_developer_role.unwrap_or(true) {
@@ -392,23 +394,35 @@ impl Provider for OpenAiResponsesProvider {
                 return Err(http_error(&self.spec.provider_id, resp).await);
             }
 
-            if let Some(ref sticky_hdr) = compat.sticky_response_header
-                && let Some(turn_id) = sticky_turn
-                && let Some(val) = resp
+            let pending_sticky = compat.sticky_response_header.as_ref().and_then(|hdr| {
+                let turn_id = sticky_turn.clone()?;
+                let val = resp
                     .headers()
-                    .get(sticky_hdr.as_str())
+                    .get(hdr.as_str())
                     .and_then(|v| v.to_str().ok())
-            {
-                self.record_sticky_header(turn_id, val);
-            }
+                    .map(str::to_string);
+                Some((turn_id, val))
+            });
 
             let (tx, rx) = mpsc::channel(64);
             let pricing = self.spec.effective_pricing(&request.model);
             let origin = ContentOrigin::new(API_ID, &self.spec.provider_id, &request.model);
+            let sticky_map = Arc::clone(&self.sticky_headers);
 
             tokio::spawn(async move {
                 let mut sink = ResponsesSink::default();
-                if drive_sse(resp, &cancel, &tx, SseUnit::Event, &mut sink).await {
+                let sse_ok = drive_sse(resp, &cancel, &tx, SseUnit::Event, &mut sink).await;
+                let completed = sse_ok && sink.saw_completed;
+                if let Some((turn_id, maybe_val)) = pending_sticky {
+                    if completed {
+                        if let Some(val) = maybe_val {
+                            record_sticky_value(&sticky_map, turn_id, &val);
+                        }
+                    } else if let Ok(mut g) = sticky_map.lock() {
+                        g.remove(&turn_id);
+                    }
+                }
+                if sse_ok {
                     sink.finish(&tx, &origin, pricing).await;
                 }
             });
@@ -873,7 +887,7 @@ mod tests {
 
         let srv = tokio::spawn(async move {
             let sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n";
-            for step in 0..5 {
+            for step in 0..7 {
                 let (mut sock, _) = listener.accept().await.expect("accept");
                 let mut buf = vec![0u8; 8192];
                 let n = sock.read(&mut buf).await.expect("read");
@@ -895,10 +909,22 @@ mod tests {
                     sock.write_all(resp.as_bytes()).await.expect("write");
                     continue;
                 }
+                if step == 5 {
+                    // Truncated SSE stream (no response.completed) carrying a sticky header must
+                    // clear the turn token instead of committing it for retries.
+                    let truncated = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-codex-turn-state: shard-interrupted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{truncated}",
+                        truncated.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.expect("write");
+                    continue;
+                }
                 let sticky_out = match step {
                     0 => "x-codex-turn-state: shard-token-1\r\n",
                     // Control/space value must be ignored so the previous valid token stays intact.
                     1 => "x-codex-turn-state: bad token with space\r\n",
+                    4 => "x-codex-turn-state: shard-token-2\r\n",
                     _ => "",
                 };
                 let resp = format!(
@@ -946,17 +972,40 @@ mod tests {
             .stream(req_t1.clone(), CancellationToken::new())
             .await;
         assert!(err.is_err());
+        // Step 4 captures shard-token-2; step 5 truncates mid-SSE and must clear turn state!
+        let _ = collect_stream(
+            provider
+                .stream(req_t1.clone(), CancellationToken::new())
+                .await
+                .expect("step 4"),
+        )
+        .await;
+        let mut truncated_rx = provider
+            .stream(req_t1.clone(), CancellationToken::new())
+            .await
+            .expect("step 5");
+        let mut saw_truncated_err = false;
+        while let Some(ev) = truncated_rx.recv().await {
+            if let StreamEvent::Error { retryable, .. } = ev {
+                assert!(retryable, "truncated SSE stream error must be retryable");
+                saw_truncated_err = true;
+            }
+        }
+        assert!(
+            saw_truncated_err,
+            "truncated SSE stream must emit StreamEvent::Error"
+        );
         let _ = collect_stream(
             provider
                 .stream(req_t1, CancellationToken::new())
                 .await
-                .expect("step 4"),
+                .expect("step 6"),
         )
         .await;
         srv.await.expect("server");
 
         let recorded = seen_headers.lock().expect("lock").clone();
-        assert_eq!(recorded.len(), 5);
+        assert_eq!(recorded.len(), 7);
         assert!(
             recorded[0]
                 .0
@@ -985,6 +1034,15 @@ mod tests {
         assert_eq!(
             recorded[4].1, None,
             "HTTP error must clear stale sticky token before retry/failover"
+        );
+        assert_eq!(
+            recorded[5].1.as_deref(),
+            Some("shard-token-2"),
+            "step 5 sends token captured on step 4"
+        );
+        assert_eq!(
+            recorded[6].1, None,
+            "truncated SSE stream must clear sticky turn state before retry"
         );
     }
 }

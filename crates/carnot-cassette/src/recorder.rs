@@ -324,6 +324,10 @@ impl Provider for RecordingProvider {
         self.inner.supports_native_tool_search()
     }
 
+    fn clear_sticky_turn(&self, turn_id: &str) {
+        self.inner.clear_sticky_turn(turn_id);
+    }
+
     fn web_capabilities(&self, model: &str) -> ProviderWebCapabilities {
         self.inner.web_capabilities(model)
     }

@@ -975,7 +975,7 @@ impl Tool for SubagentTool {
             match run_res {
                 Ok(outcome) => {
                     let cost = outcome.metrics.total_usage.cost_usd.max(recorded_cost);
-                    let mut summary = outcome.final_text;
+                    let mut summary = carnot_cas::redact_secrets(&outcome.final_text);
                     if summary.chars().count() > MAX_SUBAGENT_SUMMARY_CHARS {
                         summary = summary.chars().take(MAX_SUBAGENT_SUMMARY_CHARS).collect();
                         summary.push_str("\n[... subagent summary truncated ...]");
@@ -1030,16 +1030,17 @@ impl Tool for SubagentTool {
                     };
                     Ok(ToolOutput::ok_text(report).with_details(report_to_details(&rep)))
                 }
-                Err(e) => Ok(
-                    ToolOutput::err_text(format!("Subagent failed: {e}")).with_details(json!({
-                        "provider": plan.provider_id,
-                        "model": plan.config.model,
-                        "fork": plan.fork,
-                        "isolated_worktree": plan.isolated,
-                        "cost_usd": recorded_cost,
-                        "finished": true,
-                    })),
-                ),
+                Err(e) => Ok(ToolOutput::err_text(carnot_cas::redact_secrets(&format!(
+                    "Subagent failed: {e}"
+                )))
+                .with_details(json!({
+                    "provider": plan.provider_id,
+                    "model": plan.config.model,
+                    "fork": plan.fork,
+                    "isolated_worktree": plan.isolated,
+                    "cost_usd": recorded_cost,
+                    "finished": true,
+                }))),
             }
         })
     }

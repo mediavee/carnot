@@ -62,13 +62,18 @@ pub(crate) async fn build_agent_for_inspect(
             let caps = cat
                 .find_provider(&provider_id)
                 .map(|(_, entry)| {
-                    let route = entry.match_model_route(model_hint);
+                    let effective_model = if model_hint.is_empty() {
+                        entry.default_model.as_deref().unwrap_or("")
+                    } else {
+                        model_hint
+                    };
+                    let route = entry.match_model_route(effective_model);
                     let mut compat = entry.compat.clone();
                     if let Some(rc) = route.and_then(|r| r.compat.as_ref()) {
                         compat = compat.merge_override(rc);
                     }
                     if let Some(ov) = cat
-                        .find_model(model_hint)
+                        .find_model(effective_model)
                         .and_then(|m| m.compat_override.as_ref())
                     {
                         compat = compat.merge_override(ov);
@@ -92,6 +97,7 @@ pub(crate) async fn build_agent_for_inspect(
     inspect_cli.no_session = true;
     inspect_cli.resume = None;
     inspect_cli.continue_last = false;
+    inspect_cli.record = None;
     inspect_cli.no_mcp = true;
     inspect_cli.mcp_configs.clear();
     inspect_cli.trust_workspace_mcp = false;

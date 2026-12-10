@@ -558,13 +558,19 @@ impl TuiApp {
                     format!("Side question (cache-warm): {preview}"),
                     None,
                 );
+                self.next_side_req_id = self.next_side_req_id.wrapping_add(1);
+                let req_id = self.next_side_req_id;
                 let agent = Arc::clone(&self.agent);
                 let tx = self.ui_tx.clone();
                 let handle = tokio::spawn(async move {
                     let result = agent.ask_side_question(&question).await;
-                    let _ = tx.send(UiMsg::SideQuestionFinished { question, result });
+                    let _ = tx.send(UiMsg::SideQuestionFinished {
+                        req_id,
+                        question,
+                        result,
+                    });
                 });
-                self.side_task = Some(handle.abort_handle());
+                self.side_task = Some((req_id, handle.abort_handle()));
             }
             "compact" => {
                 if self.running || self.compacting {

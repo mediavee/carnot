@@ -414,7 +414,18 @@ pub async fn run_tui(agent: Arc<Agent>, launch: TuiLaunchInfo) -> i32 {
                         }
                     }
                 }
-                UiMsg::SideQuestionFinished { question, result } => {
+                UiMsg::SideQuestionFinished {
+                    req_id,
+                    question,
+                    result,
+                } => {
+                    if app
+                        .side_task
+                        .as_ref()
+                        .is_none_or(|(active_id, _)| *active_id != req_id)
+                    {
+                        continue;
+                    }
                     app.side_task = None;
                     app.refresh_agent_snapshot().await;
                     match result {
@@ -479,6 +490,9 @@ pub async fn run_tui(agent: Arc<Agent>, launch: TuiLaunchInfo) -> i32 {
 
     stop_flag.store(true, Ordering::Relaxed);
     ev_task.abort();
+    if let Some((_, side)) = app.side_task.take() {
+        side.abort();
+    }
     if app.running {
         agent.abort().await;
     }

@@ -263,11 +263,7 @@ fn format_message_body_unclipped(msg: &Message, include_tool_outputs: bool) -> S
             ContentBlock::ToolUse {
                 id, name, input, ..
             } => {
-                let args = redact_secrets(&input.to_string());
-                parts.push(format!(
-                    "[tool_use {name} id={id} input={}]",
-                    clip_chars(&args, 600)
-                ));
+                parts.push(format!("[tool_use {name} id={id} input={input}]"));
             }
             ContentBlock::ToolResult {
                 tool_use_id,
@@ -485,6 +481,39 @@ mod tests {
         assert!(
             !text.contains("MIIEpAIBAAKCAQEA"),
             "long PEM private key body must be redacted before clipping: {text}"
+        );
+
+        // Deep marker past 600 chars inside a ToolUse JSON argument must also match `query`.
+        let mut store2 = SessionStore::create(None, "m".into(), "sys".into(), vec![]).expect("new");
+        let pad = "a".repeat(800);
+        store2
+            .push_message(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "tc_deep".into(),
+                    name: "Bash".into(),
+                    input: json!({ "command": format!("echo {pad} DEEP_ARG_NEEDLE_77") }),
+                    invalid_json: None,
+                    provider_meta: None,
+                    origin: None,
+                }],
+            })
+            .expect("push");
+        let arc_store2 = Arc::new(Mutex::new(store2));
+        let slot2: SharedSessionRef = Arc::new(OnceLock::new());
+        let _ = slot2.set(Arc::downgrade(&arc_store2));
+        let tool2 = ReadTranscriptTool::new(slot2);
+        let out2 = tool2
+            .execute(
+                json!({ "query": "deep_arg_needle_77" }),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("exec2");
+        let text2 = format!("{:?}", out2.blocks);
+        assert!(
+            text2.contains("DEEP_ARG_NEEDLE_77"),
+            "query must search full unclipped ToolUse arguments: {text2}"
         );
     }
 }

@@ -678,24 +678,7 @@ impl Fleet {
         // Redact secrets once at ingress so inline push, digest previews, and on-demand pulls
         // all enforce identical secret hygiene.
         let safe_message = carnot_cas::redact_secrets(message);
-        {
-            let mut archive = self
-                .archived_inbox
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !archive.contains_key(&from)
-                && archive.len() >= MAX_RETAINED_WORKERS
-                && let Some(evict) = archive.keys().next().cloned()
-            {
-                archive.remove(&evict);
-            }
-            let hist = archive.entry(from.clone()).or_default();
-            if hist.len() >= MAX_INBOX_MESSAGES {
-                hist.pop_front();
-            }
-            hist.push_back(safe_message.clone());
-        }
-        {
+        let active_senders: std::collections::HashSet<String> = {
             let mut q = self
                 .coordinator_inbox
                 .lock()
@@ -704,9 +687,34 @@ impl Fleet {
                 q.pop_front();
             }
             q.push_back(InboxMessage {
-                from,
-                message: safe_message,
+                from: from.clone(),
+                message: safe_message.clone(),
             });
+            q.iter().map(|m| m.from.clone()).collect()
+        };
+        {
+            let mut archive = self
+                .archived_inbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Match `coordinator_inbox` capacity (`MAX_INBOX_MESSAGES`) and never evict a sender
+            // that still has a message queued in `coordinator_inbox`, so every digest preview is
+            // guaranteed pullable via `Subagent{"job":"<name>"}`.
+            while !archive.contains_key(&from) && archive.len() >= MAX_INBOX_MESSAGES {
+                let Some(evict) = archive
+                    .keys()
+                    .find(|k| !active_senders.contains(k.as_str()))
+                    .cloned()
+                else {
+                    break;
+                };
+                archive.remove(&evict);
+            }
+            let hist = archive.entry(from).or_default();
+            if hist.len() >= MAX_INBOX_MESSAGES {
+                hist.pop_front();
+            }
+            hist.push_back(safe_message);
         }
         self.bump_epoch_and_notify();
     }
@@ -1080,7 +1088,9 @@ pub fn spawn_worker_turn(
 
             let (report, next_state) = match run_res {
                 Ok(outcome) => {
-                    let mut summary = outcome.final_text;
+                    // Redact secrets BEFORE truncating so multi-KB PEM keys never lose their END
+                    // marker before redaction runs.
+                    let mut summary = carnot_cas::redact_secrets(&outcome.final_text);
                     if summary.chars().count() > MAX_SUBAGENT_SUMMARY_CHARS {
                         summary = summary.chars().take(MAX_SUBAGENT_SUMMARY_CHARS).collect();
                         summary.push_str("\n[... subagent summary truncated ...]");
@@ -1148,7 +1158,10 @@ pub fn spawn_worker_turn(
                     (rep, WorkerState::Idle)
                 }
                 Err(e) => {
-                    let msg = format!("Subagent `{}` failed: {e}", worker.name);
+                    let msg = carnot_cas::redact_secrets(&format!(
+                        "Subagent `{}` failed: {e}",
+                        worker.name
+                    ));
                     let rep = WorkerReport {
                         worker_name: worker.name.clone(),
                         report: msg.clone(),
@@ -1416,5 +1429,19 @@ mod tests {
         assert_eq!(digest.len(), 1);
         assert!(digest[0].starts_with("[worker-digest untrusted · 9 updates"));
         assert!(digest[0].contains("Subagent{\"job\":\"w-0\"}"));
+
+        // 33+ distinct senders up to MAX_INBOX_MESSAGES (64) must ALL remain pullable!
+        let fleet33 = Fleet::new(None);
+        for i in 0..40 {
+            fleet33.push_coordinator_message(format!("sender-{i:02}"), &format!("hello-{i}"));
+        }
+        for i in 0..40 {
+            let pulled = fleet33.recent_inbox_for(&format!("sender-{i:02}"));
+            assert_eq!(
+                pulled,
+                vec![format!("hello-{i}")],
+                "sender-{i:02} must not be evicted while queued in coordinator_inbox"
+            );
+        }
     }
 }

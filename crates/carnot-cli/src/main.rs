@@ -919,30 +919,38 @@ mod tests {
         });
         std::fs::write(&mcp_cfg, cfg_json.to_string()).expect("write mcp.json");
 
+        let cassette = tmp.join("existing.cassette.jsonl");
+        std::fs::write(&cassette, "DO_NOT_TRUNCATE\n").expect("write cassette");
+
         let cli = Cli::try_parse_from([
             "carnot",
             "--provider",
-            "anthropic",
-            "--model",
-            "claude-sonnet-5-5",
+            "openai",
             "--web",
             "--web-mode",
             "native",
+            "--record",
+            cassette.to_str().expect("utf8 cassette"),
             "--mcp-config",
             mcp_cfg.to_str().expect("utf8 path"),
             "prompt",
             "--inspect",
         ])
         .expect("parse");
-        let (agent, mcp) = build_agent_for_inspect(&cli, tmp.clone())
-            .await
-            .expect("offline build with --web-mode native and --mcp-config must succeed");
+        let (agent, mcp) = build_agent_for_inspect(&cli, tmp.clone()).await.expect(
+            "offline build with --provider openai --web-mode native (default model) must succeed",
+        );
         let report = agent.inspect_prompt().await;
         mcp.shutdown_all().await;
 
         assert!(
             !sentinel.exists(),
             "prompt --inspect must never spawn configured MCP stdio servers"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cassette).expect("read cassette"),
+            "DO_NOT_TRUNCATE\n",
+            "prompt --inspect must never truncate an existing --record cassette"
         );
         assert_ne!(report.prefix_hash, "");
         let _ = std::fs::remove_dir_all(&tmp);
