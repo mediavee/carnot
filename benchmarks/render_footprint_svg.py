@@ -75,7 +75,7 @@ def render_svg(data: dict[str, Any], mode: str) -> str:
         ("Cold Start (median)", "startup_first_http_median_ms", "ms"),
         ("Peak Memory (RSS)", "peak_rss_mib", "MiB"),
         ("Installed Footprint", "closure_mb", "MB"),
-        ("Static Prefix Overhead", "static_prefix_est_tokens", "tok"),
+        ("Static Prefix (Eager)", "static_prefix_eager_est_tokens", "tok"),
     ]
 
     n = len(rows)
@@ -117,12 +117,18 @@ def render_svg(data: dict[str, Any], mode: str) -> str:
         px = outer_pad + col * (panel_w + gap_x)
         py = outer_pad + row * (panel_h + gap_y)
 
+        def metric_val(r: dict[str, Any]) -> float:
+            v = r.get(key)
+            if v is None and key == "static_prefix_eager_est_tokens":
+                v = r.get("static_prefix_est_tokens")
+            return float(v or 0.0)
+
         tie_order = {"carnot-core": 0, "carnot": 1, "codex": 2, "pi": 3, "claude": 4, "opencode": 5}
         sorted_rows = sorted(
             rows,
-            key=lambda r: (float(r.get(key) or 0.0), tie_order.get(r["id"], 99)),
+            key=lambda r: (metric_val(r), tie_order.get(r["id"], 99)),
         )
-        max_v = max(float(r.get(key) or 0.0) for r in sorted_rows) or 1.0
+        max_v = max(metric_val(r) for r in sorted_rows) or 1.0
 
         parts.append(f'  <g transform="translate({px},{py})">')
         parts.append(
@@ -139,7 +145,7 @@ def render_svg(data: dict[str, Any], mode: str) -> str:
             hid = r["id"]
             is_carnot = hid.startswith("carnot")
             label = SHORT_LABELS.get(hid, r.get("label", hid))
-            val = float(r.get(key) or 0.0)
+            val = metric_val(r)
             frac = max(0.025, min(1.0, val / max_v))
             bw = round(frac * bar_max_w, 1)
             ry = panel_pad_top + r_idx * row_h

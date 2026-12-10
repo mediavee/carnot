@@ -35,9 +35,9 @@ Carnot is a small, fast Rust coding-agent runtime and CLI engineered first for *
 
 Single-user interactive harnesses optimize for one terminal tab. Running **50 parallel workers across git worktrees** breaks those assumptions immediately:
 
-- **Memory & startup multiply by N:** 50 parallel Carnot workers consume **~570 MiB RSS total** and reach first HTTP byte in **9.2 ms** (vs ~7.0 GiB for Codex CLI, ~10.4 GiB for Claude Code, or ~29.8 GiB for OpenCode).
-- **Prompt caches must share across worktrees:** Carnot's 757-char system prompt and canonical tool schemas stay **100% byte-identical across worktrees, dates, and sessions** (`carnot audit-prefix`), while noisy build/test outputs spill to BLAKE3 CAS handles instead of inflating every subsequent turn.
-- **Long unattended loops cannot drift or cheat:** Carnot pins your original objective and follow-up constraints in a **Tier-0 Sacred Anchor** across repeated compactions, and verifies `--goal` tasks with an **independent virgin-context judge** inspecting real `git diff` and sandboxed command evidence.
+- **Memory & startup multiply by N:** 50 parallel Carnot workers consume **~580 MiB RSS total** and reach first HTTP byte in **7.3 ms** (**6.1 ms** in linked git worktrees with persisted sessions, **7.0 MiB** binary) — vs ~6.0 GiB for Claude Code, ~6.3 GiB for Codex CLI, or ~21.0 GiB for OpenCode.
+- **Prompt caches must share across worktrees:** Carnot's ~200-word descriptive static prompt and canonical tool schemas stay **100% byte-identical across worktrees, dates, and sessions** (`carnot audit-prefix`), with **1,037 eager tokens** (**491 tok** in `--shell-only` mode), **8 deferred tools** via `defer_loading: true`, an automatic `max_tokens: 0` **cache keep-warm clock**, and BLAKE3 CAS spilling for noisy tool logs.
+- **Long unattended loops cannot drift or cheat:** Carnot pins your original objective and follow-up constraints in a **Tier-0 Sacred Anchor** across repeated compactions, adds a self-directed **`Compact` tool** with economic break-even guards plus append-only factual **sensors** (`meter`, `revisit`, `stall`, `explore`, `state`), and verifies `--goal` tasks with an **independent virgin-context judge** inspecting real `git diff`, untracked files, and sandboxed command evidence.
 - **Unattended workers need strict boundaries and reproducible debugging:** `carnot-sandbox` fails closed with hardened `$HOME` credential denylists, opt-in per-file workspace denies (`--deny-env-files` / `--deny-workspace-path`), external egress proxy hooks (`--egress-proxy`), and **$0 deterministic BLAKE3 cassette replay & turn-N forking** (`--record` / `carnot replay`).
 
 ## Benchmarks
@@ -55,13 +55,15 @@ All local scripts live in [`benchmarks/`](benchmarks/README.md). Every core benc
 <details>
 <summary>Exact numbers &amp; reproduction command (15 runs + 3 warmups, Darwin arm64, $0 local mock API)</summary>
 
-| Harness | Startup (med) | Peak RSS | Installed Size | Static Prefix | Turn-1 Cross-CWD Invariant |
+| Harness | Startup (med) | Peak RSS | Installed Size | Static Prefix (Eager) | Turn-1 Cross-CWD Invariant |
 | :--- | ---: | ---: | ---: | ---: | :---: |
-| **Carnot (core, 5 tools)** | **9.2 ms** | **11.4 MiB** | **11.3 MB** | **836 tok** | **Yes** |
-| **Carnot (full, 13 tools)** | **9.9 ms** | **11.7 MiB** | **11.3 MB** | **1,866 tok** | **Yes** |
-| Codex CLI | 48.9 ms | 140.9 MiB | 290.5 MB | 9,730 tok | No |
-| Claude Code | 213.5 ms | 208.2 MiB | 366.0 MB | 19,206 tok | No |
-| OpenCode | 589.2 ms | 595.4 MiB | 229.4 MB | 10,097 tok | No |
+| **Carnot (core, 5 eager tools)** | **7.3 ms** | **11.6 MiB** | **7.0 MB** | **1,037 tok** | **Yes** |
+| **Carnot (full, 14 tools / 8 deferred)** | **8.1 ms** | **12.3 MiB** | **7.0 MB** | **1,037 tok** | **Yes** |
+| Codex CLI | 32.7 ms | 125.8 MiB | 266.1 MB | 10,640 tok | No |
+| Claude Code | 78.9 ms | 120.3 MiB | 293.0 MB | 19,262 tok | No |
+| OpenCode | 376.7 ms | 419.8 MiB | 225.9 MB | 6,760 tok | No |
+
+*(Carnot `--shell-only` reduces eager static prefix further to **491 tok**; real linked git worktree + persisted session startup is **6.1 ms** median / **7.1 ms** p95.)*
 
 ```bash
 cargo build --release --bin carnot
@@ -77,13 +79,13 @@ Four isolated git worktrees (>1s apart to expose timestamp leaks) × 4 turns inc
 
 | Harness | Static Prefix | Cross-Worktree Static Shared | Turn-1 Dynamic | Noisy 14 KB Tool → Turn 2 | 50-wt Cache Hit | Est. 50-wt Cost (Native / Norm. Sonnet 4.5) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Carnot (core, 5 tools)** | **839 tok** | **100.0%** | **470 B** | **3,250 B** | 70.8% | **$0.494** |
-| **Carnot (standalone)** | **1,869 tok** | **100.0%** | **1,192 B** | **3,250 B** | 81.5% | **$0.602** |
-| Codex CLI (Responses) | 9,713 tok | 100.0% | 796 B | 11,159 B | 93.1% | $1.017 / $1.357 |
-| OpenCode | 10,099 tok | **39.3%** | 176 B | 16,212 B | 72.6% | $3.369 |
-| Claude Code | 19,209 tok | 100.0% | **18,874 B** | 16,344 B | 83.2% | $4.827 |
+| **Carnot (core, 5 eager tools)** | **1,040 tok** | **100.0%** | **709 B** | **3,250 B** | 73.5% | **$0.529** |
+| **Carnot (standalone)** | **1,040 tok** | **100.0%** | **1,287 B** | **3,250 B** | 73.6% | **$0.563** |
+| Codex CLI (Responses) | 9,715 tok | 100.0% | 812 B | 11,167 B | 93.1% | $1.018 / $1.358 |
+| OpenCode | 6,763 tok | **59.1%** | 176 B | 16,212 B | 71.8% | $2.588 |
+| Claude Code | 19,264 tok | 100.0% | **19,580 B** | 16,344 B | 83.0% | $4.902 |
 
-- **Why the gap:** OpenCode leaks the worktree path inside `system[2]` (dropping cross-worktree static cache sharing to **39.3%**). Claude Code shares its 19.2k-tok static prefix, yet sends **18.9 KB of uncached Turn-1 dynamic preamble per worktree** plus **16.3 KB raw tool output** on Turn 2. Carnot spills the 14 KB noisy log to CAS (**3.25 KB** in context, error signal preserved) and keeps both static and dynamic overhead tiny.
+- **Why the gap:** OpenCode leaks the worktree path inside `system[2]` (dropping cross-worktree static cache sharing to **59.1%**). Claude Code shares its 19.3k-tok static prefix, yet sends **19.6 KB of uncached Turn-1 dynamic preamble per worktree** plus **16.3 KB raw tool output** on Turn 2. Carnot defers all 8 optional extension tools (`1,040 tok` eager static prefix even in full standalone mode), spills the 14 KB noisy log to CAS (**3.25 KB** in context, error signal preserved), and keeps both static and dynamic overhead tiny.
 
 ```bash
 python3 benchmarks/bench_fleet_cache.py --worktrees 4 --turns 4 --fleet-scale 50 --markdown
@@ -95,11 +97,11 @@ Inspired by Salle et al. (`arXiv:2610.31778` / ProgramBench). Twelve explicit ne
 
 | Checkpoint | Carnot Tier-0 Sacred Anchor (Wire Audit, $0) | Anchor Overhead | Rolling Summary (Same Lossy LLM) | Rolling Summary (p=0.70 / p=0.80 decay) |
 | :--- | ---: | ---: | ---: | ---: |
-| After N=1 compaction | **12/12 (100%)** | 342 tok (1,367 B) | 0% | 70.0% / 80.0% |
-| After N=3 compactions | **12/12 (100%)** | 386 tok (1,543 B) | 0% | 34.3% / 51.2% |
-| After N=5 compactions | **12/12 (100%)** | 430 tok (1,719 B) | 0% | 16.8% / 32.8% |
-| After N=10 compactions | **12/12 (100%)** | 521 tok (2,085 B) | 0% | 2.8% / 10.7% |
-| After `--continue` resume (N=10) | **12/12 (100%)** | 521 tok (2,085 B) | — | — |
+| After N=1 compaction | **12/12 (100%)** | 198 tok (791 B) | 0% | 70.0% / 80.0% |
+| After N=3 compactions | **12/12 (100%)** | 242 tok (967 B) | 0% | 34.3% / 51.2% |
+| After N=5 compactions | **12/12 (100%)** | 286 tok (1,143 B) | 0% | 16.8% / 32.8% |
+| After N=10 compactions | **12/12 (100%)** | 377 tok (1,509 B) | 0% | 2.8% / 10.7% |
+| After `--continue` resume (N=10) | **12/12 (100%)** | 377 tok (1,509 B) | — | — |
 
 **Live LLM verification (`claude-sonnet-4-6`, 5 real LLM compactions, total spend $0.036):**
 - Rolling summary without anchor: **5/12 constraints recalled (41.7%)** — dropped 7/12 rules (`Cargo.lock`, offline tests, Bearer redaction, pedantic lints, regression tests, sync parsing, temp-path bounds).
