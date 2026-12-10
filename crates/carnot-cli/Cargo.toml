@@ -38,6 +38,7 @@ default-ext = [
     "ext-subagent",
     "ext-memory",
     "ext-goal",
+    "ext-repl",
 ]
 all-ext = [
     "default-ext",
@@ -45,7 +46,6 @@ all-ext = [
     "ext-claude-plugins",
     "ext-claude-sub",
     "ext-codemode",
-    "ext-repl",
 ]
 
 [dependencies]

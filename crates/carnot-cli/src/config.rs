@@ -30,6 +30,7 @@ pub(crate) struct UserConfig {
     pub(crate) effort: Option<String>,
     #[serde(alias = "cache_retention")]
     pub(crate) cache_ttl: Option<String>,
+    pub(crate) keep_warm_cache: Option<bool>,
     pub(crate) profile: Option<String>,
     pub(crate) plain: Option<bool>,
     pub(crate) sandbox: Option<bool>,
@@ -97,6 +98,7 @@ mod tests {
             model = "gpt-5.4"
             effort = "medium"
             cache_retention = "5m"
+            keep_warm_cache = false
             profile = "standard"
             plain = true
             sandbox = false
@@ -129,6 +131,7 @@ mod tests {
         assert_eq!(cfg.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(cfg.effort.as_deref(), Some("medium"));
         assert_eq!(cfg.cache_ttl.as_deref(), Some("5m"));
+        assert_eq!(cfg.keep_warm_cache, Some(false));
         assert_eq!(cfg.profile.as_deref(), Some("standard"));
         assert_eq!(cfg.plain, Some(true));
         assert_eq!(cfg.sandbox, Some(false));

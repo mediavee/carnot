@@ -100,8 +100,8 @@ class CarnotHarborOptions(AgentOptions):
         description="Restrict built-in tools to Bash only (drops Read/Edit/Write/Grep).",
     )
     keep_warm_cache: bool = Field(
-        default=False,
-        description="Enable background prompt-cache keep-warm clock during long tool waits.",
+        default=True,
+        description="Enable background prompt-cache keep-warm clock during long tool/job waits.",
     )
     web: bool = Field(
         default=False,
@@ -340,8 +340,9 @@ class CarnotHarborAgent(BaseAgent):
             extra_flags.append("--no-repl")
         if opts.shell_only:
             extra_flags.append("--shell-only")
-        if opts.keep_warm_cache:
-            extra_flags.append("--keep-warm-cache")
+        extra_flags.append(
+            "--keep-warm-cache" if opts.keep_warm_cache else "--no-keep-warm-cache"
+        )
         extra_flags.append("--web" if opts.web else "--no-web")
         extra_flags.append("--lsp" if opts.lsp else "--no-lsp")
         extra_flags.append("--memory" if opts.memory else "--no-memory")
@@ -427,6 +428,7 @@ class CarnotHarborAgent(BaseAgent):
         context.metadata["carnot_profile"] = opts.profile
         context.metadata["carnot_codemode"] = opts.codemode
         context.metadata["carnot_repl"] = opts.repl
+        context.metadata["carnot_keep_warm_cache"] = opts.keep_warm_cache
         context.metadata["carnot_subagent"] = opts.subagent
         if opts.max_cost_usd is not None:
             context.metadata["carnot_max_cost_usd"] = opts.max_cost_usd

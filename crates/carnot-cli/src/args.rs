@@ -96,6 +96,14 @@ pub(crate) struct Cli {
     #[arg(long, alias = "cache-retention")]
     pub(crate) cache_ttl: Option<String>,
 
+    /// Enable background prompt-cache keep-warm pings during long tool/job waits (enabled by default)
+    #[arg(long = "keep-warm-cache")]
+    pub(crate) keep_warm_cache: bool,
+
+    /// Disable background prompt-cache keep-warm pings during long waits
+    #[arg(long = "no-keep-warm-cache")]
+    pub(crate) no_keep_warm_cache: bool,
+
     /// Workspace directory (defaults to current directory)
     #[arg(short = 'C', long)]
     pub(crate) cwd: Option<PathBuf>,
@@ -230,7 +238,7 @@ pub(crate) struct Cli {
     #[arg(long = "no-codemode")]
     pub(crate) no_codemode: bool,
 
-    /// Enable opt-in OS-sandboxed persistent `PythonRepl` extension (requires `--features ext-repl` / `all-ext`)
+    /// Enable OS-sandboxed persistent `PythonRepl` extension eagerly (deferred by default in standalone `carnot` profile when `python3` is available)
     #[arg(long)]
     pub(crate) repl: bool,
 
@@ -598,6 +606,9 @@ impl Cli {
             }
             self.cache_ttl = Some(ttl.clone());
         }
+        if !self.keep_warm_cache && cfg.keep_warm_cache == Some(false) {
+            self.no_keep_warm_cache = true;
+        }
         if self.profile.is_none()
             && let Some(ref p) = cfg.profile
         {
@@ -705,6 +716,10 @@ impl Cli {
         Ok(())
     }
 
+    pub(crate) fn keep_warm_cache_enabled(&self) -> bool {
+        !self.no_keep_warm_cache
+    }
+
     /// Standalone `carnot` (not `--host-extension`) on the default `carnot` profile enables
     /// standard zero-prefix-cost extensions out of the box (opt out with `--no-*` or `--profile minimal`).
     #[cfg(any(
@@ -712,7 +727,8 @@ impl Cli {
         feature = "ext-lsp",
         feature = "ext-subagent",
         feature = "ext-memory",
-        feature = "ext-codemode"
+        feature = "ext-codemode",
+        feature = "ext-repl"
     ))]
     pub(crate) fn default_batteries(&self) -> bool {
         !self.host_extension && matches!(self.effective_profile(), CliProfile::Carnot)
@@ -756,7 +772,7 @@ impl Cli {
 
     #[cfg(feature = "ext-repl")]
     pub(crate) fn repl_enabled(&self) -> bool {
-        !self.no_repl && self.repl
+        !self.no_repl && (self.repl || self.default_batteries())
     }
 
     #[cfg(feature = "ext-claude-sub")]

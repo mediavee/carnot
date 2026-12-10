@@ -1211,3 +1211,101 @@ fn cli_record_inspect_strict_offline_replay_and_fork() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(feature = "ext-repl")]
+#[test]
+fn cli_hybrid_python_repl_and_keep_warm_cache_flags() {
+    let dir = std::env::temp_dir().join(format!(
+        "carnot-cli-repl-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let fake_bin = dir.join("bin");
+    std::fs::create_dir_all(&fake_bin).expect("mkdir");
+    let fake_py = fake_bin.join("python3");
+    std::fs::write(&fake_py, "#!/bin/sh\n").expect("write fake py");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+    }
+
+    let inspect_tools = |extra_args: &[&str], path_env: &str| -> (Vec<String>, Vec<String>) {
+        let mut cmd = carnot_bin();
+        cmd.env("PATH", path_env)
+            .env("VIRTUAL_ENV", "")
+            .args(["-C", dir.to_str().expect("utf8")])
+            .args(extra_args)
+            .args(["prompt", "--inspect", "--json"]);
+        let out = cmd.output().expect("run prompt --inspect --json");
+        assert!(
+            out.status.success(),
+            "prompt --inspect failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid inspect JSON");
+        let eager = v["eager_tools"]
+            .as_array()
+            .expect("eager_tools")
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(String::from))
+            .collect();
+        let deferred = v["deferred_tools"]
+            .as_array()
+            .expect("deferred_tools")
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(String::from))
+            .collect();
+        (eager, deferred)
+    };
+
+    let with_py = fake_bin.to_string_lossy().into_owned();
+
+    // 1. Default standalone profile: PythonRepl is deferred when python3 is present, omitted when absent.
+    let (eager_def, deferred_def) = inspect_tools(&["--keep-warm-cache"], &with_py);
+    assert!(
+        !eager_def.iter().any(|t| t == "PythonRepl"),
+        "{eager_def:?}"
+    );
+    assert!(
+        deferred_def.iter().any(|t| t == "PythonRepl"),
+        "expected deferred PythonRepl when python3 is on PATH: {deferred_def:?}"
+    );
+
+    let (eager_bare, deferred_bare) = inspect_tools(&["--no-keep-warm-cache"], "");
+    assert!(
+        !eager_bare.iter().any(|t| t == "PythonRepl")
+            && !deferred_bare.iter().any(|t| t == "PythonRepl"),
+        "bare host without python3 must omit PythonRepl: eager={eager_bare:?} deferred={deferred_bare:?}"
+    );
+
+    // 2. Explicit `--repl`: eager when python3 exists, cleanly omitted on bare host.
+    let (eager_repl, _) = inspect_tools(&["--profile", "minimal", "--repl"], &with_py);
+    assert!(
+        eager_repl.iter().any(|t| t == "PythonRepl"),
+        "expected eager PythonRepl with --repl when python3 exists: {eager_repl:?}"
+    );
+
+    let (eager_repl_bare, deferred_repl_bare) =
+        inspect_tools(&["--profile", "minimal", "--repl"], "");
+    assert!(
+        !eager_repl_bare.iter().any(|t| t == "PythonRepl")
+            && !deferred_repl_bare.iter().any(|t| t == "PythonRepl"),
+        "explicit --repl on bare host without python3 must omit PythonRepl"
+    );
+
+    // 3. Explicit `--no-repl`: omitted even when python3 is present.
+    let (eager_no, deferred_no) = inspect_tools(&["--no-repl"], &with_py);
+    assert!(
+        !eager_no.iter().any(|t| t == "PythonRepl")
+            && !deferred_no.iter().any(|t| t == "PythonRepl"),
+        "--no-repl must disable PythonRepl: eager={eager_no:?} deferred={deferred_no:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

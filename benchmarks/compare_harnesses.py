@@ -688,7 +688,7 @@ def build_harnesses(port: int) -> List[Dict[str, Any]]:
             "closure_mb": round(resolve_real_file_mb(carnot_bin), 1),
             "cmd": lambda cwd: [
                 carnot_bin, "--provider", "anthropic", "--model", "claude-sonnet-4-5-20250929",
-                "--no-session", "--no-web", "--no-lsp", "--no-memory", "--no-subagent", "--no-codemode",
+                "--no-session", "--no-web", "--no-lsp", "--no-memory", "--no-subagent", "--no-codemode", "--no-repl",
                 "-C", cwd, "-p", "Reply OK",
             ],
             "env": base_env,
