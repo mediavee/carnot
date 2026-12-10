@@ -20,8 +20,8 @@ use crate::catalog::ResolvedProviderSpec;
 use crate::compat::{can_replay_origin, is_retryable_status, sanitize_gemini_schema};
 use crate::registry::ApiAdapter;
 use crate::sse::{
-    Flow, HTTP_HEADERS_TIMEOUT, SseSink, SseUnit, drive_sse, http_error, send_done, send_error,
-    send_provider_error,
+    Flow, HTTP_HEADERS_TIMEOUT, SseOutcome, SseSink, SseUnit, drive_sse, http_error, send_done,
+    send_error, send_provider_error,
 };
 use crate::{BoxFuture, Provider, ProviderRequest, StreamEvent};
 use carnot_core::{
@@ -540,8 +540,10 @@ impl Provider for GoogleProvider {
             };
 
             tokio::spawn(async move {
-                if drive_sse(resp, &cancel, &tx, SseUnit::Event, &mut sink).await {
-                    sink.finish(&tx, pricing).await;
+                match drive_sse(resp, &cancel, &tx, SseUnit::Event, &mut sink).await {
+                    SseOutcome::Finished => sink.finish(&tx, pricing).await,
+                    SseOutcome::Cancelled => send_error(&tx, "cancelled", false).await,
+                    SseOutcome::Aborted => {}
                 }
             });
 

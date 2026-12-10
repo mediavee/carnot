@@ -11,8 +11,8 @@ use crate::catalog::ResolvedProviderSpec;
 use crate::compat::{can_replay_origin, openai_effort_label, parse_tool_args, session_cache_key};
 use crate::registry::ApiAdapter;
 use crate::sse::{
-    Flow, HTTP_HEADERS_TIMEOUT, SseSink, SseUnit, build_done_event, drive_sse, http_error,
-    send_error, send_provider_error,
+    Flow, HTTP_HEADERS_TIMEOUT, SseOutcome, SseSink, SseUnit, build_done_event, drive_sse,
+    http_error, send_error, send_provider_error,
 };
 use crate::{BoxFuture, Provider, ProviderRequest, StreamEvent};
 use carnot_core::{
@@ -427,7 +427,7 @@ impl Provider for OpenAiResponsesProvider {
 
             tokio::spawn(async move {
                 let mut sink = ResponsesSink::default();
-                let sse_ok = drive_sse(resp, &cancel, &tx, SseUnit::Event, &mut sink).await;
+                let outcome = drive_sse(resp, &cancel, &tx, SseUnit::Event, &mut sink).await;
                 let clear_sticky = |pending: Option<(String, Option<String>)>| {
                     if let Some((turn_id, _)) = pending
                         && let Ok(mut g) = sticky_map.lock()
@@ -435,9 +435,17 @@ impl Provider for OpenAiResponsesProvider {
                         g.remove(&turn_id);
                     }
                 };
-                if !sse_ok {
-                    clear_sticky(pending_sticky);
-                    return;
+                match outcome {
+                    SseOutcome::Aborted => {
+                        clear_sticky(pending_sticky);
+                        return;
+                    }
+                    SseOutcome::Cancelled => {
+                        clear_sticky(pending_sticky);
+                        send_error(&tx, "cancelled", false).await;
+                        return;
+                    }
+                    SseOutcome::Finished => {}
                 }
                 let Some(done_ev) = sink.into_done_event(&origin, pricing) else {
                     clear_sticky(pending_sticky);
@@ -1273,14 +1281,17 @@ mod tests {
     #[tokio::test]
     async fn cancelling_while_on_data_waits_on_full_channel_delivers_cancelled_not_provider_error()
     {
-        use crate::test_support::stream_request;
+        use crate::test_support::{collect_stream, stream_request};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
+        let seen_sticky: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_sticky);
 
         let srv = tokio::spawn(async move {
+            let ok_sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n";
             let mut full_sse = String::new();
             for _ in 0..64 {
                 full_sse.push_str(
@@ -1290,25 +1301,52 @@ mod tests {
             full_sse.push_str(
                 "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}}\n\n",
             );
-            let (mut sock, _) = listener.accept().await.expect("accept");
-            let mut buf = vec![0u8; 8192];
-            let _ = sock.read(&mut buf).await.expect("read");
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{full_sse}",
-                full_sse.len()
-            );
-            sock.write_all(resp.as_bytes()).await.expect("write");
+            for step in 0..3 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.expect("read");
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let sticky = req_str.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("x-codex-turn-state")
+                        .then(|| v.trim().to_string())
+                });
+                seen_srv.lock().expect("lock").push(sticky);
+                let (sticky_out, body) = match step {
+                    0 => ("x-codex-turn-state: prior-turn-token\r\n", ok_sse),
+                    1 => ("", full_sse.as_str()),
+                    _ => ("", ok_sse),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{sticky_out}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
         });
 
-        let spec = make_responses_spec(&format!("http://{addr}/v1"));
+        let mut spec = make_responses_spec(&format!("http://{addr}/v1"));
+        spec.compat.sticky_response_header = Some("x-codex-turn-state".into());
         let provider = OpenAiResponsesProvider::from_spec(spec);
-        let req = stream_request("gpt-6.2-sol", "prefix-bp-fail");
+        let mut req = stream_request("gpt-6.2-sol", "prefix-bp-fail");
+        req.session_id = "sess-bp-fail".into();
+        req.sticky_turn_id = Some("turn-bp-fail".into());
 
+        // Step 0 seeds a live sticky token for this turn.
+        let _ = collect_stream(
+            provider
+                .stream(req.clone(), CancellationToken::new())
+                .await
+                .expect("step 0"),
+        )
+        .await;
+
+        // Step 1 saturates the 64-slot channel and parks `response.failed` inside `feed_events`.
         let cancel = CancellationToken::new();
         let mut rx = provider
-            .stream(req, cancel.clone())
+            .stream(req.clone(), cancel.clone())
             .await
-            .expect("stream headers");
+            .expect("step 1 headers");
         for _ in 0..50 {
             if rx.len() == 64 {
                 break;
@@ -1318,6 +1356,17 @@ mod tests {
         assert_eq!(rx.len(), 64);
 
         cancel.cancel();
+        // Even BEFORE draining `rx`, `drive_sse` must unwind immediately and clear the prior
+        // sticky token without blocking on the full channel.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let _ = collect_stream(
+            provider
+                .stream(req, CancellationToken::new())
+                .await
+                .expect("step 2"),
+        )
+        .await;
+
         let mut errors = Vec::new();
         while let Some(ev) = rx.recv().await {
             if let StreamEvent::Error {
@@ -1329,5 +1378,11 @@ mod tests {
         }
         srv.await.expect("server");
         assert_eq!(errors, vec![("cancelled".to_string(), false)]);
+        let recorded = seen_sticky.lock().expect("lock").clone();
+        assert_eq!(
+            recorded,
+            vec![None, Some("prior-turn-token".into()), None],
+            "cancelling while feed_events blocks on full channel must clear sticky state before rx drains"
+        );
     }
 }

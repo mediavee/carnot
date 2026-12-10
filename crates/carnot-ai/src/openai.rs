@@ -21,8 +21,8 @@ use crate::compat::{
 };
 use crate::registry::ApiAdapter;
 use crate::sse::{
-    Flow, HTTP_HEADERS_TIMEOUT, SseSink, SseUnit, drive_sse, http_error, send_done, send_error,
-    send_provider_error,
+    Flow, HTTP_HEADERS_TIMEOUT, SseOutcome, SseSink, SseUnit, drive_sse, http_error, send_done,
+    send_error, send_provider_error,
 };
 use crate::{BoxFuture, Provider, ProviderRequest, StreamEvent};
 use carnot_core::{
@@ -417,8 +417,10 @@ impl Provider for OpenAiProvider {
             };
 
             tokio::spawn(async move {
-                if drive_sse(resp, &cancel, &tx, SseUnit::Line, &mut sink).await {
-                    sink.finish(&tx, &origin, pricing).await;
+                match drive_sse(resp, &cancel, &tx, SseUnit::Line, &mut sink).await {
+                    SseOutcome::Finished => sink.finish(&tx, &origin, pricing).await,
+                    SseOutcome::Cancelled => send_error(&tx, "cancelled", false).await,
+                    SseOutcome::Aborted => {}
                 }
             });
 

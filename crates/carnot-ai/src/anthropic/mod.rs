@@ -16,8 +16,8 @@ use crate::catalog::{ProviderCatalog, ResolvedAuth, ResolvedProviderSpec};
 use crate::compat::{is_retryable_status, parse_rate_limit_windows, session_cache_key};
 use crate::registry::ApiAdapter;
 use crate::sse::{
-    Flow, HTTP_HEADERS_TIMEOUT, SseSink, SseUnit, drive_sse, http_error, send_done, send_error,
-    send_provider_error,
+    Flow, HTTP_HEADERS_TIMEOUT, SseOutcome, SseSink, SseUnit, drive_sse, http_error, send_done,
+    send_error, send_provider_error,
 };
 use crate::{BoxFuture, Provider, ProviderRequest, StreamEvent};
 use carnot_core::{
@@ -435,8 +435,13 @@ impl Provider for AnthropicProvider {
                     wire_hook: stream_hook,
                     declared_tools,
                 };
-                if !drive_sse(resp, &cancel, &tx, SseUnit::Event, &mut sink).await {
-                    return;
+                match drive_sse(resp, &cancel, &tx, SseUnit::Event, &mut sink).await {
+                    SseOutcome::Finished => {}
+                    SseOutcome::Cancelled => {
+                        send_error(&tx, "cancelled", false).await;
+                        return;
+                    }
+                    SseOutcome::Aborted => return,
                 }
                 let state = sink.state;
 
