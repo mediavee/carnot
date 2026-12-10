@@ -144,6 +144,8 @@ pub struct Agent {
     keep_warm_last_ms: Arc<AtomicU64>,
     events: Arc<EventLog>,
     run_lock: Mutex<()>,
+    /// Serializes concurrent `/btw` side questions without blocking the main turn loop.
+    side_question_lock: Mutex<()>,
     cancel_current: Mutex<CancellationToken>,
     turn1_injected: Mutex<bool>,
     raw_user_goal: Mutex<Option<String>>,
@@ -488,6 +490,7 @@ impl Agent {
             keep_warm_last_ms: Arc::new(AtomicU64::new(0)),
             events,
             run_lock: Mutex::new(()),
+            side_question_lock: Mutex::new(()),
             cancel_current: Mutex::new(CancellationToken::new()),
             turn1_injected: Mutex::new(turn1_already_injected),
             raw_user_goal: Mutex::new(hydrated_goal),

@@ -279,6 +279,9 @@ impl OpenAiResponsesProvider {
         if let Some(m) = body.as_object_mut() {
             if !tools.is_empty() {
                 m.insert("tools".into(), json!(tools));
+                if req.disable_tool_use {
+                    m.insert("tool_choice".into(), json!("none"));
+                }
             }
             if compat.include_encrypted_reasoning.unwrap_or(true) {
                 m.insert("include".into(), json!(["reasoning.encrypted_content"]));
@@ -309,6 +312,12 @@ impl OpenAiResponsesProvider {
 impl Provider for OpenAiResponsesProvider {
     fn name(&self) -> &str {
         &self.spec.provider_id
+    }
+
+    fn clear_sticky_turn(&self, turn_id: &str) {
+        if let Ok(mut g) = self.sticky_headers.lock() {
+            g.remove(turn_id);
+        }
     }
 
     fn web_capabilities(&self, model: &str) -> ProviderWebCapabilities {
@@ -342,15 +351,22 @@ impl Provider for OpenAiResponsesProvider {
             let compat = self.spec.effective_compat(&request.model);
             let cache_key = session_cache_key(&request.prefix_hash, &request.session_id);
             if let Some(ref hdr) = compat.session_id_header {
-                extra_headers.push((hdr.clone(), cache_key.clone()));
+                extra_headers.push((hdr.clone(), cache_key));
             }
+            let sticky_turn = request
+                .sticky_turn_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             if let Some(ref sticky_hdr) = compat.sticky_response_header
-                && let Some(val) = self.sticky_header_for(&cache_key)
+                && let Some(ref turn_id) = sticky_turn
+                && let Some(val) = self.sticky_header_for(turn_id)
             {
                 extra_headers.push((sticky_hdr.clone(), val));
             }
 
-            let resp = crate::send_authorized_json_post(
+            let resp = match crate::send_authorized_json_post(
                 &self.client,
                 &self.spec,
                 &raw_url,
@@ -358,19 +374,32 @@ impl Provider for OpenAiResponsesProvider {
                 &body,
                 HTTP_HEADERS_TIMEOUT,
             )
-            .await?;
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    if let Some(ref turn_id) = sticky_turn {
+                        self.clear_sticky_turn(turn_id);
+                    }
+                    return Err(e);
+                }
+            };
 
             if !resp.status().is_success() {
+                if let Some(ref turn_id) = sticky_turn {
+                    self.clear_sticky_turn(turn_id);
+                }
                 return Err(http_error(&self.spec.provider_id, resp).await);
             }
 
             if let Some(ref sticky_hdr) = compat.sticky_response_header
+                && let Some(turn_id) = sticky_turn
                 && let Some(val) = resp
                     .headers()
                     .get(sticky_hdr.as_str())
                     .and_then(|v| v.to_str().ok())
             {
-                self.record_sticky_header(cache_key, val);
+                self.record_sticky_header(turn_id, val);
             }
 
             let (tx, rx) = mpsc::channel(64);
@@ -692,9 +721,11 @@ mod tests {
             effort: ReasoningEffort::High,
             cache_ttl: CacheTtl::Long,
             skip_tail_cache_write: false,
+            disable_tool_use: false,
             native_web: NativeWebConfig::default(),
             ephemeral_tail_notes: vec![],
             diagnosis_session_id: None,
+            sticky_turn_id: None,
         };
 
         let body = provider.build_body(&req);
@@ -828,7 +859,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sticky_response_header_echoes_per_session_and_rejects_malformed_values() {
+    async fn sticky_response_header_is_turn_scoped_cleared_on_error_and_omitted_without_turn_id() {
         type SeenHeaders = Vec<(Option<String>, Option<String>)>;
 
         use crate::test_support::{collect_stream, stream_request};
@@ -842,7 +873,7 @@ mod tests {
 
         let srv = tokio::spawn(async move {
             let sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n";
-            for turn in 0..3 {
+            for step in 0..5 {
                 let (mut sock, _) = listener.accept().await.expect("accept");
                 let mut buf = vec![0u8; 8192];
                 let n = sock.read(&mut buf).await.expect("read");
@@ -859,7 +890,12 @@ mod tests {
                     .lock()
                     .expect("lock")
                     .push((find_hdr("session_id"), find_hdr("x-codex-turn-state")));
-                let sticky_out = match turn {
+                if step == 3 {
+                    let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy";
+                    sock.write_all(resp.as_bytes()).await.expect("write");
+                    continue;
+                }
+                let sticky_out = match step {
                     0 => "x-codex-turn-state: shard-token-1\r\n",
                     // Control/space value must be ignored so the previous valid token stays intact.
                     1 => "x-codex-turn-state: bad token with space\r\n",
@@ -878,54 +914,77 @@ mod tests {
         spec.compat.sticky_response_header = Some("x-codex-turn-state".into());
         let provider = OpenAiResponsesProvider::from_spec(spec);
 
-        let mut req_a = stream_request("gpt-6.2-sol", "prefix-a");
-        req_a.session_id = "sess-a".into();
-        let rx1 = provider
-            .stream(req_a.clone(), CancellationToken::new())
-            .await
-            .expect("turn 1");
-        let _ = collect_stream(rx1).await;
-
-        let rx2 = provider
-            .stream(req_a, CancellationToken::new())
-            .await
-            .expect("turn 2");
-        let _ = collect_stream(rx2).await;
-
-        let mut req_b = stream_request("gpt-6.2-sol", "prefix-a");
-        req_b.session_id = "sess-b".into();
-        let rx3 = provider
-            .stream(req_b, CancellationToken::new())
-            .await
-            .expect("turn 3");
-        let _ = collect_stream(rx3).await;
+        let mut req_t1 = stream_request("gpt-6.2-sol", "prefix-a");
+        req_t1.session_id = "sess-a".into();
+        req_t1.sticky_turn_id = Some("turn-1".into());
+        let _ = collect_stream(
+            provider
+                .stream(req_t1.clone(), CancellationToken::new())
+                .await
+                .expect("step 0"),
+        )
+        .await;
+        let _ = collect_stream(
+            provider
+                .stream(req_t1.clone(), CancellationToken::new())
+                .await
+                .expect("step 1"),
+        )
+        .await;
+        // Ephemeral `/btw` on the SAME session_id with `sticky_turn_id: None` must NOT replay turn state.
+        let mut req_btw = req_t1.clone();
+        req_btw.sticky_turn_id = None;
+        let _ = collect_stream(
+            provider
+                .stream(req_btw, CancellationToken::new())
+                .await
+                .expect("step 2"),
+        )
+        .await;
+        // Error on step 3 must clear stored turn token so step 4 retry does not replay stale state.
+        let err = provider
+            .stream(req_t1.clone(), CancellationToken::new())
+            .await;
+        assert!(err.is_err());
+        let _ = collect_stream(
+            provider
+                .stream(req_t1, CancellationToken::new())
+                .await
+                .expect("step 4"),
+        )
+        .await;
         srv.await.expect("server");
 
         let recorded = seen_headers.lock().expect("lock").clone();
-        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded.len(), 5);
         assert!(
             recorded[0]
                 .0
                 .as_deref()
                 .is_some_and(|s| s.starts_with("carnot-"))
         );
-        assert_eq!(recorded[0].1, None, "turn 1 has no prior sticky token");
-        assert_eq!(
-            recorded[1].0, recorded[0].0,
-            "same session keeps session_id"
-        );
+        assert_eq!(recorded[0].1, None, "step 0 has no prior sticky token");
         assert_eq!(
             recorded[1].1.as_deref(),
             Some("shard-token-1"),
-            "turn 2 must echo server sticky header"
+            "step 1 in same turn echoes sticky token"
         );
-        assert_ne!(
+        assert_eq!(
             recorded[2].0, recorded[0].0,
-            "distinct session gets distinct session_id"
+            "/btw shares session_id cache affinity"
         );
         assert_eq!(
             recorded[2].1, None,
-            "sticky header must stay isolated per cache session"
+            "/btw (sticky_turn_id=None) must never replay turn state"
+        );
+        assert_eq!(
+            recorded[3].1.as_deref(),
+            Some("shard-token-1"),
+            "step 3 sends previous valid token (ignoring malformed step 1)"
+        );
+        assert_eq!(
+            recorded[4].1, None,
+            "HTTP error must clear stale sticky token before retry/failover"
         );
     }
 }

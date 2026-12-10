@@ -56,9 +56,11 @@ fn sample_request(model: &str, messages: Vec<Message>) -> ProviderRequest {
         effort: ReasoningEffort::High,
         max_output_tokens: 4096,
         skip_tail_cache_write: false,
+        disable_tool_use: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
         diagnosis_session_id: None,
+        sticky_turn_id: None,
     }
 }
 
@@ -1323,6 +1325,29 @@ fn conformance_openai_routes_reasoning_models_to_responses_with_sticky_headers()
             Some("x-codex-turn-state")
         );
         assert_eq!(spec.compat.include_encrypted_reasoning, Some(true));
+
+        let prov = OpenAiResponsesProvider::from_spec(spec);
+        let mut req = sample_request(model, Vec::new());
+        req.native_web.search = true;
+        req.disable_tool_use = true;
+        let body = prov.build_body(&req);
+        if model == "gpt-5.4" {
+            assert_eq!(
+                body.get("prompt_cache_retention").and_then(Value::as_str),
+                Some("24h"),
+                "gpt-5.4 supports 24h prompt_cache_retention"
+            );
+        } else {
+            assert!(
+                body.get("prompt_cache_retention").is_none(),
+                "{model} must not emit incompatible prompt_cache_retention: {body}"
+            );
+        }
+        assert_eq!(
+            body.get("tool_choice").and_then(Value::as_str),
+            Some("none"),
+            "disable_tool_use must emit tool_choice=none even when native web_search is present"
+        );
     }
     assert_eq!(
         catalog.effective_api("openai", "gpt-4o").as_deref(),
@@ -1334,10 +1359,20 @@ fn conformance_openai_routes_reasoning_models_to_responses_with_sticky_headers()
     let anth = AnthropicProvider::from_spec(anth_spec);
     let mut req = sample_request("claude-sonnet-5-5", Vec::new());
     req.session_id = "sess-42".into();
+    req.native_web.search = true;
+    req.disable_tool_use = true;
     let hdrs = anth.request_headers(&req);
     assert!(
         hdrs.iter()
             .any(|(k, v)| k == "x-session-affinity" && v.starts_with("carnot-")),
         "AnthropicProvider must honor compat.session_id_header when configured: {hdrs:?}"
+    );
+    let anth_body = anth.build_body(&req);
+    assert_eq!(
+        anth_body
+            .pointer("/tool_choice/type")
+            .and_then(Value::as_str),
+        Some("none"),
+        "AnthropicProvider must emit tool_choice.type=none when disable_tool_use is true"
     );
 }

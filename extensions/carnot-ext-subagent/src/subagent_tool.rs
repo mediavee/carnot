@@ -2,8 +2,8 @@
 //! coordinator tool schemas for cache-warm workers.
 
 use crate::fleet::{
-    DelegatingPermissionBroker, Fleet, MAX_SUBAGENT_SUMMARY_CHARS, WorkerHandle, WorkerReport,
-    WorkerState, report_to_details, spawn_worker_turn,
+    ClaimOwnerGuard, DelegatingPermissionBroker, Fleet, MAX_SUBAGENT_SUMMARY_CHARS, WorkerHandle,
+    WorkerReport, WorkerState, report_to_details, spawn_worker_turn,
 };
 use crate::{FleetRef, SubagentModule, collect_workspace_status, subagent_cache_ttl};
 use carnot_agent::Agent;
@@ -160,6 +160,7 @@ pub(crate) struct SubagentTool {
 
 struct ChildRuntimePlan {
     name: String,
+    claim_owner_id: String,
     config: CarnotConfig,
     provider: Arc<dyn Provider>,
     provider_id: String,
@@ -321,8 +322,10 @@ impl SubagentTool {
             });
         }
 
+        let claim_owner_id = fleet.next_claim_owner_id(&name);
         Ok(ChildRuntimePlan {
             name,
+            claim_owner_id,
             config: child_cfg,
             provider: resolved_provider,
             provider_id: resolved_provider_id,
@@ -347,6 +350,7 @@ impl SubagentTool {
         // SubagentModule so policy gates always inspect effective inputs last.
         let child_sub_mod = SubagentModule::for_worker(
             plan.name.clone(),
+            plan.claim_owner_id.clone(),
             plan.config.clone(),
             Arc::clone(&plan.provider),
             self.provider_configs.clone(),
@@ -684,7 +688,14 @@ impl Tool for SubagentTool {
                     })));
                 }
 
+                let inbox_msgs = fleet.recent_inbox_for(job_id);
                 let Some(worker) = fleet.get(job_id) else {
+                    if !inbox_msgs.is_empty() {
+                        return Ok(ToolOutput::ok_text(format!(
+                            "[worker-messages untrusted from `{job_id}`]\n{}",
+                            inbox_msgs.join("\n---\n")
+                        )));
+                    }
                     return Ok(ToolOutput::err_text(format!(
                         "Unknown subagent job id: {job_id}"
                     )));
@@ -703,13 +714,9 @@ impl Tool for SubagentTool {
                         .await;
                 }
 
+                let inbox_msgs = fleet.recent_inbox_for(job_id);
                 if !worker.state().is_running() {
                     let rep_opt = worker.last_report.lock().ok().and_then(|g| g.clone());
-                    let inbox_msgs: Vec<String> = worker
-                        .recent_inbox
-                        .lock()
-                        .map(|g| g.iter().cloned().collect())
-                        .unwrap_or_default();
                     worker.report_unread.store(false, Ordering::Release);
                     if !worker.keep_alive
                         && let Some(removed) = fleet.remove(job_id)
@@ -735,11 +742,6 @@ impl Tool for SubagentTool {
                 }
 
                 let cost_so_far = worker.cost_usd();
-                let inbox_msgs: Vec<String> = worker
-                    .recent_inbox
-                    .lock()
-                    .map(|g| g.iter().cloned().collect())
-                    .unwrap_or_default();
                 let mut status_text = format!(
                     "[{} — still running; call Subagent{{\"job\":\"{job_id}\",\"wait\":true}} to wait, SendMessage{{\"to\":\"{job_id}\",\"message\":\"...\"}} to steer, or Subagent{{\"job\":\"{job_id}\",\"kill\":true}} to stop]",
                     worker.progress_line()
@@ -820,6 +822,7 @@ impl Tool for SubagentTool {
                 let (state_tx, state_rx) = watch::channel(WorkerState::Running);
                 let worker = Arc::new(WorkerHandle {
                     name: job_id.clone(),
+                    claim_owner_id: plan.claim_owner_id.clone(),
                     task_preview,
                     provider_id: plan.provider_id.clone(),
                     model: plan.config.model.clone(),
@@ -840,7 +843,6 @@ impl Tool for SubagentTool {
                     state_tx,
                     state_rx,
                     last_report: Mutex::new(None),
-                    recent_inbox: Mutex::new(std::collections::VecDeque::new()),
                     report_unread: AtomicBool::new(false),
                     run_lock: tokio::sync::Mutex::new(()),
                 });
@@ -939,6 +941,8 @@ impl Tool for SubagentTool {
                 ca_abort.abort().await;
             });
 
+            let _sync_claim_guard =
+                ClaimOwnerGuard::new(Arc::downgrade(&fleet), plan.claim_owner_id.clone());
             let run_res = child_agent.prompt_with_cancel(task, child_cancel).await;
             cancel_watcher.abort();
             let _ = tokio::time::timeout(Duration::from_millis(150), obs_task).await;
@@ -1009,6 +1013,7 @@ impl Tool for SubagentTool {
                             "\n[subagent-diff-patch] Saved isolated worktree diff to `{dh}` (apply via `git apply {dh}`)"
                         );
                     }
+                    let report = carnot_cas::redact_secrets(&report);
                     let rep = WorkerReport {
                         worker_name: plan.name,
                         report: report.clone(),

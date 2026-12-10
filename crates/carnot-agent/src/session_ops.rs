@@ -711,7 +711,7 @@ impl Agent {
 
         let mut dynamic_turn1_layers = Vec::new();
         for m in &self.modules {
-            if let Ok(Some(ctx)) = m.on_session_start(&eff_cfg).await
+            if let Ok(Some(ctx)) = m.inspect_session_start(&eff_cfg).await
                 && !ctx.trim().is_empty()
             {
                 dynamic_turn1_layers.push(crate::PromptLayerFootprint {

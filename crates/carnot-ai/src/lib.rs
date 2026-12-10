@@ -79,6 +79,10 @@ pub struct ProviderRequest {
     /// Unique per-session identity for provider-side diagnostics (e.g. Anthropic
     /// `previous_message_id`), distinct from `session_id` when a fork inherits a cache key.
     pub diagnosis_session_id: Option<String>,
+    /// Per-turn routing scope for turn-bound sticky response headers (e.g. `x-codex-turn-state`).
+    /// Shared across tool-call steps within ONE logical user turn, cleared at turn exit and on
+    /// errors/failover, and `None` for ephemeral `/btw` / compaction / keep-warm calls.
+    pub sticky_turn_id: Option<String>,
     pub messages: Vec<Arc<Message>>,
     pub checkpoint_index: Option<usize>,
     pub cache_ttl: CacheTtl,
@@ -88,6 +92,9 @@ pub struct ProviderRequest {
     /// up to the previous turn's boundary without paying a `1.25x`/`2.0x` cache-write surcharge
     /// on the discarded tail + compaction prompt.
     pub skip_tail_cache_write: bool,
+    /// When `true` (used by ephemeral `/btw` side questions), forbid both function tools and
+    /// provider-native hosted tools (`tool_choice: none`) while preserving the cached tool prefix.
+    pub disable_tool_use: bool,
     /// Optional provider-native server-side web search & fetch configuration.
     pub native_web: NativeWebConfig,
     /// Ephemeral per-turn tail notes attached AFTER all provider prompt-cache breakpoints so
@@ -131,6 +138,10 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
     fn supports_native_tool_search(&self) -> bool {
         false
     }
+
+    /// Drops any turn-scoped sticky routing state associated with `turn_id` once a logical turn
+    /// finishes or fails over.
+    fn clear_sticky_turn(&self, _turn_id: &str) {}
 
     /// Declares whether this provider + model natively supports server-side web search and/or fetch.
     fn web_capabilities(&self, _model: &str) -> ProviderWebCapabilities {

@@ -314,6 +314,8 @@ pub(crate) struct TuiApp {
     pub(crate) approve_enabled: bool,
     pub(crate) running: bool,
     pub(crate) compacting: bool,
+    /// Abort handle for an in-flight `/btw` side question (aborting fires `CancelOnDrop`).
+    pub(crate) side_task: Option<tokio::task::AbortHandle>,
     pub(crate) turn_started_at: Option<Instant>,
     pub(crate) spinner_frame: usize,
     pub(crate) last_ctrl_c: Option<Instant>,
@@ -381,6 +383,7 @@ impl TuiApp {
             approve_enabled: false,
             running: false,
             compacting: false,
+            side_task: None,
             turn_started_at: None,
             spinner_frame: 0,
             last_ctrl_c: None,

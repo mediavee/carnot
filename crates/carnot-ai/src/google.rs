@@ -363,16 +363,24 @@ impl GoogleProvider {
         if !decls.is_empty() {
             tools_arr.push(json!({ "functionDeclarations": decls }));
         }
-        if req.native_web.search && compat.supports_native_web_search.unwrap_or(false) {
-            tools_arr.push(json!({ "googleSearch": {} }));
-        }
-        if req.native_web.fetch && compat.supports_native_web_fetch.unwrap_or(false) {
-            tools_arr.push(json!({ "urlContext": {} }));
+        if !req.disable_tool_use {
+            if req.native_web.search && compat.supports_native_web_search.unwrap_or(false) {
+                tools_arr.push(json!({ "googleSearch": {} }));
+            }
+            if req.native_web.fetch && compat.supports_native_web_fetch.unwrap_or(false) {
+                tools_arr.push(json!({ "urlContext": {} }));
+            }
         }
         if !tools_arr.is_empty()
             && let Some(obj) = inner.as_object_mut()
         {
             obj.insert("tools".into(), Value::Array(tools_arr));
+            if req.disable_tool_use {
+                obj.insert(
+                    "toolConfig".into(),
+                    json!({ "functionCallingConfig": { "mode": "NONE" } }),
+                );
+            }
         }
         inner
     }
@@ -842,9 +850,11 @@ mod tests {
             effort: ReasoningEffort::High,
             cache_ttl: CacheTtl::Short,
             skip_tail_cache_write: false,
+            disable_tool_use: false,
             native_web: NativeWebConfig::default(),
             ephemeral_tail_notes: vec![],
             diagnosis_session_id: None,
+            sticky_turn_id: None,
         };
 
         let direct = GoogleProvider::from_spec(

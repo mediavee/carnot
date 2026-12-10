@@ -179,12 +179,17 @@ fn render_transcript_slice(
         if role_filter.is_some_and(|r| msg.role != r) {
             continue;
         }
-        let body = format_message_body(msg, include_tool_outputs);
+        // Redact secrets on the FULL unclipped message BEFORE query matching or clipping so a
+        // multi-KB PEM private key can never lose its footer before redaction and `query` matches
+        // content past `MAX_ENTRY_CHARS` without revealing redacted secrets.
+        let full_redacted =
+            redact_secrets(&format_message_body_unclipped(msg, include_tool_outputs));
         if let Some(q) = query_lower
-            && !body.to_ascii_lowercase().contains(q)
+            && !full_redacted.to_ascii_lowercase().contains(q)
         {
             continue;
         }
+        let body = clip_entry_for_query(&full_redacted, query_lower, MAX_ENTRY_CHARS);
         matched.push((idx, body));
     }
 
@@ -241,7 +246,7 @@ fn render_transcript_slice(
     out
 }
 
-fn format_message_body(msg: &Message, include_tool_outputs: bool) -> String {
+fn format_message_body_unclipped(msg: &Message, include_tool_outputs: bool) -> String {
     let role_str = match msg.role {
         Role::System => "system",
         Role::User => "user",
@@ -252,14 +257,17 @@ fn format_message_body(msg: &Message, include_tool_outputs: bool) -> String {
         match block {
             ContentBlock::Text { text } => {
                 if !text.is_empty() {
-                    parts.push(clip_chars(text, MAX_ENTRY_CHARS));
+                    parts.push(text.clone());
                 }
             }
             ContentBlock::ToolUse {
                 id, name, input, ..
             } => {
-                let args = clip_chars(&input.to_string(), 600);
-                parts.push(format!("[tool_use {name} id={id} input={args}]"));
+                let args = redact_secrets(&input.to_string());
+                parts.push(format!(
+                    "[tool_use {name} id={id} input={}]",
+                    clip_chars(&args, 600)
+                ));
             }
             ContentBlock::ToolResult {
                 tool_use_id,
@@ -284,9 +292,8 @@ fn format_message_body(msg: &Message, include_tool_outputs: bool) -> String {
                             }
                         }
                     }
-                    let clipped = clip_chars(&text_buf, MAX_ENTRY_CHARS);
                     parts.push(format!(
-                        "[tool_result id={tool_use_id} is_error={is_error}]\n{clipped}"
+                        "[tool_result id={tool_use_id} is_error={is_error}]\n{text_buf}"
                     ));
                 } else {
                     parts.push(format!(
@@ -305,6 +312,31 @@ fn format_message_body(msg: &Message, include_tool_outputs: bool) -> String {
     } else {
         format!("[{role_str}]\n{}", parts.join("\n"))
     }
+}
+
+/// Clips an already-redacted entry to `max_chars`; when `query_lower` matches past the leading
+/// window, centers the returned window around the match so deep matches remain visible.
+fn clip_entry_for_query(redacted: &str, query_lower: Option<&str>, max_chars: usize) -> String {
+    if redacted.chars().count() <= max_chars {
+        return redacted.to_string();
+    }
+    if let Some(q) = query_lower
+        && let Some(match_byte) = redacted.to_ascii_lowercase().find(q)
+    {
+        let match_char = redacted[..match_byte.min(redacted.len())].chars().count();
+        if match_char >= max_chars.saturating_sub(q.chars().count()) {
+            let half = max_chars / 2;
+            let start_char = match_char.saturating_sub(half);
+            let start_byte = redacted
+                .char_indices()
+                .nth(start_char)
+                .map_or(0, |(b, _)| b);
+            let tail = &redacted[start_byte..];
+            let clipped = clip_chars(tail, max_chars);
+            return format!("…[clipped]\n{clipped}");
+        }
+    }
+    clip_chars(redacted, max_chars)
 }
 
 fn clip_chars(s: &str, max_chars: usize) -> String {
@@ -415,5 +447,44 @@ mod tests {
             "{page_txt}"
         );
         assert!(page_txt.contains("start_index=4"), "{page_txt}");
+    }
+
+    #[tokio::test]
+    async fn read_transcript_redacts_long_pem_before_clipping_and_finds_deep_query() {
+        let mut store = SessionStore::create(None, "m".into(), "sys".into(), vec![]).expect("new");
+        let pem_body = "MIIEpAIBAAKCAQEA".repeat(260);
+        let msg = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{pem_body}\n-----END RSA PRIVATE KEY-----\nTAIL_MARKER_Z99"
+        );
+        store.push_message(Message::user_text(msg)).expect("push");
+
+        let arc_store = Arc::new(Mutex::new(store));
+        let slot: SharedSessionRef = Arc::new(OnceLock::new());
+        let _ = slot.set(Arc::downgrade(&arc_store));
+        let tool = ReadTranscriptTool::new(slot);
+
+        let out = tool
+            .execute(
+                json!({ "query": "tail_marker_z99" }),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("exec");
+        let text = out
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                ToolResultBlock::Text { text } => Some(text.as_str()),
+                ToolResultBlock::Image { .. } => None,
+            })
+            .collect::<String>();
+        assert!(
+            text.contains("TAIL_MARKER_Z99"),
+            "deep query must match: {text}"
+        );
+        assert!(
+            !text.contains("MIIEpAIBAAKCAQEA"),
+            "long PEM private key body must be redacted before clipping: {text}"
+        );
     }
 }

@@ -345,6 +345,9 @@ impl OpenAiProvider {
             }
             if !tools.is_empty() {
                 m.insert("tools".into(), json!(tools));
+                if req.disable_tool_use {
+                    m.insert("tool_choice".into(), json!("none"));
+                }
             }
         }
 
@@ -821,12 +824,14 @@ mod tests {
             prefix_hash: "abcdef0123456789".into(),
             session_id: "sess-1".into(),
             diagnosis_session_id: None,
+            sticky_turn_id: None,
             messages: messages.into_iter().map(Arc::new).collect(),
             checkpoint_index: cp,
             cache_ttl: CacheTtl::Hybrid,
             effort: ReasoningEffort::High,
             max_output_tokens: 4096,
             skip_tail_cache_write: skip_tail,
+            disable_tool_use: false,
             native_web: NativeWebConfig::default(),
             ephemeral_tail_notes: Vec::new(),
         }

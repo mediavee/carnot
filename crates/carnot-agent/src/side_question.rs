@@ -23,6 +23,15 @@ pub struct SideQuestionOutcome {
     pub stop_reason: StopReason,
 }
 
+/// Cancels the child stream token automatically if the caller drops the side-question future.
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 fn format_side_question_prompt(question: &str) -> String {
     format!(
         "[carnot:side-question]\n\
@@ -63,6 +72,14 @@ impl Agent {
         if cancel.is_cancelled() {
             return Err(CarnotError::Cancelled);
         }
+        // Serialize concurrent `/btw` calls so `max_cost_usd` checks never race, without blocking
+        // `run_lock` (allowing `/btw` while a long main turn is executing).
+        let _side_guard = tokio::select! {
+            g = self.side_question_lock.lock() => g,
+            () = cancel.cancelled() => return Err(CarnotError::Cancelled),
+        };
+        let stream_cancel = cancel.child_token();
+        let _cancel_on_drop = CancelOnDrop(stream_cancel.clone());
 
         let (eff_cfg, active_provider) = self.effective_config_and_provider().await;
         if let Some(limit) = eff_cfg.max_cost_usd {
@@ -113,18 +130,20 @@ impl Agent {
             tools: wire_tools,
             prefix_hash: proj.prefix_hash,
             session_id: proj.cache_key_id,
-            diagnosis_session_id: None,
+            diagnosis_session_id: Some(format!("btw-{}", uuid::Uuid::now_v7())),
+            sticky_turn_id: None,
             checkpoint_index,
             messages,
             cache_ttl: eff_cfg.cache_ttl,
             effort: eff_cfg.effort,
             max_output_tokens: eff_cfg.max_output_tokens,
             skip_tail_cache_write: true,
+            disable_tool_use: true,
             native_web: eff_cfg.native_web.clone(),
             ephemeral_tail_notes: Vec::new(),
         };
 
-        let mut rx = active_provider.stream(req, cancel.clone()).await?;
+        let mut rx = active_provider.stream(req, stream_cancel.clone()).await?;
         let mut streamed_text = String::new();
         let mut final_answer: Option<String> = None;
         let mut usage = Usage::default();
@@ -309,7 +328,15 @@ mod tests {
         assert_eq!(recorded[0].session_id, recorded[1].session_id);
         assert_eq!(recorded[0].tools.len(), recorded[1].tools.len());
         assert!(recorded[1].skip_tail_cache_write);
-        assert_eq!(recorded[1].diagnosis_session_id, None);
+        assert!(recorded[1].disable_tool_use);
+        assert_eq!(recorded[1].sticky_turn_id, None);
+        assert!(
+            recorded[1]
+                .diagnosis_session_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("btw-")),
+            "side question must use an isolated diagnosis id"
+        );
     }
 
     #[tokio::test]

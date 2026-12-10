@@ -543,6 +543,14 @@ impl TuiApp {
                     self.push_notice(NoticeKind::Info, "Usage: /btw <question>", None);
                     return false;
                 }
+                if self.side_task.is_some() {
+                    self.push_notice(
+                        NoticeKind::Warning,
+                        "A /btw side question is already running (press Esc to cancel)",
+                        None,
+                    );
+                    return false;
+                }
                 let question = rest.to_string();
                 let preview = carnot::display::clip_one_line(&question, 72);
                 self.push_notice(
@@ -552,10 +560,11 @@ impl TuiApp {
                 );
                 let agent = Arc::clone(&self.agent);
                 let tx = self.ui_tx.clone();
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     let result = agent.ask_side_question(&question).await;
                     let _ = tx.send(UiMsg::SideQuestionFinished { question, result });
                 });
+                self.side_task = Some(handle.abort_handle());
             }
             "compact" => {
                 if self.running || self.compacting {

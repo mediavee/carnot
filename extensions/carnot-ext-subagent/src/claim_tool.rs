@@ -18,14 +18,17 @@ pub(crate) const FLEET_CLAIM_TOOL_NAME: &str = "FleetClaim";
 /// Cooperative atomic resource lock tool (`claim` / `release` / `list`) backed by `Fleet`.
 #[derive(Debug)]
 pub(crate) struct FleetClaimTool {
-    /// `None` on the top-level coordinator (`owner = "coordinator"`); `Some(name)` inside a worker.
-    pub(crate) owner_name: Option<String>,
+    /// `None` on coordinator; `Some((unique_owner_id, display_label))` inside a worker run.
+    pub(crate) owner: Option<(String, String)>,
     pub(crate) fleet: FleetRef,
 }
 
 impl FleetClaimTool {
-    fn effective_owner(&self) -> &str {
-        self.owner_name.as_deref().unwrap_or("coordinator")
+    fn effective_owner(&self) -> (&str, &str) {
+        match self.owner {
+            Some((ref id, ref label)) => (id.as_str(), label.as_str()),
+            None => ("coordinator", "coordinator"),
+        }
     }
 }
 
@@ -79,7 +82,7 @@ impl Tool for FleetClaimTool {
                 .get("action")
                 .and_then(Value::as_str)
                 .map_or("", str::trim);
-            let owner = self.effective_owner();
+            let (owner_id, owner_label) = self.effective_owner();
 
             match action {
                 "list" => {
@@ -135,7 +138,13 @@ impl Tool for FleetClaimTool {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
 
-                    match fleet.claim_resource(key, owner, Duration::from_secs(ttl_secs), note) {
+                    match fleet.claim_resource(
+                        key,
+                        owner_id,
+                        owner_label,
+                        Duration::from_secs(ttl_secs),
+                        note,
+                    ) {
                         Ok(claim) => Ok(ToolOutput::ok_text(format!(
                             "Claimed `{}` for `{}` (ttl={}s).",
                             claim.key, claim.owner, ttl_secs
@@ -156,8 +165,8 @@ impl Tool for FleetClaimTool {
                     };
                     let want_force = input.get("force").and_then(Value::as_bool).unwrap_or(false);
                     // Workers can NEVER force-release another owner's claim.
-                    let allow_force = want_force && self.owner_name.is_none();
-                    match fleet.release_resource(key, owner, allow_force) {
+                    let allow_force = want_force && self.owner.is_none();
+                    match fleet.release_resource(key, owner_id, allow_force) {
                         Ok(true) => Ok(ToolOutput::ok_text(format!("Released claim `{key}`."))),
                         Ok(false) => Ok(ToolOutput::ok_text(format!(
                             "No active claim found for `{key}`."
@@ -183,15 +192,15 @@ mod tests {
     async fn fleet_claim_tool_enforces_worker_non_force_and_coordinator_override() {
         let fleet = Arc::new(Fleet::new(None));
         let coord = FleetClaimTool {
-            owner_name: None,
+            owner: None,
             fleet: FleetRef::Strong(Arc::clone(&fleet)),
         };
         let w1 = FleetClaimTool {
-            owner_name: Some("worker-1".into()),
+            owner: Some((fleet.next_claim_owner_id("worker-1"), "worker-1".into())),
             fleet: FleetRef::Weak(Arc::downgrade(&fleet)),
         };
         let w2 = FleetClaimTool {
-            owner_name: Some("worker-2".into()),
+            owner: Some((fleet.next_claim_owner_id("worker-2"), "worker-2".into())),
             fleet: FleetRef::Weak(Arc::downgrade(&fleet)),
         };
 

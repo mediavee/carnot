@@ -119,9 +119,11 @@ pub(crate) fn stream_request(model: &str, prefix_hash: &str) -> ProviderRequest 
         effort: ReasoningEffort::Medium,
         cache_ttl: CacheTtl::Short,
         skip_tail_cache_write: false,
+        disable_tool_use: false,
         native_web: NativeWebConfig::default(),
         ephemeral_tail_notes: vec![],
         diagnosis_session_id: None,
+        sticky_turn_id: None,
     }
 }
 

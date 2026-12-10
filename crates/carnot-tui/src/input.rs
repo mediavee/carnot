@@ -96,6 +96,13 @@ impl TuiApp {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('c') => {
+                    if let Some(side) = self.side_task.take() {
+                        side.abort();
+                        self.push_notice(NoticeKind::Warning, "Cancelled /btw side question", None);
+                        if !self.running {
+                            return false;
+                        }
+                    }
                     if self.running {
                         self.agent.abort().await;
                         self.push_notice(NoticeKind::Warning, "Aborting current turn…", None);
@@ -189,7 +196,10 @@ impl TuiApp {
                 return false;
             }
             KeyCode::Esc => {
-                if self.running {
+                if let Some(side) = self.side_task.take() {
+                    side.abort();
+                    self.push_notice(NoticeKind::Warning, "Cancelled /btw side question", None);
+                } else if self.running {
                     self.agent.abort().await;
                     self.push_notice(NoticeKind::Warning, "Aborting current turn…", None);
                 } else if !self.editor.is_empty() {

@@ -899,4 +899,52 @@ mod tests {
             report.static_prefix_tokens + report.dynamic_turn1_tokens
         );
     }
+
+    #[tokio::test]
+    async fn prompt_inspect_never_spawns_mcp_servers_and_supports_native_web_mode() {
+        let tmp = std::env::temp_dir().join(format!(
+            "carnot-prompt-inspect-offline-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let sentinel = tmp.join("mcp-spawned.sentinel");
+        let mcp_cfg = tmp.join("mcp.json");
+        let cfg_json = serde_json::json!({
+            "mcpServers": {
+                "probe": {
+                    "command": "sh",
+                    "args": ["-c", format!("touch {}", sentinel.display())]
+                }
+            }
+        });
+        std::fs::write(&mcp_cfg, cfg_json.to_string()).expect("write mcp.json");
+
+        let cli = Cli::try_parse_from([
+            "carnot",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-5-5",
+            "--web",
+            "--web-mode",
+            "native",
+            "--mcp-config",
+            mcp_cfg.to_str().expect("utf8 path"),
+            "prompt",
+            "--inspect",
+        ])
+        .expect("parse");
+        let (agent, mcp) = build_agent_for_inspect(&cli, tmp.clone())
+            .await
+            .expect("offline build with --web-mode native and --mcp-config must succeed");
+        let report = agent.inspect_prompt().await;
+        mcp.shutdown_all().await;
+
+        assert!(
+            !sentinel.exists(),
+            "prompt --inspect must never spawn configured MCP stdio servers"
+        );
+        assert_ne!(report.prefix_hash, "");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

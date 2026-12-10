@@ -415,6 +415,7 @@ pub async fn run_tui(agent: Arc<Agent>, launch: TuiLaunchInfo) -> i32 {
                     }
                 }
                 UiMsg::SideQuestionFinished { question, result } => {
+                    app.side_task = None;
                     app.refresh_agent_snapshot().await;
                     match result {
                         Ok(side) => {

@@ -57,7 +57,7 @@
       },
       "model_routes": [
         {
-          "prefixes": ["gpt-5", "gpt-6", "o3", "o4", "codex-"],
+          "prefixes": ["gpt-5"],
           "api": "openai-responses",
           "compat": {
             "store": false,
@@ -67,6 +67,23 @@
             "supports_xhigh_reasoning": true,
             "supports_prompt_cache_key": true,
             "supports_prompt_cache_retention": true,
+            "session_id_header": "session_id",
+            "sticky_response_header": "x-codex-turn-state",
+            "supports_native_web_search": true,
+            "supports_native_web_fetch": true
+          }
+        },
+        {
+          "prefixes": ["gpt-5.6", "gpt-6", "o3", "o4", "codex-"],
+          "api": "openai-responses",
+          "compat": {
+            "store": false,
+            "include_encrypted_reasoning": true,
+            "supports_developer_role": true,
+            "supports_reasoning_effort": true,
+            "supports_xhigh_reasoning": true,
+            "supports_prompt_cache_key": true,
+            "supports_prompt_cache_retention": false,
             "session_id_header": "session_id",
             "sticky_response_header": "x-codex-turn-state",
             "supports_native_web_search": true,
@@ -97,7 +114,15 @@
         "sticky_response_header": "x-codex-turn-state",
         "supports_native_web_search": true,
         "supports_native_web_fetch": true
-      }
+      },
+      "model_routes": [
+        {
+          "prefixes": ["gpt-5.6", "gpt-6", "o3", "o4", "codex-"],
+          "compat": {
+            "supports_prompt_cache_retention": false
+          }
+        }
+      ]
     },
     "grok": {
       "api": "openai-completions",
@@ -1209,7 +1234,8 @@
       "context_window": 200000,
       "max_output_tokens": 64000,
       "compat_override": {
-        "supports_xhigh_reasoning": false
+        "supports_xhigh_reasoning": false,
+        "supports_prompt_cache_retention": false
       }
     },
     "o4-mini": {
@@ -1217,7 +1243,8 @@
       "context_window": 200000,
       "max_output_tokens": 64000,
       "compat_override": {
-        "supports_xhigh_reasoning": false
+        "supports_xhigh_reasoning": false,
+        "supports_prompt_cache_retention": false
       }
     },
     "deepseek-reasoner": {
