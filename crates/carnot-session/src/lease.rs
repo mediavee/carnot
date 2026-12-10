@@ -93,6 +93,15 @@ impl SessionLease {
         loop {
             match file.try_lock() {
                 Ok(()) => {
+                    // Never truncate or overwrite a pre-existing file whose content is not empty
+                    // or a valid `LeaseOwner` record (defense-in-depth against path redirection).
+                    let existing_len = file.metadata().map_or(u64::MAX, |m| m.len());
+                    if existing_len > 0 && read_owner_from_file(&mut file).is_none() {
+                        return Err(CarnotError::Session(format!(
+                            "refusing to overwrite unexpected content in session lock `{}`",
+                            lock_path.display()
+                        )));
+                    }
                     let owner = LeaseOwner {
                         pid: my_pid,
                         start_id: current_process_start_id().map(ToOwned::to_owned),

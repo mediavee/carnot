@@ -27,12 +27,21 @@ pub(super) struct BoundedOutput {
     omitted_bytes: usize,
     /// Small rolling tail used solely for live progress previews (never drained by `take_delta`).
     live_tail: std::collections::VecDeque<u8>,
+    /// Once sealed at exit publication, late bytes from lingering blocking readers are ignored.
+    sealed: bool,
 }
 
 const LIVE_TAIL_CAP_BYTES: usize = 4096;
 
 impl BoundedOutput {
+    pub(super) fn seal(&mut self) {
+        self.sealed = true;
+    }
+
     fn push_bytes(&mut self, chunk: &[u8]) {
+        if self.sealed {
+            return;
+        }
         self.pending_bytes.extend(chunk);
         if self.pending_bytes.len() > MAX_JOB_BUFFER_BYTES {
             let excess = self.pending_bytes.len() - MAX_JOB_BUFFER_BYTES;

@@ -420,14 +420,15 @@ impl BashTool {
             // Drop PTY master + writer immediately on exit so no stale fd/reader lingers.
             job_bg.close_pty();
             job_bg.flush_progress();
-            // Publish final exit status while holding `output` lock so concurrent manual polls
-            // strictly serialize with the final output buffer and cannot drain post-exit bytes
-            // without observing `exit.is_some()`.
+            // Seal output and publish final exit status under the same `output` lock so neither
+            // a lingering `spawn_blocking` PTY reader nor a concurrent manual poll can race with
+            // final exit collection.
             {
-                let _out_guard = job_bg
+                let mut out_guard = job_bg
                     .output
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                out_guard.seal();
                 let _ = exit_tx.send(Some(exit));
             }
             jobs_reg.notify_completion();
@@ -783,10 +784,11 @@ impl BashTool {
 
                 job_bg.flush_progress();
                 {
-                    let _out_guard = job_bg
+                    let mut out_guard = job_bg
                         .output
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    out_guard.seal();
                     let _ = exit_tx.send(Some(exit));
                 }
                 jobs_reg.notify_completion();

@@ -320,25 +320,35 @@ pub fn open_private_nofollow(
                 format!("`{file_name}` is not a regular file"),
             ));
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(&path)?;
-        // Re-verify post-open that the target is still a regular file inside `dir` (not a
-        // symlink/reparse point swapped in concurrently) before the caller can truncate it.
-        let post_meta = fs::symlink_metadata(&path)?;
-        if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // `FILE_FLAG_OPEN_REPARSE_POINT` prevents following a final-component symlink/reparse
+            // point so the handle check below inspects the entry itself.
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = opts.open(&path)?;
+        // Verify on the opened handle itself (never by re-statting the path) that it is a real
+        // regular file and not a reparse point / symlink.
+        let handle_meta = file.metadata()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (handle_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("`{file_name}` is a reparse point"),
+                ));
+            }
+        }
+        if handle_meta.file_type().is_symlink() || !handle_meta.file_type().is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("`{file_name}` is not a regular file"),
-            ));
-        }
-        let canon_file = fs::canonicalize(&path)?;
-        if canon_file.parent() != Some(dir.as_path()) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("`{file_name}` resolves outside `{}`", dir.display()),
             ));
         }
         Ok(file)
