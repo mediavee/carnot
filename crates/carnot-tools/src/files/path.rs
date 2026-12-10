@@ -340,6 +340,9 @@ fn open_confined_nofollow(ws_canon: &Path, _path: &Path, rel: &Path) -> Option<f
 fn open_confined_nofollow(ws_canon: &Path, path: &Path, rel: &Path) -> Option<fs::File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
+    // `FILE_LIST_DIRECTORY` (`FILE_READ_DATA`) ensures MS-FSA enforces `share_mode` (unlike
+    // `FILE_READ_ATTRIBUTES` alone), so omitting `FILE_SHARE_DELETE` blocks concurrent renames.
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SHARE_READ: u32 = 0x0001;
     const FILE_SHARE_WRITE: u32 = 0x0002;
@@ -356,12 +359,9 @@ fn open_confined_nofollow(ws_canon: &Path, path: &Path, rel: &Path) -> Option<fs
     }
     let (leaf, parents) = comps.split_last()?;
 
-    // Pin `ws_canon` and every ancestor directory inside it without `FILE_SHARE_DELETE` and with
-    // `FILE_FLAG_OPEN_REPARSE_POINT` so no ancestor can be renamed or swapped for a junction
-    // while we open the leaf file.
     let open_pinned_dir = |dir: &Path| -> Option<fs::File> {
         let h = fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(dir)
@@ -383,6 +383,7 @@ fn open_confined_nofollow(ws_canon: &Path, path: &Path, rel: &Path) -> Option<fs
     cur.push(leaf);
     let file = fs::OpenOptions::new()
         .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&cur)
         .ok()?;
