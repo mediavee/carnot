@@ -31,6 +31,7 @@ ext-claude-sub = ["carnot/ext-claude-sub"]
 ext-memory = ["carnot/ext-memory"]
 ext-codemode = ["carnot/ext-codemode"]
 ext-goal = ["carnot/ext-goal"]
+ext-repl = ["carnot/ext-repl"]
 default-ext = [
     "ext-web",
     "ext-lsp",
@@ -44,6 +45,7 @@ all-ext = [
     "ext-claude-plugins",
     "ext-claude-sub",
     "ext-codemode",
+    "ext-repl",
 ]
 
 [dependencies]
