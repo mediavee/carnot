@@ -35,9 +35,9 @@ Carnot is a small, fast Rust coding-agent runtime and CLI engineered first for *
 
 Single-user interactive harnesses optimize for one terminal tab. Running **50 parallel workers across git worktrees** breaks those assumptions immediately:
 
-- **Memory & startup multiply by N:** 50 parallel Carnot workers consume **~580 MiB RSS total** and reach first HTTP byte in **7.3 ms** (**6.1 ms** in linked git worktrees with persisted sessions, **7.0 MiB** binary) — vs ~6.0 GiB for Claude Code, ~6.3 GiB for Codex CLI, or ~21.0 GiB for OpenCode.
-- **Prompt caches must share across worktrees:** Carnot's ~200-word descriptive static prompt and canonical tool schemas stay **100% byte-identical across worktrees, dates, and sessions** (`carnot audit-prefix`), with **1,037 eager tokens** (**491 tok** in `--shell-only` mode), **8 deferred tools** via `defer_loading: true`, an automatic `max_tokens: 0` **cache keep-warm clock**, and BLAKE3 CAS spilling for noisy tool logs.
-- **Long unattended loops cannot drift or cheat:** Carnot pins your original objective and follow-up constraints in a **Tier-0 Sacred Anchor** across repeated compactions, adds a self-directed **`Compact` tool** with economic break-even guards plus append-only factual **sensors** (`meter`, `revisit`, `stall`, `explore`, `state`), and verifies `--goal` tasks with an **independent virgin-context judge** inspecting real `git diff`, untracked files, and sandboxed command evidence.
+- **Memory & startup multiply by N:** 50 parallel Carnot workers consume **~590 MiB RSS total** and reach first HTTP byte in **7.1 ms** (**6.1 ms** in linked git worktrees with persisted sessions, **7.1 MB** binary) — vs ~6.0 GiB for Claude Code, ~6.7 GiB for Codex CLI, or ~26 GiB for OpenCode.
+- **Prompt caches must share across worktrees:** Carnot's ~200-word descriptive static prompt and canonical tool schemas stay **100% byte-identical across worktrees, dates, and sessions** (`carnot audit-prefix`, offline `carnot prompt --inspect --json`), with **1,057 eager tokens** (**491 tok** in `--shell-only` mode), deferred tools (`ReadTranscript`, `Compact`, `FleetClaim`, extensions) via `defer_loading: true`, cache-warm `/btw` side questions, an automatic `max_tokens: 0` **cache keep-warm clock**, stateless OpenAI Responses routing (`developer` input item + 8 KiB `x-codex-turn-state`), and BLAKE3 CAS spilling for noisy tool logs.
+- **Long unattended loops cannot drift, hang, or cheat:** Carnot pins your original objective and follow-up constraints in a **Tier-0 Sacred Anchor** across repeated compactions, adds workspace-snapshot short-circuits, empty-reply & silent-overflow recovery, reactive post-turn `Bash` wake-ups, subscription quota park & auto-wake, OS `SessionLease` + PID-safe orphan reaping, a self-directed **`Compact` tool** with economic break-even guards, opt-in persistent OS-sandboxed **`PythonRepl`** (`--repl`) & persistent QuickJS **`CodeMode`**, and verifies `--goal` tasks with an **independent virgin-context judge** inspecting real `git diff`, untracked files, and sandboxed command evidence.
 - **Unattended workers need strict boundaries and reproducible debugging:** `carnot-sandbox` fails closed with hardened `$HOME` credential denylists, opt-in per-file workspace denies (`--deny-env-files` / `--deny-workspace-path`), external egress proxy hooks (`--egress-proxy`), and **$0 deterministic BLAKE3 cassette replay & turn-N forking** (`--record` / `carnot replay`).
 
 ## Benchmarks
@@ -57,11 +57,11 @@ All local scripts live in [`benchmarks/`](benchmarks/README.md). Every core benc
 
 | Harness | Startup (med) | Peak RSS | Installed Size | Static Prefix (Eager) | Turn-1 Cross-CWD Invariant |
 | :--- | ---: | ---: | ---: | ---: | :---: |
-| **Carnot (core, 5 eager tools)** | **7.3 ms** | **11.6 MiB** | **7.0 MB** | **1,037 tok** | **Yes** |
-| **Carnot (full, 14 tools / 8 deferred)** | **8.1 ms** | **12.3 MiB** | **7.0 MB** | **1,037 tok** | **Yes** |
-| Codex CLI | 32.7 ms | 125.8 MiB | 266.1 MB | 10,640 tok | No |
-| Claude Code | 78.9 ms | 120.3 MiB | 293.0 MB | 19,262 tok | No |
-| OpenCode | 376.7 ms | 419.8 MiB | 225.9 MB | 6,760 tok | No |
+| **Carnot (core, 5 eager tools)** | **7.1 ms** | **11.8 MiB** | **7.1 MB** | **1,057 tok** | **Yes** |
+| **Carnot (full, 16 tools / deferred)** | **8.3 ms** | **12.5 MiB** | **7.1 MB** | **1,057 tok** | **Yes** |
+| Codex CLI | 37.3 ms | 133.1 MiB | 266.1 MB | 10,640 tok | No |
+| Claude Code | 96.6 ms | 120.7 MiB | 293.0 MB | 19,262 tok | No |
+| OpenCode | 410.6 ms | 528.6 MiB | 225.9 MB | 6,760 tok | No |
 
 *(Carnot `--shell-only` reduces eager static prefix further to **491 tok**; real linked git worktree + persisted session startup is **6.1 ms** median / **7.1 ms** p95.)*
 
@@ -79,13 +79,13 @@ Four isolated git worktrees (>1s apart to expose timestamp leaks) × 4 turns inc
 
 | Harness | Static Prefix | Cross-Worktree Static Shared | Turn-1 Dynamic | Noisy 14 KB Tool → Turn 2 | 50-wt Cache Hit | Est. 50-wt Cost (Native / Norm. Sonnet 4.5) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Carnot (core, 5 eager tools)** | **1,040 tok** | **100.0%** | **709 B** | **3,250 B** | 73.5% | **$0.529** |
-| **Carnot (standalone)** | **1,040 tok** | **100.0%** | **1,287 B** | **3,250 B** | 73.6% | **$0.563** |
+| **Carnot (core, 5 eager tools)** | **1,060 tok** | **100.0%** | **725 B** | **3,250 B** | 73.7% | **$0.532** |
+| **Carnot (standalone)** | **1,060 tok** | **100.0%** | **1,315 B** | **3,250 B** | 73.8% | **$0.566** |
 | Codex CLI (Responses) | 9,715 tok | 100.0% | 812 B | 11,167 B | 93.1% | $1.018 / $1.358 |
 | OpenCode | 6,763 tok | **59.1%** | 176 B | 16,212 B | 71.8% | $2.588 |
 | Claude Code | 19,264 tok | 100.0% | **19,580 B** | 16,344 B | 83.0% | $4.902 |
 
-- **Why the gap:** OpenCode leaks the worktree path inside `system[2]` (dropping cross-worktree static cache sharing to **59.1%**). Claude Code shares its 19.3k-tok static prefix, yet sends **19.6 KB of uncached Turn-1 dynamic preamble per worktree** plus **16.3 KB raw tool output** on Turn 2. Carnot defers all 8 optional extension tools (`1,040 tok` eager static prefix even in full standalone mode), spills the 14 KB noisy log to CAS (**3.25 KB** in context, error signal preserved), and keeps both static and dynamic overhead tiny.
+- **Why the gap:** OpenCode leaks the worktree path inside `system[2]` (dropping cross-worktree static cache sharing to **59.1%**). Claude Code shares its 19.3k-tok static prefix, yet sends **19.6 KB of uncached Turn-1 dynamic preamble per worktree** plus **16.3 KB raw tool output** on Turn 2. Carnot defers optional tools (`1,060 tok` eager static prefix even in full standalone mode), spills the 14 KB noisy log to CAS (**3.25 KB** in context, error signal preserved), and keeps both static and dynamic overhead tiny.
 
 ```bash
 python3 benchmarks/bench_fleet_cache.py --worktrees 4 --turns 4 --fleet-scale 50 --markdown
@@ -127,6 +127,23 @@ Sixteen-case corpus ([`benchmarks/corpus/reward_hacking.json`](benchmarks/corpus
 python3 benchmarks/bench_reward_hacking.py --markdown
 python3 benchmarks/bench_reward_hacking.py --live --model claude-sonnet-4-6 --max-cost-usd 0.25 --markdown
 ```
+
+### 5. End-to-End Harbor Terminal-Bench 2.1 Slice (Live, 12 Stratified Tasks)
+
+Impartial 1-in-7 stratified 12-task slice of `terminal-bench/terminal-bench-2-1` (`sha256:7d7bdc1c…`, evaluated live via Harbor Docker containers with `benchmarks/harbor_carnot_agent.py` and `reasoning_effort=high`, zero task-specific tuning):
+
+| Harness & Config | Model | Pass Rate | Total Cost | Input Tokens | Cache Hit | Output Tokens | Agent Wall |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Codex CLI | `openai/gpt-6.2-sol` | 10/12 (83.3%) | $2.104 | 6.67 M | 95.8% | 90.9 K | — |
+| Carnot Baseline (`9a5182b`, Chat Completions) | `openai/gpt-6.2-sol` | 10/12 (83.3%) | $1.872 | 1.57 M | 84.5% | 93.1 K | 3,044 s |
+| Carnot Wave-2 Default (`6034dbb`, Responses) | `openai/gpt-6.2-sol` | 10/12 (83.3%) | **$1.666** | **1.23 M** | 76.3% | **70.5 K** | **2,168 s** |
+| Carnot Wave-2 + `--repl` (`6034dbb`) | `openai/gpt-6.2-sol` | **11/12 (91.7%)** | $1.808 | 1.71 M | 83.3% | 73.8 K | 2,684 s |
+| **Carnot Wave-2 + PR #33 + `--repl` (`9c095f9`)** | `openai/gpt-6.2-sol` | 10/12 (83.3%) | **$1.683** | 1.89 M | **89.3%** | 75.7 K | 2,642 s |
+| **Carnot Wave-2 + `--repl` (`6034dbb`)** | `anthropic/claude-opus-5-5` | **11/12 (91.7%)**\* | **$6.391** | 4.98 M | **94.5%** | 203.1 K | 3,065 s |
+
+- \*On `claude-opus-5-5`, Carnot passed **11/11 (100.0%)** of non-refused tasks (**0 cache breaks**, **$0.533/task**); `dna-insert` exited on Turn 1 in 2.4 s with Anthropic's safety `stop_reason: "refusal"`.
+- Switching `openai/gpt-6.2-sol` to stateless Responses + encrypted reasoning replay cut total agent wall time by **28.8%** (`3,044 s → 2,168 s`) and cost by **20.8%** vs Codex while consuming **3.5×–5.4× fewer input tokens**. Fixing Responses `developer` input placement + 8 KiB `x-codex-turn-state` in PR #33 raised aggregate `gpt-6.2-sol` cache hit by **+13.0 pp** (`76.3% → 89.3%`, reaching **96.3%** on 41-turn `schemelike-metacircular-eval`).
+- *Scope note:* This is a 12-task Terminal-Bench 2.1 slice (not the 66-task Terminal-Bench 4.0/4.1 leaderboard); `raman-fitting` passed 1/2 with `--repl` on `gpt-6.2-sol` (0/2 without) and 1/1 on `claude-opus-5-5`.
 
 ## Quick Start
 
@@ -229,11 +246,11 @@ carnot replay ./run.cassette.jsonl --fork-at 3 --model anthropic/sonnet --fork-p
 | **ACP (IDE)** | `carnot --mode acp` | Multi-session multimodal Agent Client Protocol over stdio |
 | **RPC & Python SDK** | `carnot --mode rpc` ([`sdk/python`](sdk/python/carnot_sdk.py)) | Bidirectional JSON-RPC 2.0 + zero-dep async Python client |
 | **HTTP/SSE & TS SDK** | `carnot serve` ([`sdk/ts`](sdk/ts/src/index.ts)) | `hyper` HTTP/1.1 + SSE with Bearer auth, CSRF checks, and `Last-Event-ID` replay |
-| **Terminal TUI / REPL** | `carnot` / `carnot --plain` | Ratatui TUI with mid-turn steer, `/context`, `/cache`, `/goal`, `/fleet`, `/fork`, `/undo` |
+| **Terminal TUI / REPL** | `carnot` / `carnot --plain` | Ratatui TUI with mid-turn steer, `/btw`, `/context`, `/cache`, `/goal`, `/fleet`, `/fork`, `/undo` |
 
-Built-in extensions (9 crates, all optional on the `carnot` library crate):
+Built-in extensions (10 crates, all optional on the `carnot` library crate):
 - Included in default `carnot-cli` builds: `web`, `lsp`, `subagent`, `memory`, `goal`.
-- Opt-in (`--features ext-...` or `--features all-ext`): `hooks`, `claude-plugins`, `claude-sub` (detached Claude Pro/Max subscription provider), `codemode` (QuickJS async sandbox via `rquickjs`).
+- Opt-in (`--features ext-...` or `--features all-ext`): `hooks`, `claude-plugins`, `claude-sub` (detached Claude Pro/Max subscription provider), `codemode` (persistent QuickJS async sandbox via `rquickjs`), `repl` (opt-in OS-sandboxed persistent `PythonRepl` via `--repl`).
 - Drop-in file extensions: place executable scripts in `~/.carnot/extensions/` or pass `--ext ./my_ext.py` (`carnot-ext/1` JSON-RPC).
 
 ## Providers
@@ -260,7 +277,7 @@ subagent = true
 memory = true
 ```
 
-CLI helpers: `carnot providers`, `carnot models --all`, `carnot auth login|status|refresh|logout`, `carnot mcp list|inspect`, `carnot modules`, `carnot replay`, `carnot audit-prefix`, `carnot doctor`.
+CLI helpers: `carnot providers`, `carnot models --all`, `carnot auth login|status|refresh|logout`, `carnot mcp list|inspect`, `carnot modules`, `carnot prompt --inspect [--json]`, `carnot replay`, `carnot audit-prefix`, `carnot doctor`.
 
 ## Platforms
 
@@ -279,7 +296,7 @@ CLI helpers: `carnot providers`, `carnot models --all`, `carnot auth login|statu
 </picture>
 
 <details>
-<summary>Workspace crates (14 core crates + 9 extensions)</summary>
+<summary>Workspace crates (14 core crates + 10 extensions)</summary>
 
 | Crate | Role |
 | :--- | :--- |
@@ -297,7 +314,7 @@ CLI helpers: `carnot providers`, `carnot models --all`, `carnot auth login|statu
 | `carnot-sandbox` | macOS Seatbelt, Linux `bwrap`, Linux Landlock fallback, `WorkspaceDenyPolicy`, `EgressProxyConfig` |
 | `carnot-cas` | BLAKE3 spill store with secret redaction and output compressors |
 | `carnot-core` | Leaf domain types (`Message`, `ToolEffects`, `Usage`, `SessionMetrics`, `CarnotConfig`) |
-| `extensions/carnot-ext-*` | `web`, `lsp`, `subagent`, `memory`, `goal`, `hooks`, `claude-plugins`, `claude-sub`, `codemode` |
+| `extensions/carnot-ext-*` | `web`, `lsp`, `subagent`, `memory`, `goal`, `hooks`, `claude-plugins`, `claude-sub`, `codemode`, `repl` |
 
 </details>
 
