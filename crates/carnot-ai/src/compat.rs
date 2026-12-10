@@ -28,7 +28,8 @@ pub fn json_merge_patch(target: &mut Value, patch: &Value) {
     }
 }
 
-/// Parses `retry-after-ms` or standard HTTP `retry-after` (integer/float seconds) into milliseconds.
+/// Parses `retry-after-ms`, standard HTTP `retry-after` (integer/float seconds), or exhausted
+/// unified rate-limit reset headers (`anthropic-ratelimit-unified-{5h,7d}-reset`) into milliseconds.
 pub fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     if let Some(ms) = headers
         .get("retry-after-ms")
@@ -38,12 +39,27 @@ pub fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64>
     {
         return Some(ms.ceil() as u64);
     }
-    headers
+    if let Some(secs) = headers
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0)
-        .map(|secs| (secs * 1000.0).ceil() as u64)
+    {
+        return Some((secs * 1000.0).ceil() as u64);
+    }
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64();
+    parse_rate_limit_windows(headers)
+        .into_iter()
+        .filter(|w| w.utilization >= 1.0)
+        .filter_map(|w| w.resets_at)
+        .filter_map(|reset| {
+            let delta = reset - now_secs;
+            (delta.is_finite() && delta > 0.0).then_some((delta * 1000.0).ceil() as u64)
+        })
+        .min()
 }
 
 /// Parses unified subscription rate-limit headers (e.g. Anthropic's
@@ -644,5 +660,37 @@ mod tests {
         assert!((windows[1].utilization - 0.15).abs() < 1e-9);
         assert_eq!(windows[1].resets_at, None);
         assert_eq!(windows[1].window_seconds, Some(604_800.0));
+    }
+
+    #[test]
+    fn parse_retry_after_ms_falls_back_to_exhausted_unified_reset_header() {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "anthropic-ratelimit-unified-5h-utilization",
+            "0.85".parse().expect("hdr"),
+        );
+        headers.insert(
+            "anthropic-ratelimit-unified-5h-reset",
+            (now_secs + 300).to_string().parse().expect("hdr"),
+        );
+        assert_eq!(
+            parse_retry_after_ms(&headers),
+            None,
+            "non-exhausted window (<1.0) must not emit retry_after_ms"
+        );
+
+        headers.insert(
+            "anthropic-ratelimit-unified-5h-utilization",
+            "1.0".parse().expect("hdr"),
+        );
+        let ms = parse_retry_after_ms(&headers).expect("exhausted window yields reset delay");
+        assert!(
+            (295_000..=305_000).contains(&ms),
+            "expected ~300s reset delay, got {ms}ms"
+        );
     }
 }

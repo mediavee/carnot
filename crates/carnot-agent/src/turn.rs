@@ -25,6 +25,53 @@ use std::sync::{Arc, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
+const MAX_EMPTY_REPLY_RETRIES: u8 = 3;
+const MAX_QUOTA_PARKS: u8 = 8;
+const QUOTA_PARK_MIN_DELAY_MS: u64 = 60_000;
+const QUOTA_RESUME_GRACE_MS: u64 = 30_000;
+
+/// Returns the bounded sleep duration when a provider reports a long quota reset (`> 60s`) inside
+/// the configured `quota_park_max_secs` window; `None` means fail fast instead of parking.
+pub(crate) fn quota_park_wait_ms(retry_after_ms: u64, max_park_secs: u64) -> Option<u64> {
+    if max_park_secs == 0 || retry_after_ms <= QUOTA_PARK_MIN_DELAY_MS {
+        return None;
+    }
+    let cap_ms = max_park_secs.saturating_mul(1_000);
+    if retry_after_ms > cap_ms {
+        return None;
+    }
+    Some(
+        retry_after_ms
+            .saturating_add(QUOTA_RESUME_GRACE_MS)
+            .min(cap_ms),
+    )
+}
+
+/// Detects silent context-window overflows reported as empty `EndTurn` / zero-output `MaxTokens`
+/// replies by providers/gateways that omit an explicit overflow error code. Never discards a turn
+/// that produced visible text or tool calls.
+pub(crate) fn is_silent_context_overflow(
+    usage: &Usage,
+    stop_reason: StopReason,
+    context_window: u64,
+    has_useful_output: bool,
+) -> bool {
+    if context_window == 0 || has_useful_output {
+        return false;
+    }
+    let total_ctx = usage.total_context_tokens();
+    total_ctx > context_window
+        || (stop_reason == StopReason::MaxTokens
+            && usage.output_tokens == 0
+            && total_ctx.saturating_mul(100) >= context_window.saturating_mul(99))
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 impl Agent {
     /// Runs a user text prompt through the full multi-turn agent loop until completion or halt.
     /// Serialized per agent and guaranteed to always emit a terminal `RunSettled` or `Error` event.
@@ -369,7 +416,9 @@ impl Agent {
         let mut consecutive_max_tokens: u8 = 0;
         let mut consecutive_pause_turns: u8 = 0;
         let mut idle_turn_streak: u32 = 0;
-        let mut empty_reply_retried = false;
+        let mut empty_reply_retries: u8 = 0;
+        let mut quota_parks: u8 = 0;
+        let mut last_failed_gate_state: Option<([u8; 32], String, u32)> = None;
         // `(cached prefix tokens, request start, rolling TTL)` of the previous request when this
         // one should read at least that prefix back from the provider cache.
         let mut cache_baseline: Option<(u64, u64, u64)>;
@@ -654,20 +703,75 @@ impl Agent {
                 message_id: Some(message_id.clone()),
             });
 
-            // Stream provider response, starting gate-verified eager read-only tools mid-stream!
-            let mut rx = match active_provider.stream(req, cancel.clone()).await {
-                Ok(r) => r,
-                Err(CarnotError::ContextOverflow(_))
-                    if self.config.modules.compaction && consecutive_emergency_compactions < 1 =>
-                {
-                    consecutive_emergency_compactions += 1;
-                    last_compaction_turn = Some(turn_num);
-                    self.compact_with_mode(CompactionMode::EmergencyOverflow, cancel.clone())
-                        .await?;
-                    self.active_segment.lock().await.reset();
-                    continue;
+            // Stream provider response, starting gate-verified eager read-only tools mid-stream.
+            // Quota parking retries inside the same turn so `max_turns = 1` still executes after waking.
+            let mut emergency_compacted = false;
+            let mut rx_opt = None;
+            loop {
+                match active_provider.stream(req.clone(), cancel.clone()).await {
+                    Ok(r) => {
+                        rx_opt = Some(r);
+                        break;
+                    }
+                    Err(CarnotError::ContextOverflow(_))
+                        if self.config.modules.compaction
+                            && consecutive_emergency_compactions < 1 =>
+                    {
+                        consecutive_emergency_compactions += 1;
+                        last_compaction_turn = Some(turn_num);
+                        self.compact_with_mode(CompactionMode::EmergencyOverflow, cancel.clone())
+                            .await?;
+                        self.active_segment.lock().await.reset();
+                        emergency_compacted = true;
+                        break;
+                    }
+                    Err(CarnotError::Provider {
+                        retryable: true,
+                        retry_after_ms: Some(ms),
+                        provider,
+                        message,
+                    }) if quota_parks < MAX_QUOTA_PARKS
+                        && quota_park_wait_ms(ms, eff_cfg.quota_park_max_secs).is_some() =>
+                    {
+                        let wait_ms =
+                            quota_park_wait_ms(ms, eff_cfg.quota_park_max_secs).unwrap_or(ms);
+                        quota_parks = quota_parks.saturating_add(1);
+                        let wait_secs = wait_ms.div_ceil(1_000);
+                        let resume_at_ms = now_unix_ms().saturating_add(wait_ms);
+                        let park_start = Instant::now();
+                        let _ = self.session.lock().await.append_custom(
+                            "quota_park",
+                            serde_json::json!({
+                                "provider": provider,
+                                "wait_secs": wait_secs,
+                                "resume_at_ms": resume_at_ms,
+                                "reason": message,
+                            }),
+                        );
+                        self.events.push(AgentEvent::QuotaParked {
+                            provider: provider.clone(),
+                            wait_secs,
+                            resume_at_ms,
+                            reason: message,
+                        });
+                        tokio::select! {
+                            () = cancel.cancelled() => return Err(CarnotError::Cancelled),
+                            () = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
+                        }
+                        let waited_secs = park_start.elapsed().as_secs();
+                        self.events.push(AgentEvent::QuotaResumed {
+                            provider,
+                            waited_secs,
+                        });
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
+            }
+            if emergency_compacted {
+                continue;
+            }
+            let Some(mut rx) = rx_opt else {
+                continue;
             };
 
             let mut eager_launches: HashMap<String, EagerLaunch> = HashMap::new();
@@ -829,14 +933,38 @@ impl Agent {
             }
             consecutive_stream_retries = 0;
 
-            // Context window overflow reported as stop_reason -> abort eager & compact at most once.
-            if stop_reason == StopReason::ContextWindowExceeded
+            // Context window overflow reported as stop_reason OR silent overflow (empty reply with
+            // usage > window or zero-output MaxTokens at >= 99% window) -> account billed usage,
+            // abort eager launches, and compact at most once before retrying.
+            let has_useful_output = !assistant_msg.text_concat().trim().is_empty()
+                || assistant_msg
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
+            if (stop_reason == StopReason::ContextWindowExceeded
+                || is_silent_context_overflow(
+                    &usage,
+                    stop_reason,
+                    eff_cfg.context_window,
+                    has_useful_output,
+                ))
                 && self.config.modules.compaction
                 && consecutive_emergency_compactions < 1
             {
+                self.discard_eager_launches(eager_launches);
+                {
+                    let mut m = self.metrics.lock().await;
+                    m.total_usage.add_assign(&usage);
+                    add_cost_micros(&self.total_cost_micros, usage.cost_usd);
+                }
+                self.events.push(AgentEvent::UsageRecorded {
+                    turn: turn_num,
+                    usage: usage.clone(),
+                    rate_limits,
+                });
+                self.session.lock().await.record_usage(turn_num, usage)?;
                 consecutive_emergency_compactions += 1;
                 last_compaction_turn = Some(turn_num);
-                self.discard_eager_launches(eager_launches);
                 self.compact_with_mode(CompactionMode::EmergencyOverflow, cancel.clone())
                     .await?;
                 self.active_segment.lock().await.reset();
@@ -914,8 +1042,9 @@ impl Agent {
             });
 
             let last_text = assistant_msg.text_concat();
-            if !last_text.is_empty() {
+            if !last_text.trim().is_empty() {
                 final_text = last_text.clone();
+                empty_reply_retries = 0;
             }
 
             // Never execute partial/truncated tool calls on MaxTokens or Refusal — AND pair any
@@ -1056,9 +1185,15 @@ impl Agent {
                 stop_reason,
             });
 
-            // Built-in lightweight idle-turn circuit breaker (prevents runaway autonomous/gate loops).
-            // Never count provider server-side `PauseTurn` (e.g. native web_search/web_fetch loops) as idle!
+            // Server-side `PauseTurn` cap & idle streak tracking.
+            // Note: we evaluate turn-boundary hooks BEFORE tripping the idle circuit breaker so a
+            // GoalModule can still verify a passing fix (or SubagentModule deliver a ready worker
+            // report) on the 3rd no-tool turn; empty-reply retries are provider glitches, not idle.
             let mut should_halt = false;
+            let is_empty_reply_retry = !had_tools
+                && stop_reason == StopReason::EndTurn
+                && last_text.trim().is_empty()
+                && empty_reply_retries < MAX_EMPTY_REPLY_RETRIES;
             if stop_reason == StopReason::PauseTurn {
                 consecutive_pause_turns = consecutive_pause_turns.saturating_add(1);
                 if consecutive_pause_turns > 8 {
@@ -1071,22 +1206,14 @@ impl Agent {
                 consecutive_pause_turns = 0;
                 if had_tools {
                     idle_turn_streak = 0;
-                } else {
+                } else if !is_empty_reply_retry {
                     idle_turn_streak += 1;
-                    if self.config.idle_turn_circuit_breaker > 0
-                        && idle_turn_streak >= self.config.idle_turn_circuit_breaker
-                    {
-                        halted_reason = Some(format!(
-                            "idle circuit breaker triggered ({idle_turn_streak} consecutive turns without tool calls)"
-                        ));
-                        should_halt = true;
-                    }
                 }
             }
 
-            // Evaluate turn-boundary module hooks
+            // Evaluate turn-boundary module hooks (skip only when halted or retrying an empty reply).
             let mut boundary_resume = false;
-            if !should_halt && !self.modules.is_empty() {
+            if !should_halt && !is_empty_reply_retry && !self.modules.is_empty() {
                 let total_ctx_est = self.session.lock().await.effective_context_tokens();
                 let seg_snap = self.active_segment.lock().await.clone();
                 let snap = TurnBoundarySnapshot {
@@ -1098,7 +1225,7 @@ impl Agent {
                     files_read_in_segment: seg_snap.files_read,
                     files_edited_in_segment: seg_snap.files_edited,
                     handles_created_in_segment: seg_snap.handles_created,
-                    last_assistant_text: last_text,
+                    last_assistant_text: last_text.clone(),
                     failed_attempts_summary: seg_snap.failed_attempts,
                 };
 
@@ -1166,6 +1293,7 @@ impl Agent {
             }
 
             if had_tools {
+                empty_reply_retries = 0;
                 // Flush any untrusted/internal system notes queued by `on_turn_boundary`
                 // (e.g. worker inbox messages) so the next LLM turn sees them immediately.
                 let mut notes: Vec<String> = {
@@ -1204,19 +1332,30 @@ impl Agent {
                         .push_message(Message::system_note(notes.join("\n\n")))?;
                 }
             } else {
-                // Anthropic server-side `pause_turn` or module-requested continuation: continue loop!
-                if stop_reason == StopReason::PauseTurn || boundary_resume {
+                // Anthropic server-side `pause_turn` continues without counting as idle.
+                if stop_reason == StopReason::PauseTurn {
                     idle_turn_streak = 0;
                     continue;
                 }
 
-                // Silent empty-reply guard: if the provider returned EndTurn
-                // with zero tool calls and empty visible text, retry once before settling empty.
-                if stop_reason == StopReason::EndTurn
-                    && final_text.trim().is_empty()
-                    && !empty_reply_retried
-                {
-                    empty_reply_retried = true;
+                // Silent empty-reply guard: checks the CURRENT turn's `last_text` (not a prior
+                // turn's `final_text`), retries up to 3 times, and compacts once before retry #2
+                // on dense contexts (>= min(window/2, 200k)).
+                if is_empty_reply_retry {
+                    empty_reply_retries += 1;
+                    if empty_reply_retries == 2 && eff_cfg.modules.compaction {
+                        let ctx_now = self.session.lock().await.effective_context_tokens();
+                        let dense_threshold = (eff_cfg.context_window / 2).min(200_000);
+                        if dense_threshold > 0 && ctx_now >= dense_threshold {
+                            last_compaction_turn = Some(turn_num);
+                            self.compact_with_mode(
+                                CompactionMode::EmergencyOverflow,
+                                cancel.clone(),
+                            )
+                            .await?;
+                            self.active_segment.lock().await.reset();
+                        }
+                    }
                     self.session
                         .lock()
                         .await
@@ -1224,8 +1363,8 @@ impl Agent {
                     continue;
                 }
 
-                // Deliver queued human steers (with user authority) and/or internal system notes
-                // (e.g. untrusted worker updates — never tagged `[user-steer]` or pinned to `user_instructions`).
+                // Deliver queued human steers and/or internal system notes (e.g. SubagentModule
+                // worker reports) BEFORE tripping the idle circuit breaker.
                 let steers: Vec<String> = {
                     let mut q = self.pending_steers.lock().await;
                     std::mem::take(&mut *q)
@@ -1263,18 +1402,48 @@ impl Agent {
                     continue;
                 }
 
-                // Check autonomous quality gates if configured
-                if !self.config.autonomous_gates.is_empty()
-                    && let Some(fail_msg) = {
-                        let _keep_warm = self.spawn_keep_warm_guard().await;
-                        self.run_autonomous_gates(&cancel).await?
+                // Enforce idle-turn circuit breaker before continuing an autonomous/module loop.
+                if boundary_resume {
+                    if self.config.idle_turn_circuit_breaker > 0
+                        && idle_turn_streak >= self.config.idle_turn_circuit_breaker
+                    {
+                        halted_reason = Some(format!(
+                            "idle circuit breaker triggered ({idle_turn_streak} consecutive turns without tool calls)"
+                        ));
+                        break;
                     }
-                {
-                    self.session
-                        .lock()
-                        .await
-                        .push_message(Message::user_text(fail_msg))?;
                     continue;
+                }
+
+                // Check autonomous quality gates if configured (short-circuiting unchanged workspaces)
+                if !self.config.autonomous_gates.is_empty() {
+                    let gate_outcome = {
+                        let _keep_warm = self.spawn_keep_warm_guard().await;
+                        self.run_autonomous_gates(&cancel, &mut last_failed_gate_state)
+                            .await?
+                    };
+                    match gate_outcome {
+                        crate::turn_tools::AutonomousGateOutcome::Passed => {}
+                        crate::turn_tools::AutonomousGateOutcome::Continue(fail_msg) => {
+                            if self.config.idle_turn_circuit_breaker > 0
+                                && idle_turn_streak >= self.config.idle_turn_circuit_breaker
+                            {
+                                halted_reason = Some(format!(
+                                    "idle circuit breaker triggered ({idle_turn_streak} consecutive turns without tool calls)"
+                                ));
+                                break;
+                            }
+                            self.session
+                                .lock()
+                                .await
+                                .push_message(Message::user_text(fail_msg))?;
+                            continue;
+                        }
+                        crate::turn_tools::AutonomousGateOutcome::Halt(reason) => {
+                            halted_reason = Some(reason);
+                            break;
+                        }
+                    }
                 }
 
                 // One nudge per prompt when the model stops on edits its last check does not

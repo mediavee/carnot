@@ -599,6 +599,27 @@ impl TuiApp {
                     self.cache_hit_pct = (usage.cache_read_tokens as f64 / denom as f64) * 100.0;
                 }
             }
+            AgentEvent::QuotaParked {
+                provider,
+                wait_secs,
+                ..
+            } => {
+                self.push_notice(
+                    NoticeKind::Warning,
+                    format!("Quota parked on {provider} ({wait_secs}s until reset)"),
+                    None,
+                );
+            }
+            AgentEvent::QuotaResumed {
+                provider,
+                waited_secs,
+            } => {
+                self.push_notice(
+                    NoticeKind::Info,
+                    format!("Quota resumed on {provider} after {waited_secs}s"),
+                    None,
+                );
+            }
             AgentEvent::RunSettled { metrics, .. } => {
                 self.finalize_open_thinking();
                 self.cost_usd = metrics.total_usage.cost_usd;

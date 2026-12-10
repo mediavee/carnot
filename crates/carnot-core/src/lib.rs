@@ -1249,6 +1249,19 @@ pub enum AgentEvent {
         turn: u64,
         stop_reason: StopReason,
     },
+    /// Emitted when all providers report a long quota reset (`retry_after_ms > 60s`) within the
+    /// configured `quota_park_max_secs` window and the session parks until quota resumes.
+    QuotaParked {
+        provider: String,
+        wait_secs: u64,
+        resume_at_ms: u64,
+        reason: String,
+    },
+    /// Emitted when a quota-parked session wakes up and resumes execution.
+    QuotaResumed {
+        provider: String,
+        waited_secs: u64,
+    },
     RunSettled {
         final_text: String,
         metrics: SessionMetrics,
@@ -1557,6 +1570,10 @@ pub struct CarnotConfig {
     /// Replaces the refresh interval derived from the cache TTL (tests and embedders).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_warm_interval_override_ms: Option<u64>,
+    /// Maximum seconds to park and auto-wake on long provider quota resets (`retry_after > 60s`).
+    /// `0` disables quota parking (default: fast fail for interactive/short runs).
+    #[serde(default)]
+    pub quota_park_max_secs: u64,
 }
 
 fn default_true() -> bool {
@@ -1636,6 +1653,7 @@ impl CarnotConfig {
             load_skills: true,
             keep_warm_cache: true,
             keep_warm_interval_override_ms: None,
+            quota_park_max_secs: 0,
         }
     }
 }

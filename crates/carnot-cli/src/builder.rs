@@ -113,11 +113,9 @@ pub(crate) async fn build_agent_full(
     let mut b = base_builder(cli, cwd.clone())?
         .system_prompt_append(system_prompt_append)
         .autonomous_gates(cli.gates.clone())
+        .quota_park_max_secs(cli.quota_park_max_secs)
         .policy_guard(cli.policy_guard)
         .ask_user(interactive_surface);
-    if let Some(ref sd) = cli.session_dir {
-        b = b.session_dir(sd.clone());
-    }
     if let Some(ref sd) = cli.session_dir {
         b = b.session_dir(sd.clone());
     }

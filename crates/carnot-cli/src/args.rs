@@ -52,7 +52,7 @@ pub(crate) struct Cli {
     #[arg(short = 'p', long)]
     pub(crate) prompt: Option<String>,
 
-    /// Read prompt from a file path (avoids exposing prompt text in /proc/<pid>/cmdline or `ARG_MAX` limits)
+    /// Read prompt from a file path (avoids exposing prompt text in `/proc/<pid>/cmdline` or `ARG_MAX` limits)
     #[arg(long = "prompt-file")]
     pub(crate) prompt_file: Option<PathBuf>,
 
@@ -341,6 +341,10 @@ pub(crate) struct Cli {
     /// Autonomous verification gate command(s) (repeatable)
     #[arg(long = "gate")]
     pub(crate) gates: Vec<String>,
+
+    /// Maximum seconds to park and auto-wake when a provider hits a long quota reset (`> 60s`)
+    #[arg(long = "quota-park-max-secs", default_value_t = 0)]
+    pub(crate) quota_park_max_secs: u64,
 
     #[command(subcommand)]
     pub(crate) command: Option<Commands>,

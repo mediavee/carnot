@@ -195,7 +195,7 @@ def call_anthropic_live(
     model: str,
     system_prompt: str,
     messages: list[dict[str, Any]],
-    max_tokens: int = 256,
+    max_tokens: int = 8192,
 ) -> tuple[str, int, int]:
     url = base_url.rstrip("/") + "/v1/messages"
     payload = {
