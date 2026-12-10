@@ -56,6 +56,9 @@ struct Item {
     /// Explicit owner for `Parent::leaf` queries (Go receivers); otherwise the enclosing item.
     owner: Option<String>,
     label: String,
+    /// Byte range from the declaration's start to its last byte, which orders and nests items
+    /// sharing a line (`impl Foo { fn bar() {} }`).
+    span: Option<(usize, usize)>,
 }
 
 /// Source text with its masked copy and line index.
@@ -77,6 +80,8 @@ impl<'a> MaskedSource<'a> {
             out: src.as_bytes().to_vec(),
             errors: Vec::new(),
             spans: Vec::new(),
+            paren_kw: Vec::new(),
+            last_close: None,
         };
         lexer.run(lang);
         let mut in_literal_at_start = vec![false; line_starts.len()];
@@ -142,6 +147,39 @@ struct Lexer<'a> {
     out: Vec<u8>,
     errors: Vec<usize>,
     spans: Vec<(usize, usize)>,
+    /// JS: per open `(`, whether `if`/`while`/`for`/`with` heads it.
+    paren_kw: Vec<bool>,
+    /// JS: offset of the last `)` and whether its `(` was keyword-headed, so a `/` after
+    /// `if (x)` opens a regex while one after `f(x)` divides.
+    last_close: Option<(usize, bool)>,
+}
+
+/// One open construct while scanning a Python string, which f-strings may nest.
+#[derive(Clone, Copy)]
+enum PyFrame {
+    Str {
+        quote: u8,
+        triple: bool,
+        fmt: bool,
+    },
+    /// Replacement field `{...}`, with its bracket depth.
+    Expr {
+        depth: usize,
+    },
+    /// Format spec after `:` in a replacement field (may hold nested fields).
+    Spec,
+}
+
+/// One open construct while scanning a JS template literal.
+#[derive(Clone, Copy)]
+enum JsFrame {
+    Template {
+        open: usize,
+    },
+    /// `${...}` substitution, with its brace depth.
+    Subst {
+        depth: usize,
+    },
 }
 
 fn is_ident(c: u8) -> bool {
@@ -169,6 +207,28 @@ impl Lexer<'_> {
         }
     }
 
+    /// Length of the escape sequence at `i` (a backslash), counting `\\\r\n` as one escape.
+    fn escape_len(&self, i: usize) -> usize {
+        if self.at(i + 1) == b'\r' && self.at(i + 2) == b'\n' {
+            3
+        } else {
+            2
+        }
+    }
+
+    /// Identifier ending right before `i` (whitespace skipped), from the masked output.
+    fn word_before(&self, i: usize) -> &[u8] {
+        let mut j = i;
+        while j > 0 && matches!(self.out[j - 1], b' ' | b'\t' | b'\r' | b'\n') {
+            j -= 1;
+        }
+        let mut k = j;
+        while k > 0 && is_ident(self.out[k - 1]) {
+            k -= 1;
+        }
+        &self.out[k..j]
+    }
+
     fn line_end(&self, i: usize) -> usize {
         memchr::memchr(b'\n', &self.b[i..]).map_or(self.b.len(), |n| i + n)
     }
@@ -179,7 +239,7 @@ impl Lexer<'_> {
         let mut i = open + 1;
         while i < self.b.len() {
             match self.b[i] {
-                b'\\' if escapes => i += 2,
+                b'\\' if escapes => i += self.escape_len(i),
                 b'\n' if single_line => {
                     self.errors.push(open);
                     self.blank(open + 1, i);
@@ -302,28 +362,142 @@ impl Lexer<'_> {
     fn step_python(&mut self, i: usize) -> usize {
         match self.b[i] {
             b'#' => self.line_comment(i),
-            q @ (b'"' | b'\'') => {
-                if self.at(i + 1) == q && self.at(i + 2) == q {
-                    let mut j = i + 3;
-                    while j < self.b.len() {
-                        if self.b[j] == b'\\' {
+            b'"' | b'\'' => self.python_string(i),
+            _ => i + 1,
+        }
+    }
+
+    /// Whether the Python string whose quote is at `quote` has an `f`/`t` prefix.
+    fn python_prefix_is_fmt(&self, quote: usize) -> bool {
+        let mut k = quote;
+        while k > 0 && self.b[k - 1].is_ascii_alphabetic() {
+            k -= 1;
+        }
+        let prefix = &self.b[k..quote];
+        prefix.len() <= 2
+            && !(k > 0 && is_ident(self.b[k - 1]))
+            && prefix.iter().all(|c| b"rRbBuUfFtT".contains(c))
+            && prefix.iter().any(|c| b"fFtT".contains(c))
+    }
+
+    /// Pushes the string opened at `quote`; returns the offset after its opening quotes.
+    fn python_open(&self, frames: &mut Vec<PyFrame>, quote: usize) -> usize {
+        let q = self.b[quote];
+        let triple = self.at(quote + 1) == q && self.at(quote + 2) == q;
+        frames.push(PyFrame::Str {
+            quote: q,
+            triple,
+            fmt: self.python_prefix_is_fmt(quote),
+        });
+        quote + if triple { 3 } else { 1 }
+    }
+
+    /// Masks a Python string opened at `open`. Replacement fields of f-strings may hold nested
+    /// strings reusing the same quote (Python 3.12+), tracked on an explicit stack.
+    fn python_string(&mut self, open: usize) -> usize {
+        let mut frames: Vec<PyFrame> = Vec::new();
+        let mut j = self.python_open(&mut frames, open);
+        let outer_triple = matches!(frames[0], PyFrame::Str { triple: true, .. });
+        let len = self.b.len();
+        while j < len {
+            let c = self.b[j];
+            let Some(&top) = frames.last() else { break };
+            match top {
+                PyFrame::Str { quote, triple, fmt } => {
+                    if c == b'\\' {
+                        j += self.escape_len(j);
+                    } else if c == quote
+                        && (!triple || (self.at(j + 1) == quote && self.at(j + 2) == quote))
+                    {
+                        frames.pop();
+                        j += if triple { 3 } else { 1 };
+                        if frames.is_empty() {
+                            if outer_triple {
+                                self.blank(open, j);
+                            } else {
+                                self.blank(open + 1, j - 1);
+                            }
+                            return j;
+                        }
+                    } else if c == b'\n' && !triple {
+                        self.errors.push(open);
+                        self.blank(open + 1, j);
+                        return j;
+                    } else if fmt && c == b'{' {
+                        if self.at(j + 1) == b'{' {
                             j += 2;
-                        } else if self.b[j] == q && self.at(j + 1) == q && self.at(j + 2) == q {
-                            self.blank(i, j + 3);
-                            return j + 3;
+                        } else {
+                            frames.push(PyFrame::Expr { depth: 0 });
+                            j += 1;
+                        }
+                    } else {
+                        j += 1;
+                    }
+                }
+                PyFrame::Expr { depth } => {
+                    let mut next_depth = depth;
+                    match c {
+                        b'"' | b'\'' => {
+                            j = self.python_open(&mut frames, j);
+                            continue;
+                        }
+                        b'#' => {
+                            j = self.line_end(j);
+                            continue;
+                        }
+                        b'(' | b'[' | b'{' => next_depth += 1,
+                        b'}' if depth == 0 => {
+                            frames.pop();
+                            j += 1;
+                            continue;
+                        }
+                        b')' | b']' | b'}' => next_depth = depth.saturating_sub(1),
+                        b':' if depth == 0 => {
+                            frames.push(PyFrame::Spec);
+                            j += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    if let Some(PyFrame::Expr { depth }) = frames.last_mut() {
+                        *depth = next_depth;
+                    }
+                    j += 1;
+                }
+                PyFrame::Spec => match c {
+                    b'{' => {
+                        frames.push(PyFrame::Expr { depth: 0 });
+                        j += 1;
+                    }
+                    b'}' => {
+                        // Closes the spec and its replacement field.
+                        frames.pop();
+                        frames.pop();
+                        j += 1;
+                    }
+                    // The enclosing string's end (or a line break in a one-line string) also
+                    // ends a broken spec; another quote is a fill character.
+                    b'"' | b'\'' | b'\n' => {
+                        let ends = frames.iter().rev().find_map(|f| match *f {
+                            PyFrame::Str { quote, triple, .. } => {
+                                Some(if c == b'\n' { !triple } else { c == quote })
+                            }
+                            _ => None,
+                        });
+                        if ends == Some(true) {
+                            frames.pop();
+                            frames.pop();
                         } else {
                             j += 1;
                         }
                     }
-                    self.errors.push(i);
-                    self.blank(i, self.b.len());
-                    self.b.len()
-                } else {
-                    self.quoted(i, q, true, true)
-                }
+                    _ => j += 1,
+                },
             }
-            _ => i + 1,
         }
+        self.errors.push(open);
+        self.blank(if outer_triple { open } else { open + 1 }, len);
+        len
     }
 
     fn step_go(&mut self, i: usize) -> usize {
@@ -352,6 +526,16 @@ impl Lexer<'_> {
                 end
             }
             b'`' => self.js_template(i),
+            b'(' => {
+                let kw = matches!(self.word_before(i), b"if" | b"while" | b"for" | b"with");
+                self.paren_kw.push(kw);
+                i + 1
+            }
+            b')' => {
+                let kw = self.paren_kw.pop().unwrap_or(false);
+                self.last_close = Some((i, kw));
+                i + 1
+            }
             _ => i + 1,
         }
     }
@@ -366,13 +550,12 @@ impl Lexer<'_> {
             return true;
         }
         let prev = self.out[j - 1];
+        if prev == b')' {
+            return self.last_close == Some((j - 1, true));
+        }
         if is_ident(prev) {
-            let mut k = j - 1;
-            while k > 0 && is_ident(self.out[k - 1]) {
-                k -= 1;
-            }
             return matches!(
-                &self.out[k..j],
+                self.word_before(i),
                 b"return"
                     | b"typeof"
                     | b"case"
@@ -426,40 +609,56 @@ impl Lexer<'_> {
         open + 1
     }
 
-    /// Masks a template literal, including `${...}` substitutions (which may nest templates).
+    /// Masks a template literal, including `${...}` substitutions (which may nest templates),
+    /// on an explicit stack so deep nesting cannot overflow the call stack.
     fn js_template(&mut self, open: usize) -> usize {
+        let mut frames = vec![JsFrame::Template { open }];
         let mut i = open + 1;
         while i < self.b.len() {
-            match self.b[i] {
-                b'\\' => i += 2,
-                b'`' => {
-                    self.blank(open + 1, i);
-                    return i + 1;
-                }
-                b'$' if self.at(i + 1) == b'{' => {
-                    let mut depth = 1usize;
-                    i += 2;
-                    while i < self.b.len() && depth > 0 {
-                        match self.b[i] {
-                            b'{' => depth += 1,
-                            b'}' => depth -= 1,
-                            b'`' => {
-                                i = self.js_template(i);
-                                continue;
-                            }
-                            q @ (b'"' | b'\'') => {
-                                i = self.quoted(i, q, true, true);
-                                continue;
-                            }
-                            _ => {}
+            let Some(top) = frames.last_mut() else { break };
+            match top {
+                JsFrame::Template { .. } => match self.b[i] {
+                    b'\\' => i += 2,
+                    b'`' => {
+                        frames.pop();
+                        i += 1;
+                        if frames.is_empty() {
+                            self.blank(open + 1, i - 1);
+                            return i;
+                        }
+                    }
+                    b'$' if self.at(i + 1) == b'{' => {
+                        frames.push(JsFrame::Subst { depth: 1 });
+                        i += 2;
+                    }
+                    _ => i += 1,
+                },
+                JsFrame::Subst { depth } => match self.b[i] {
+                    b'{' => {
+                        *depth += 1;
+                        i += 1;
+                    }
+                    b'}' => {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            frames.pop();
                         }
                         i += 1;
                     }
-                }
-                _ => i += 1,
+                    b'`' => {
+                        frames.push(JsFrame::Template { open: i });
+                        i += 1;
+                    }
+                    q @ (b'"' | b'\'') => i = self.quoted(i, q, true, true),
+                    _ => i += 1,
+                },
             }
         }
-        self.errors.push(open);
+        for frame in frames {
+            if let JsFrame::Template { open } = frame {
+                self.errors.push(open);
+            }
+        }
         self.blank(open + 1, self.b.len());
         self.b.len()
     }
@@ -488,17 +687,33 @@ fn closing_of(c: u8) -> Option<u8> {
 fn code_error_lines(m: &MaskedSource<'_>) -> Vec<usize> {
     let mut lines: Vec<usize> = m.error_offsets.iter().map(|&o| m.line_of(o)).collect();
     let mut stack: Vec<(u8, usize)> = Vec::new();
+    // Open delimiters of each kind on the stack: a closer with none open is stray without a scan,
+    // and any other scan pops everything it passes, so recovery stays linear.
+    let mut open_counts = [0usize; 3];
+    let kind = |close: u8| match close {
+        b')' => 0,
+        b']' => 1,
+        _ => 2,
+    };
     for (i, &c) in m.masked.iter().enumerate() {
         if let Some(close) = closing_of(c) {
             stack.push((close, i));
+            open_counts[kind(close)] += 1;
         } else if matches!(c, b')' | b']' | b'}') {
-            match stack.iter().rposition(|&(close, _)| close == c) {
-                Some(pos) => {
-                    lines.extend(stack[pos + 1..].iter().map(|&(_, at)| m.line_of(at)));
-                    stack.truncate(pos);
-                }
-                None => lines.push(m.line_of(i)),
+            if open_counts[kind(c)] == 0 {
+                lines.push(m.line_of(i));
+                continue;
             }
+            let pos = stack
+                .iter()
+                .rposition(|&(close, _)| close == c)
+                .unwrap_or_default();
+            for &(close, at) in &stack[pos + 1..] {
+                open_counts[kind(close)] -= 1;
+                lines.push(m.line_of(at));
+            }
+            open_counts[kind(c)] -= 1;
+            stack.truncate(pos);
         }
     }
     lines.extend(stack.iter().map(|&(_, at)| m.line_of(at)));
@@ -563,13 +778,9 @@ enum EndRule {
     Statement,
 }
 
-/// Line where a declaration starting at byte `from` ends. `newline_ends` makes a line break with
-/// every delimiter closed end it too (Go, TypeScript), unless the line obviously continues.
-fn decl_end(m: &MaskedSource<'_>, from: usize, rule: EndRule, newline_ends: bool) -> usize {
-    decl_scan(m, from, rule, newline_ends).0
-}
-
-/// `decl_end` plus the offset of the body's opening `{`, if any.
+/// Last byte of a declaration starting at byte `from`, plus the offset of its body's opening `{`,
+/// if any. `newline_ends` makes a line break with every delimiter closed end it too (Go,
+/// TypeScript), unless the line obviously continues.
 fn decl_scan(
     m: &MaskedSource<'_>,
     from: usize,
@@ -598,25 +809,25 @@ fn decl_scan(
                 if typed {
                     depth += 1;
                 } else {
-                    return (m.line_of(matching_brace(b, i)), Some(i));
+                    return (matching_brace(b, i), Some(i));
                 }
             }
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => {
                 if depth == 0 {
-                    return (m.line_of(i), None);
+                    return (i, None);
                 }
                 depth -= 1;
             }
-            b';' if depth == 0 => return (m.line_of(i), None),
+            b';' if depth == 0 => return (i, None),
             b'\n' if depth == 0 && newline_ends && !continues_after(m, i) => {
-                return (m.line_of(i), None);
+                return (i, None);
             }
             _ => {}
         }
         i += 1;
     }
-    (m.line_count(), None)
+    (b.len(), None)
 }
 
 fn continues_after(m: &MaskedSource<'_>, newline: usize) -> bool {
@@ -710,10 +921,10 @@ static JS_METHOD: LazyLock<Regex> = LazyLock::new(|| {
 });
 static GO_FUNC: LazyLock<Regex> = LazyLock::new(|| {
     regex(
-        r"^func\s*(?:\(\s*(?:[A-Za-z_]\w*\s+)?\*?\s*([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*\)\s*)?([A-Za-z_]\w*)",
+        r"^func\s*(?:\(\s*(?:[^\W\d]\w*\s+)?\*?\s*([^\W\d]\w*)(?:\[[^\]]*\])?\s*\)\s*)?([^\W\d]\w*)",
     )
 });
-static GO_TYPE: LazyLock<Regex> = LazyLock::new(|| regex(r"^type(?:\s+([A-Za-z_]\w*)|\s*\()"));
+static GO_TYPE: LazyLock<Regex> = LazyLock::new(|| regex(r"^type(?:\s+([^\W\d]\w*)|\s*\()"));
 static MD_HEADING: LazyLock<Regex> =
     LazyLock::new(|| regex(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$"));
 static TOML_TABLE: LazyLock<Regex> =
@@ -784,30 +995,48 @@ fn code_items(m: &MaskedSource<'_>, lang: Lang) -> Vec<Item> {
         }
         let masked = m.masked_line(line);
         let trimmed = masked.trim_start();
-        let kw_at = m.line_span(line).0 + leading_ws(masked);
-        let item = |end: usize, name: Option<String>, owner: Option<String>| Item {
-            start: line,
-            end: end.max(line),
-            name,
-            owner,
-            label: label(m.src_line(line)),
-        };
+        let line_at = m.line_span(line).0;
+        let kw_at = line_at + leading_ws(masked);
+        let item =
+            |from: usize, end_byte: usize, name: Option<String>, owner: Option<String>| Item {
+                start: line,
+                end: m.line_of(end_byte).max(line),
+                name,
+                owner,
+                label: label(m.src_line(line)),
+                span: Some((from, end_byte)),
+            };
         match lang {
             Lang::Rust => {
-                let Some(caps) = RUST_DECL.captures(trimmed) else {
-                    continue;
-                };
-                let kw = caps.get(1).map_or("", |k| k.as_str());
-                let rest = &trimmed[caps.get(0).map_or(0, |c| c.end())..];
-                let name = if kw == "impl" {
-                    rust_impl_name(rest)
-                } else {
-                    let Some(n) = ident_after(rest) else {
+                // Declarations start a line or follow `{`, `}` or `;` on it
+                // (`impl Foo { fn bar() {} }`).
+                let starts = std::iter::once(0).chain(
+                    masked
+                        .bytes()
+                        .enumerate()
+                        .filter(|&(_, c)| matches!(c, b'{' | b'}' | b';'))
+                        .map(|(k, _)| k + 1),
+                );
+                for col in starts {
+                    let text = &masked[col..];
+                    let from = line_at + col + leading_ws(text);
+                    let text = text.trim_start();
+                    let Some(caps) = RUST_DECL.captures(text) else {
                         continue;
                     };
-                    Some(n)
-                };
-                items.push(item(decl_end(m, kw_at, EndRule::Body, false), name, None));
+                    let kw = caps.get(1).map_or("", |k| k.as_str());
+                    let rest = &text[caps.get(0).map_or(0, |c| c.end())..];
+                    let name = if kw == "impl" {
+                        rust_impl_name(rest)
+                    } else {
+                        let Some(n) = ident_after(rest) else {
+                            continue;
+                        };
+                        Some(n)
+                    };
+                    let (end, _) = decl_scan(m, from, EndRule::Body, false);
+                    items.push(item(from, end, name, None));
+                }
             }
             Lang::Python => {
                 if depths[line - 1].all > 0 {
@@ -817,7 +1046,14 @@ fn code_items(m: &MaskedSource<'_>, lang: Lang) -> Vec<Item> {
                     continue;
                 };
                 let name = caps.get(1).map(|n| n.as_str().to_string());
-                items.push(item(python_end(m, &depths, line, kw_at), name, None));
+                items.push(Item {
+                    start: line,
+                    end: python_end(m, &depths, line, kw_at).max(line),
+                    name,
+                    owner: None,
+                    label: label(m.src_line(line)),
+                    span: None,
+                });
             }
             Lang::Js { .. } => {
                 let Some(caps) = JS_DECL.captures(trimmed) else {
@@ -829,7 +1065,7 @@ fn code_items(m: &MaskedSource<'_>, lang: Lang) -> Vec<Item> {
                         let at = kw_at + caps.get(0).map_or(0, |c| c.start());
                         let (end, body) = decl_scan(m, at, EndRule::TypedBody, false);
                         class_bodies.extend(body);
-                        items.push(item(end, name, None));
+                        items.push(item(at, end, name, None));
                     }
                     continue;
                 };
@@ -862,7 +1098,7 @@ fn code_items(m: &MaskedSource<'_>, lang: Lang) -> Vec<Item> {
                 if is_class {
                     class_bodies.extend(body);
                 }
-                items.push(item(end, name, None));
+                items.push(item(kw_at, end, name, None));
             }
             Lang::Go => {
                 let d = depths[line - 1];
@@ -875,10 +1111,12 @@ fn code_items(m: &MaskedSource<'_>, lang: Lang) -> Vec<Item> {
                 {
                     let owner = caps.get(1).map(|r| r.as_str().to_string());
                     let name = caps.get(2).map(|n| n.as_str().to_string());
-                    items.push(item(decl_end(m, kw_at, EndRule::Body, true), name, owner));
+                    let (end, _) = decl_scan(m, kw_at, EndRule::Body, true);
+                    items.push(item(kw_at, end, name, owner));
                 } else if let Some(caps) = GO_TYPE.captures(trimmed) {
                     let name = caps.get(1).map(|n| n.as_str().to_string());
-                    items.push(item(decl_end(m, kw_at, EndRule::Body, true), name, None));
+                    let (end, _) = decl_scan(m, kw_at, EndRule::Body, true);
+                    items.push(item(kw_at, end, name, None));
                 }
             }
             Lang::Markdown | Lang::Json | Lang::Toml => {}
@@ -936,10 +1174,11 @@ fn js_methods(
         }
         items.push(Item {
             start: line,
-            end: end.max(line),
+            end: m.line_of(end).max(line),
             name: Some(name.to_string()),
             owner: None,
             label: label(m.src_line(line)),
+            span: Some((kw_at, end)),
         });
     }
 }
@@ -1036,6 +1275,7 @@ fn markdown_items(src: &str) -> Vec<Item> {
             name: name.clone(),
             owner: None,
             label: label(lines[start - 1]),
+            span: None,
         });
     }
     items
@@ -1115,6 +1355,7 @@ fn json_items(src: &str) -> Vec<Item> {
                 label: format!("\"{key}\""),
                 name: Some(key),
                 owner: None,
+                span: None,
             });
         }
         i += 1;
@@ -1182,6 +1423,7 @@ fn toml_items(src: &str) -> Vec<Item> {
             name: Some(name.clone()),
             owner: None,
             label: label(lines[start - 1]),
+            span: None,
         });
     }
     items
@@ -1194,7 +1436,13 @@ fn items_for(lang: Lang, src: &str) -> Vec<Item> {
         Lang::Toml => toml_items(src),
         _ => code_items(&MaskedSource::new(src, lang), lang),
     };
-    items.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    items.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then_with(|| a.span.map(|s| s.0).cmp(&b.span.map(|s| s.0)))
+            .then(b.end.cmp(&a.end))
+            .then_with(|| b.span.map(|s| s.1).cmp(&a.span.map(|s| s.1)))
+    });
     items
 }
 
@@ -1203,7 +1451,10 @@ fn nesting(items: &[Item]) -> Vec<(usize, Option<&str>)> {
     let mut stack: Vec<&Item> = Vec::new();
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        while stack.last().is_some_and(|top| top.end < item.start) {
+        while stack.last().is_some_and(|top| match (top.span, item.span) {
+            (Some((_, top_end)), Some((item_from, _))) => top_end < item_from,
+            _ => top.end < item.start,
+        }) {
             stack.pop();
         }
         let parent = stack.iter().rev().find_map(|p| p.name.as_deref());
@@ -1410,6 +1661,122 @@ func New() *Server { return &Server{} }\n\ntype ID int\n";
             "method"
         );
         assert_eq!(errors("s.go", src), Vec::<usize>::new(), "clean Go");
+    }
+
+    #[test]
+    fn js_slash_after_keyword_headed_parens_is_a_regex() {
+        for src in [
+            "if (ok) /[)}]/.test(s);\n",
+            "while (x) /[)}]/.exec(s);\n",
+            "for (;;) /[)}]/.test(s);\n",
+            "with (o) /[{(]/.test(s);\n",
+            "if (a(b)) /[)]/.test(s);\n",
+        ] {
+            assert_eq!(errors("a.js", src), Vec::<usize>::new(), "regex in {src:?}");
+        }
+        // After a call or a grouping the slash divides.
+        for src in ["y = (f(a) / (b)) / 2;\n", "y = (g(a) / (b)) / (c);\n"] {
+            assert_eq!(
+                errors("a.ts", src),
+                Vec::<usize>::new(),
+                "division in {src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn python_fstrings_reuse_quotes_inside_replacement_fields() {
+        let src = "a = f\"{d[\"(k\"]}\"\nb = f'{x!r:>{w}}' + f\"{'}'}\"\nc = f\"{f\"{f\"{'(' + x[0]}\"}\"}\"\nd = rf'{m['[']}'\n";
+        assert_eq!(errors("m.py", src), Vec::<usize>::new(), "nested quotes");
+        let triple = "s = f\"\"\"{d[\"\"\"(\"\"\"]}\n\"\"\"\ndef g():\n    pass\n";
+        assert_eq!(errors("m.py", triple), Vec::<usize>::new(), "triple-quoted");
+        assert!(outline("m.py", triple).contains("L3-4: def g():"));
+        // Plain strings are not f-strings: `{` is text and the quote still closes them.
+        assert_eq!(errors("m.py", "s = \"{\" + \"(\"\n"), Vec::<usize>::new());
+        assert_eq!(
+            errors("m.py", "s = f\"{x\n"),
+            vec![1],
+            "unterminated f-string"
+        );
+        // A deep f-string nest is scanned without recursion.
+        let deep = format!("s = {}x{}\n", "f'{".repeat(50_000), "}'".repeat(50_000));
+        assert_eq!(errors("m.py", &deep), Vec::<usize>::new(), "deep nest");
+    }
+
+    #[test]
+    fn crlf_line_continuations_inside_strings() {
+        assert_eq!(
+            errors("a.js", "const s = \"a\\\r\nb\";\r\nconst t = (1);\r\n"),
+            Vec::<usize>::new(),
+            "JS"
+        );
+        assert_eq!(
+            errors("a.ts", "const s = 'a\\\r\nb(';\r\n"),
+            Vec::<usize>::new(),
+            "TS"
+        );
+        assert_eq!(
+            errors("m.py", "s = 'a\\\r\nb('\r\nt = f\"{x}\\\r\n(\"\r\n"),
+            Vec::<usize>::new(),
+            "Python"
+        );
+    }
+
+    #[test]
+    fn go_unicode_identifiers() {
+        let src = "package p\n\nfunc é() {}\n\nfunc (s *Sérvér) Hândle() {\n}\n\ntype Ünï int\n";
+        let path = Path::new("u.go");
+        assert_eq!(find_symbol_ranges(path, src, "é"), vec![(3, 3)]);
+        assert_eq!(find_symbol_ranges(path, src, "Sérvér.Hândle"), vec![(5, 6)]);
+        assert_eq!(find_symbol_ranges(path, src, "Ünï"), vec![(8, 8)]);
+    }
+
+    #[test]
+    fn rust_same_line_items_nest_by_byte_span() {
+        let src = "impl Foo { fn bar() {} fn baz() {} }\nmod m { pub fn f() {} }\nfn top() {}\n";
+        let path = Path::new("a.rs");
+        assert_eq!(find_symbol_ranges(path, src, "Foo::bar"), vec![(1, 1)]);
+        assert_eq!(find_symbol_ranges(path, src, "Foo::baz"), vec![(1, 1)]);
+        assert_eq!(
+            find_symbol_ranges(path, src, "bar::baz"),
+            vec![],
+            "siblings"
+        );
+        assert_eq!(find_symbol_ranges(path, src, "m::f"), vec![(2, 2)]);
+        assert_eq!(
+            find_symbol_ranges(path, src, "Foo::top"),
+            vec![],
+            "after impl"
+        );
+        let multi = "fn a() {} fn b() {\n    1\n}\n";
+        assert_eq!(find_symbol_ranges(Path::new("a.rs"), multi, "a::b"), vec![]);
+        assert_eq!(
+            find_symbol_ranges(Path::new("a.rs"), multi, "b"),
+            vec![(1, 3)]
+        );
+    }
+
+    #[test]
+    fn deep_template_nesting_does_not_recurse() {
+        let n = 200_000;
+        let src = format!("const s = {}x{};\n", "`${".repeat(n), "}`".repeat(n));
+        assert_eq!(errors("a.js", &src), Vec::<usize>::new());
+        let open = format!("const s = {}x\n", "`${".repeat(n));
+        assert_eq!(errors("a.js", &open), vec![1], "unterminated");
+    }
+
+    #[test]
+    fn delimiter_recovery_is_linear_and_keeps_its_lines() {
+        assert_eq!(errors("a.rs", "fn a() {\n    x(];\n}\n"), vec![2]);
+        assert_eq!(
+            errors("a.rs", "fn a() {\n    (\n}\n"),
+            vec![2],
+            "closer pops"
+        );
+        // Quadratic recovery would rescan 100k opens for each of 100k stray closers.
+        let n = 100_000;
+        let src = format!("{}\n{}\n", "(".repeat(n), "]".repeat(n));
+        assert_eq!(errors("a.rs", &src), vec![1, 2]);
     }
 
     #[test]

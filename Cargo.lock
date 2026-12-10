@@ -608,6 +608,7 @@ dependencies = [
  "memchr",
  "portable-pty",
  "regex",
+ "regex-syntax",
  "rustix",
  "serde",
  "serde_json",

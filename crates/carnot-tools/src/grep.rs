@@ -124,11 +124,8 @@ impl Tool for GrepTool {
                 });
 
             tokio::task::spawn_blocking(move || -> Result<ToolOutput> {
-                // Multi-line + CRLF so `^`/`$` keep their per-line meaning on a whole-file search.
                 let re = match RegexBuilder::new(&pattern)
                     .case_insensitive(case_insensitive)
-                    .multi_line(true)
-                    .crlf(true)
                     .size_limit(2 * 1024 * 1024)
                     .build()
                 {
@@ -139,6 +136,7 @@ impl Tool for GrepTool {
                         )));
                     }
                 };
+                let buffer_re = whole_buffer_regex(&pattern, case_insensitive);
 
                 let glob_filter = match glob_raw {
                     Some(ref pat) => match GlobBuilder::new(pat).literal_separator(true).build() {
@@ -166,9 +164,7 @@ impl Tool for GrepTool {
                     search_root_canon: &search_root_canon,
                     deny: &deny,
                     re: &re,
-                    // `\A`/`\z` anchor to each line in a per-line scan but to the file in a
-                    // whole-buffer one, so those patterns keep the per-line path.
-                    per_line: pattern.contains("\\A") || pattern.contains("\\z"),
+                    buffer_re: buffer_re.as_ref(),
                     buf: Vec::new(),
                     ext_filter: ext_filter.as_deref(),
                     glob_filter: glob_filter.as_ref().map(|(m, h)| (m, *h)),
@@ -334,12 +330,42 @@ fn is_denied(deny: &WorkspaceDenyPolicy, ws_canon: &Path, path: &Path, is_dir: b
     }
 }
 
+/// Builds a multi-line regex that finds exactly the lines `pattern` matches one by one in a
+/// file without `\r`, or `None` when no such regex exists.
+///
+/// In multi-line mode `^`/`$` match at `\n`, and `\b` sees `\n` as a non-word character just as
+/// a per-line search sees the line edge, so every other assertion behaves the same. Only text
+/// anchors differ: `\A`, `\z`, `(?-m:^)` and `(?-m:$)` mark each line's edges in a per-line
+/// search but the file's edges here.
+fn whole_buffer_regex(pattern: &str, case_insensitive: bool) -> Option<Regex> {
+    use regex_syntax::hir::Look;
+    let hir = regex_syntax::ParserBuilder::new()
+        .multi_line(true)
+        .case_insensitive(case_insensitive)
+        .build()
+        .parse(pattern)
+        .ok()?;
+    let looks = hir.properties().look_set();
+    if looks.contains(Look::Start) || looks.contains(Look::End) {
+        return None;
+    }
+    RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .multi_line(true)
+        .size_limit(2 * 1024 * 1024)
+        .build()
+        .ok()
+}
+
 struct SearchState<'a> {
     ws_canon: &'a Path,
     search_root_canon: &'a Path,
     deny: &'a WorkspaceDenyPolicy,
+    /// Per-line regex: the reference semantics of every search.
     re: &'a Regex,
-    per_line: bool,
+    /// Multi-line twin of `re`, only when it finds exactly the same lines (see
+    /// [`whole_buffer_regex`]).
+    buffer_re: Option<&'a Regex>,
     /// Read buffer reused across files.
     buf: Vec<u8>,
     ext_filter: Option<&'a str>,
@@ -427,10 +453,13 @@ impl SearchState<'_> {
             && let Ok(text) = std::str::from_utf8(&bytes)
         {
             self.files_scanned += 1;
-            if self.per_line {
-                self.search_lines(text, display_path);
-            } else {
-                self.search_buffer(text, display_path);
+            // With `\r` in the file, `str::lines` strips `\r\n` while a multi-line `$` would not
+            // match before the `\r`, and treating a bare `\r` as a terminator would be wrong too.
+            match self.buffer_re {
+                Some(buffer_re) if memchr::memchr(b'\r', &bytes).is_none() => {
+                    self.search_buffer(buffer_re, text, display_path);
+                }
+                _ => self.search_lines(text, display_path),
             }
         }
         self.buf = bytes;
@@ -447,15 +476,15 @@ impl SearchState<'_> {
 
     /// Finds candidates with one regex pass over the whole file (literal/SIMD prefilters apply),
     /// then confirms each candidate line on its own, which reproduces a per-line search: a match
-    /// spanning a newline only counts if its line matches by itself.
-    fn search_buffer(&mut self, text: &str, display_path: &Path) {
+    /// spanning a newline only counts if its line matches by itself. `text` holds no `\r`.
+    fn search_buffer(&mut self, buffer_re: &Regex, text: &str, display_path: &Path) {
         let bytes = text.as_bytes();
         let mut rel: Option<String> = None;
         let mut pos = 0usize;
         let mut line_no = 1usize;
         let mut counted_to = 0usize;
         while pos <= text.len() {
-            let Some(m) = self.re.find_at(text, pos) else {
+            let Some(m) = buffer_re.find_at(text, pos) else {
                 break;
             };
             let start = m.start();
@@ -467,12 +496,8 @@ impl SearchState<'_> {
             let line_end = memchr::memchr(b'\n', &bytes[start..]).map_or(text.len(), |i| start + i);
             line_no += memchr::memchr_iter(b'\n', &bytes[counted_to..line_start]).count();
             counted_to = line_start;
-            let mut line = &text[line_start..line_end];
-            if line_end < text.len() {
-                line = line.strip_suffix('\r').unwrap_or(line);
-            }
-            let within_line = m.end() <= line_start + line.len();
-            if (within_line || self.re.is_match(line))
+            let line = &text[line_start..line_end];
+            if (m.end() <= line_end || self.re.is_match(line))
                 && !self.push_match(&mut rel, display_path, line_no, line)
             {
                 break;
@@ -509,18 +534,47 @@ impl SearchState<'_> {
 mod tests {
     use super::*;
 
+    /// The original engine: `str::lines` plus a plain (non-multi-line) regex per line.
+    fn reference_search(pattern: &str, bytes: &[u8]) -> Vec<String> {
+        let re = RegexBuilder::new(pattern).build().expect("regex");
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return Vec::new();
+        };
+        if bytes[..bytes.len().min(4096)].contains(&0) {
+            return Vec::new();
+        }
+        text.lines()
+            .enumerate()
+            .filter(|(_, line)| re.is_match(line))
+            .map(|(idx, line)| format!("f.txt:{}: {line}", idx + 1))
+            .collect()
+    }
+
     #[test]
-    fn whole_buffer_search_matches_per_line_search() {
-        let texts = [
-            "fn alpha() {}\nfn beta() {}\n",
-            "a\nb\n\nfoo  \r\nbar\r\nfoo",
-            "",
-            "\n\n",
-            "x\n  foo\nfoo\r",
-            "αβγ foo\nend",
+    fn whole_buffer_search_matches_original_per_line_search() {
+        let texts: &[&[u8]] = &[
+            b"fn alpha() {}\nfn beta() {}\n",
+            b"tail\nfoo\n",
+            b"foo\rbar\n",
+            b"foo\r",
+            b"foo\r\nbar\r\n",
+            b"a\nb\n\nfoo  \r\nbar\r\nfoo",
+            b"x\nfoo\nlast foo",
+            b"",
+            b"\n\n",
+            b"x\n  foo\nfoo\r",
+            "\u{3b1}\u{3b2}\u{3b3} foo\nend".as_bytes(),
+            b"foo\xff\nfoo\n",
         ];
         let patterns = [
             "fn \\w+",
+            "^foo$",
+            "(?-m:^foo$)",
+            "(?m:^foo$)",
+            "(?s:foo.bar)",
+            "(?R)foo$",
+            "\\Afoo",
+            "foo\\z",
             "^foo",
             "foo$",
             "^$",
@@ -530,45 +584,55 @@ mod tests {
             "a\\s*b|b",
             "[^a]$",
             "o\\r",
+            "\\r$",
             "\\bfoo\\b",
             "(?i)FOO",
-            "γ foo",
+            "\u{3b3} foo",
         ];
+        let ws = std::env::temp_dir().join(format!("carnot-grep-eq-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&ws).expect("mkdir");
+        let ws = fs::canonicalize(&ws).expect("canon");
+        let file = ws.join("f.txt");
         let deny = WorkspaceDenyPolicy::default();
-        let root = Path::new("/ws");
         for pattern in patterns {
-            let re = RegexBuilder::new(pattern)
-                .multi_line(true)
-                .crlf(true)
-                .build()
-                .expect("regex");
-            for text in texts {
-                let mut runs = [true, false].map(|per_line| {
-                    let mut state = SearchState {
-                        ws_canon: root,
-                        search_root_canon: root,
-                        deny: &deny,
-                        re: &re,
-                        per_line,
-                        buf: Vec::new(),
-                        ext_filter: None,
-                        glob_filter: None,
-                        limit: 1000,
-                        visited_files: 0,
-                        files_scanned: 0,
-                        matches: Vec::new(),
-                        truncated: false,
-                    };
-                    if per_line {
-                        state.search_lines(text, Path::new("/ws/f.txt"));
-                    } else {
-                        state.search_buffer(text, Path::new("/ws/f.txt"));
-                    }
-                    state.matches
-                });
-                let buffer = runs[1].split_off(0);
-                assert_eq!(runs[0], buffer, "pattern {pattern:?} on {text:?}");
+            let re = RegexBuilder::new(pattern).build().expect("regex");
+            let buffer_re = whole_buffer_regex(pattern, false);
+            for &text in texts {
+                fs::write(&file, text).expect("write");
+                let mut state = SearchState {
+                    ws_canon: &ws,
+                    search_root_canon: &ws,
+                    deny: &deny,
+                    re: &re,
+                    buffer_re: buffer_re.as_ref(),
+                    buf: Vec::new(),
+                    ext_filter: None,
+                    glob_filter: None,
+                    limit: 1000,
+                    visited_files: 0,
+                    files_scanned: 0,
+                    matches: Vec::new(),
+                    truncated: false,
+                };
+                state.search_file(&file, &file);
+                assert_eq!(
+                    state.matches,
+                    reference_search(pattern, text),
+                    "pattern {pattern:?} on {:?}",
+                    String::from_utf8_lossy(text)
+                );
             }
+        }
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn whole_buffer_regex_only_for_line_local_patterns() {
+        for pattern in ["foo$", "^fn \\w+", "(?s:a.b)", "(?i)foo", "(?:a|b)\\b"] {
+            assert!(whole_buffer_regex(pattern, false).is_some(), "{pattern}");
+        }
+        for pattern in ["(?-m:^foo$)", "(?-m)foo$", "\\Afoo", "foo\\z"] {
+            assert!(whole_buffer_regex(pattern, false).is_none(), "{pattern}");
         }
     }
 

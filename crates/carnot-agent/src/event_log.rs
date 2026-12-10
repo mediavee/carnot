@@ -15,8 +15,7 @@ const RING_CAPACITY: usize = 4_096;
 #[derive(Debug)]
 struct EventLogState {
     next_seq: u64,
-    /// Shared so `push` hands the caller the stored envelope without a deep copy.
-    ring: VecDeque<Arc<EventEnvelope>>,
+    ring: VecDeque<EventEnvelope>,
 }
 
 /// Thread-safe lossless event log with monotone sequence numbers and explicit gap signaling.
@@ -43,7 +42,7 @@ impl EventLog {
         }
     }
 
-    pub fn push(&self, event: AgentEvent) -> Arc<EventEnvelope> {
+    pub fn push(&self, event: AgentEvent) -> EventEnvelope {
         let env = {
             let mut st = self
                 .state
@@ -51,11 +50,11 @@ impl EventLog {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let seq = st.next_seq;
             st.next_seq += 1;
-            let env = Arc::new(EventEnvelope { seq, event });
+            let env = EventEnvelope { seq, event };
             if st.ring.len() >= RING_CAPACITY {
                 st.ring.pop_front();
             }
-            st.ring.push_back(Arc::clone(&env));
+            st.ring.push_back(env.clone());
             env
         };
         self.notify.notify_waiters();
@@ -110,7 +109,7 @@ impl EventLog {
             (after_seq + 1 - oldest.seq) as usize
         };
         if start < st.ring.len() {
-            out.extend(st.ring.range(start..).map(|e| EventEnvelope::clone(e)));
+            out.extend(st.ring.range(start..).cloned());
         }
         out
     }
@@ -157,7 +156,7 @@ impl EventStream {
                     let idx = (self.cursor + 1).saturating_sub(oldest.seq) as usize;
                     if let Some(ev) = st.ring.get(idx) {
                         self.cursor = ev.seq;
-                        return EventEnvelope::clone(ev);
+                        return ev.clone();
                     }
                 }
             }

@@ -31,6 +31,7 @@ ignore.workspace = true
 memchr.workspace = true
 portable-pty.workspace = true
 regex.workspace = true
+regex-syntax.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
