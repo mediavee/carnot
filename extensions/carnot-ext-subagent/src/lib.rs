@@ -441,9 +441,22 @@ impl Module for SubagentModule {
                     && fleet.has_running_workers()
                     && !parent.has_pending_steers().await
                 {
-                    // Zero-output cache refreshes replace the heartbeat turn as the keep-alive.
+                    // Zero-output cache refreshes replace the heartbeat turn as the keep-alive;
+                    // if the clock stops early (error, zero-cache-read, or ping cap), wake up
+                    // immediately instead of sleeping for 30 minutes without cache protection.
                     let keep_warm = parent.spawn_keep_warm_guard().await;
-                    let heartbeat = fleet_heartbeat(keep_warm.is_some());
+                    let heartbeat = fleet_heartbeat(
+                        keep_warm
+                            .as_ref()
+                            .is_some_and(carnot_agent::KeepWarmGuard::is_active),
+                    );
+                    let keep_warm_stopped = async {
+                        if let Some(ref guard) = keep_warm {
+                            guard.wait_stopped().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    };
                     tokio::select! {
                         () = cancel.cancelled() => {
                             return Ok(BoundaryAction::Continue);
@@ -452,6 +465,7 @@ impl Module for SubagentModule {
                             return Ok(BoundaryAction::Continue);
                         }
                         () = &mut fleet_notified => {}
+                        () = keep_warm_stopped => {}
                         () = tokio::time::sleep(heartbeat) => {}
                     }
                     drop(keep_warm);

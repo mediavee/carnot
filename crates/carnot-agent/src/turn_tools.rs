@@ -289,23 +289,19 @@ impl Agent {
 
         drop(keep_warm);
 
-        // Stage 3: Run `after_tool_result` hooks on each call, then `after_tool_batch` once for
-        // the whole turn, emit `ToolEnd`, and build ordered `ToolResult`s.
+        // Stage 3: Run `after_tool_batch` once for the wave BEFORE per-call `after_tool_result`
+        // hooks so `PolicyGuard` redaction scrubs any batch-appended annotations (e.g. LSP
+        // diagnostics) before outputs reach the model or session journal.
         let mut finished: Vec<(String, String, serde_json::Value, ToolOutput, u64)> =
             Vec::with_capacity(tool_calls.len());
         for (idx, (call_id, tool_name, _, _)) in tool_calls.into_iter().enumerate() {
-            let (effective_input, mut out, dur_ms) = outputs[idx].take().unwrap_or_else(|| {
+            let (effective_input, out, dur_ms) = outputs[idx].take().unwrap_or_else(|| {
                 (
                     serde_json::Value::Null,
                     ToolOutput::err_text("missing tool output"),
                     0,
                 )
             });
-            for m in &self.modules {
-                let _ = m
-                    .after_tool_result(&tool_name, &effective_input, &mut out)
-                    .await;
-            }
             finished.push((call_id, tool_name, effective_input, out, dur_ms));
         }
         // A cancelled turn only needs its results paired, not a wait for diagnostics.
@@ -320,6 +316,11 @@ impl Agent {
                 .collect();
             for m in &self.modules {
                 let _ = m.after_tool_batch(&mut batch).await;
+            }
+        }
+        for (_, tool_name, effective_input, out, _) in &mut finished {
+            for m in &self.modules {
+                let _ = m.after_tool_result(tool_name, effective_input, out).await;
             }
         }
 

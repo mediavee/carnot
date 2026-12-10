@@ -194,9 +194,10 @@ pub trait Module: Send + Sync + std::fmt::Debug {
         Box::pin(async { Ok(()) })
     }
 
-    /// Observation hook run once per tool wave, after `after_tool_result` ran on each of its
-    /// calls: work whose cost does not depend on the number of calls (one wait for diagnostics
-    /// after N parallel edits) belongs here.
+    /// Observation hook run once per tool wave, BEFORE `after_tool_result` runs on each call so
+    /// policy/redaction hooks scrub any batch-appended annotations (such as LSP diagnostics):
+    /// work whose cost does not depend on the number of calls (one wait for diagnostics after N
+    /// parallel edits) belongs here.
     fn after_tool_batch<'a, 'b: 'a>(
         &'a self,
         _items: &'a mut [ToolBatchItem<'b>],

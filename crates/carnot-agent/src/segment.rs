@@ -109,6 +109,32 @@ fn failure_fingerprint(output: &str, exit_code: i64) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// True for simple read-only inspection shell commands that do not verify code edits.
+fn is_benign_inspection_command(normalized_cmd: &str) -> bool {
+    if normalized_cmd.contains("&&")
+        || normalized_cmd.contains("||")
+        || normalized_cmd.contains(';')
+        || normalized_cmd.contains('|')
+        || normalized_cmd.contains('>')
+    {
+        return false;
+    }
+    let mut parts = normalized_cmd.split_whitespace();
+    let Some(first) = parts.next() else {
+        return true;
+    };
+    match first {
+        "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "echo" | "printf" | "stat" | "file"
+        | "which" | "env" | "printenv" | "find" | "rg" | "grep" | "tree" | "du" | "df"
+        | "whoami" | "uname" | "date" => true,
+        "git" => matches!(
+            parts.next(),
+            Some("status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files")
+        ),
+        _ => false,
+    }
+}
+
 impl SensorState {
     pub(crate) fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
@@ -117,6 +143,10 @@ impl SensorState {
     /// A resumed session reports its meter once, whatever the thresholds.
     pub(crate) fn mark_resumed(&mut self) {
         self.meter_due_on_resume = true;
+    }
+
+    pub(crate) fn is_resume_meter_due(&self) -> bool {
+        self.enabled && self.meter_due_on_resume
     }
 
     /// Starts a new user prompt: the turn budget and the `[carnot:state]` facts start over.
@@ -189,15 +219,26 @@ impl SensorState {
         if key.is_empty() {
             return;
         }
-        self.last_bash = Some((key.clone(), exit_code));
-        self.edits_after_last_bash = 0;
         let slot = self.failing.iter().position(|c| c.command == key);
         if exit_code == 0 {
             if let Some(idx) = slot {
                 self.failing.remove(idx);
             }
+            // Only treat verification/build/test commands (or a passing rerun of the previously
+            // failing command) as checks for `[carnot:state]`, so benign read-only inspection
+            // commands like `git status` or `ls` do not cause spurious follow-up turns.
+            let cleared_last_failure = self
+                .last_bash
+                .as_ref()
+                .is_some_and(|(prev, code)| *code != 0 && prev == &key);
+            if cleared_last_failure || !is_benign_inspection_command(&key) {
+                self.last_bash = Some((key, 0));
+                self.edits_after_last_bash = 0;
+            }
             return;
         }
+        self.last_bash = Some((key.clone(), exit_code));
+        self.edits_after_last_bash = 0;
         let failure = failure_fingerprint(output, exit_code);
         let idx = match slot {
             Some(idx) if self.failing[idx].failure == failure => {

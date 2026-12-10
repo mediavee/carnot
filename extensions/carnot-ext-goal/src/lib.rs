@@ -529,21 +529,38 @@ impl Module for GoalModule {
                 if trimmed.is_empty() {
                     continue;
                 }
-                check_results.push(
-                    verifier::run_verify_command(
-                        trimmed,
-                        &self.sandbox,
-                        &self.extra_env,
-                        &self.cas,
-                        self.cas_handles,
-                        self.cas_spill_threshold,
-                        self.cas_preview_max,
-                        self.redact_secrets,
-                        cmd_timeout,
-                        cancel.clone(),
-                    )
-                    .await?,
-                );
+                let result = match verifier::run_verify_command(
+                    trimmed,
+                    &self.sandbox,
+                    &self.extra_env,
+                    &self.cas,
+                    self.cas_handles,
+                    self.cas_spill_threshold,
+                    self.cas_preview_max,
+                    self.redact_secrets,
+                    cmd_timeout,
+                    cancel.clone(),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(carnot_core::CarnotError::Cancelled) => {
+                        return Err(carnot_core::CarnotError::Cancelled);
+                    }
+                    Err(e) => {
+                        let msg = format!("[verify command error: {e}]");
+                        let failure_hash = *blake3::hash(msg.as_bytes()).as_bytes();
+                        verifier::CommandCheckResult {
+                            command: trimmed.to_string(),
+                            passed: false,
+                            exit_code: -1,
+                            timed_out: false,
+                            shaped_output: msg,
+                            failure_hash,
+                        }
+                    }
+                };
+                check_results.push(result);
             }
             let failed = check_results.iter().filter(|r| !r.passed).count();
             if failed > 0 {
@@ -1063,7 +1080,35 @@ mod tests {
                 "missing `{expected}` in:\n{prompt}"
             );
         }
+        assert!(
+            prompt.contains("<untrusted-evidence>") && prompt.contains("</untrusted-evidence>"),
+            "evidence must be framed as untrusted data:\n{prompt}"
+        );
 
+        // Non-ASCII / spaced untracked filenames (C-quoted by git without `-z`) and non-git
+        // same-size edits both change `state_hash`.
+        std::fs::write(dir.join("space café.txt"), "alpha").expect("write spaced");
+        let q1 = verifier::collect_workspace_evidence(&dir, 16_384).await;
+        std::fs::write(dir.join("space café.txt"), "omega").expect("rewrite spaced");
+        let q2 = verifier::collect_workspace_evidence(&dir, 16_384).await;
+        assert_ne!(
+            q1.state_hash, q2.state_hash,
+            "untracked filename with spaces/non-ASCII must be hashed via git -z"
+        );
+
+        let plain =
+            std::env::temp_dir().join(format!("carnot-goal-plain-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&plain).expect("mkdir plain");
+        std::fs::write(plain.join("a.txt"), "11111").expect("plain1");
+        let p1 = verifier::collect_workspace_evidence(&plain, 16_384).await;
+        std::fs::write(plain.join("a.txt"), "22222").expect("plain2");
+        let p2 = verifier::collect_workspace_evidence(&plain, 16_384).await;
+        assert_ne!(
+            p1.state_hash, p2.state_hash,
+            "non-git same-size content edits must change state_hash"
+        );
+
+        let _ = std::fs::remove_dir_all(&plain);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

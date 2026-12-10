@@ -348,6 +348,10 @@ impl Provider for RecordingProvider {
         self.inner.rolling_cache_ttl_ms(model, ttl)
     }
 
+    fn can_keep_warm(&self, request: &ProviderRequest) -> bool {
+        self.inner.can_keep_warm(request)
+    }
+
     /// Forwarded unrecorded: a refresh carries no reply and is not a turn to replay.
     fn keep_warm(
         &self,

@@ -1,6 +1,7 @@
 use crate::{BoxFuture, Provider, ProviderRequest, StreamEvent};
 use carnot_core::{CarnotError, Result};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -11,6 +12,9 @@ pub struct ResilientProvider {
     providers: Vec<Arc<dyn Provider>>,
     max_attempts_per_provider: u32,
     base_backoff_ms: u64,
+    /// Index of the provider that served the most recent successful `stream` call, so failover
+    /// updates cache metadata and `keep_warm` targets accordingly.
+    last_active_idx: AtomicUsize,
 }
 
 impl ResilientProvider {
@@ -19,7 +23,13 @@ impl ResilientProvider {
             providers,
             max_attempts_per_provider: 5,
             base_backoff_ms: 1_500,
+            last_active_idx: AtomicUsize::new(0),
         }
+    }
+
+    fn active_provider(&self) -> Option<&Arc<dyn Provider>> {
+        let idx = self.last_active_idx.load(Ordering::Relaxed);
+        self.providers.get(idx).or_else(|| self.providers.first())
     }
 
     #[must_use]
@@ -49,31 +59,27 @@ impl Provider for ResilientProvider {
     }
 
     fn effort_preserves_cache(&self, model: &str) -> bool {
-        self.providers
-            .first()
+        self.active_provider()
             .is_some_and(|p| p.effort_preserves_cache(model))
     }
 
     fn max_output_affects_cache(&self, model: &str) -> bool {
-        self.providers
-            .first()
+        self.active_provider()
             .is_some_and(|p| p.max_output_affects_cache(model))
     }
 
     fn thinking_binds_prefix(&self, model: &str) -> bool {
-        self.providers
-            .first()
+        self.active_provider()
             .is_some_and(|p| p.thinking_binds_prefix(model))
     }
 
     fn uses_explicit_cache_breakpoints(&self, model: &str) -> bool {
-        self.providers
-            .first()
+        self.active_provider()
             .is_some_and(|p| p.uses_explicit_cache_breakpoints(model))
     }
 
     fn rolling_cache_ttl_ms(&self, model: &str, ttl: carnot_core::CacheTtl) -> u64 {
-        self.providers.first().map_or(
+        self.active_provider().map_or(
             match ttl {
                 carnot_core::CacheTtl::Long => 3_610_000,
                 carnot_core::CacheTtl::Short | carnot_core::CacheTtl::Hybrid => 310_000,
@@ -82,14 +88,19 @@ impl Provider for ResilientProvider {
         )
     }
 
-    /// One attempt on the primary provider: a refresh that fails is not worth a retry storm,
-    /// and a fallback provider holds no cache entry for this conversation.
+    fn can_keep_warm(&self, request: &ProviderRequest) -> bool {
+        self.active_provider()
+            .is_some_and(|p| p.can_keep_warm(request))
+    }
+
+    /// One attempt on the provider that served the last stream (after failover, that is the
+    /// provider holding the warm cache entry).
     fn keep_warm(
         &self,
         request: &ProviderRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<Option<carnot_core::Usage>>> {
-        match self.providers.first() {
+        match self.active_provider() {
             Some(p) => p.keep_warm(request, cancel),
             None => Box::pin(async { Ok(None) }),
         }
@@ -103,13 +114,16 @@ impl Provider for ResilientProvider {
         Box::pin(async move {
             const MAX_RETRY_DELAY_MS: u64 = 60_000;
             let mut last_err: Option<CarnotError> = None;
-            for provider in &self.providers {
+            for (idx, provider) in self.providers.iter().enumerate() {
                 for attempt in 0..self.max_attempts_per_provider {
                     if cancel.is_cancelled() {
                         return Err(CarnotError::Cancelled);
                     }
                     match provider.stream(request.clone(), cancel.clone()).await {
-                        Ok(rx) => return Ok(rx),
+                        Ok(rx) => {
+                            self.last_active_idx.store(idx, Ordering::Relaxed);
+                            return Ok(rx);
+                        }
                         Err(CarnotError::Provider {
                             retryable: true,
                             retry_after_ms,

@@ -334,6 +334,10 @@ impl Provider for AnthropicProvider {
         true
     }
 
+    fn can_keep_warm(&self, request: &ProviderRequest) -> bool {
+        self.keep_warm_body(request).is_some()
+    }
+
     /// Sends the request again with `max_tokens: 0`: the API reads the prompt, restarts the
     /// lifetime of every cache entry it hits, bills the read and returns no content.
     fn keep_warm(

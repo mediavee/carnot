@@ -71,13 +71,36 @@ pub(crate) fn keep_warm_schedule(
 #[derive(Debug)]
 pub struct KeepWarmGuard {
     cancel: CancellationToken,
-    task: tokio::task::JoinHandle<()>,
+    stopped: CancellationToken,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl KeepWarmGuard {
+    /// True while the background keep-warm loop is still alive and able to refresh the cache.
+    pub fn is_active(&self) -> bool {
+        !self.stopped.is_cancelled()
+    }
+
+    /// Completes as soon as the background keep-warm loop exits (e.g. on provider error,
+    /// zero-cache-read response, ping cap reached, or cancellation).
+    pub async fn wait_stopped(&self) {
+        self.stopped.cancelled().await;
+    }
 }
 
 impl Drop for KeepWarmGuard {
     fn drop(&mut self) {
+        // Cancel cooperatively (without `abort()`) so an already-received HTTP 200 keep-warm
+        // response still finishes its microsecond cost accounting into `metrics`.
         self.cancel.cancel();
-        self.task.abort();
+    }
+}
+
+struct StoppedOnDrop(CancellationToken);
+
+impl Drop for StoppedOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
@@ -90,10 +113,12 @@ struct KeepWarmTask {
     last_refresh_ms: Arc<AtomicU64>,
     events: Arc<EventLog>,
     cancel: CancellationToken,
+    stopped: CancellationToken,
 }
 
 impl KeepWarmTask {
     async fn run(self) {
+        let _signal_stopped = StoppedOnDrop(self.stopped);
         let mut delay = self.schedule.first_delay;
         for _ in 0..self.schedule.max_pings {
             tokio::select! {
@@ -114,11 +139,15 @@ impl KeepWarmTask {
                     return;
                 }
             };
-            if self.cancel.is_cancelled() {
-                return;
+            // Always record usage once the provider billed a response, even if cancellation
+            // raced right after the HTTP exchange finished.
+            let refreshed_cache = usage.cache_read_tokens > 0
+                || usage.cache_write_5m_tokens > 0
+                || usage.cache_write_1h_tokens > 0;
+            if refreshed_cache {
+                self.last_refresh_ms
+                    .fetch_max(started_ms, Ordering::Relaxed);
             }
-            self.last_refresh_ms
-                .fetch_max(started_ms, Ordering::Relaxed);
             let turn = {
                 let mut m = self.metrics.lock().await;
                 m.keep_warm_pings += 1;
@@ -139,6 +168,9 @@ impl KeepWarmTask {
                 usage,
                 rate_limits: Vec::new(),
             });
+            if !refreshed_cache || self.cancel.is_cancelled() {
+                return;
+            }
             delay = self.schedule.interval;
         }
     }
@@ -146,8 +178,9 @@ impl KeepWarmTask {
 
 impl Agent {
     /// Starts the cache clock for a wait that sends no request, when one is worth running: the
-    /// option is on, the provider caches at explicit breakpoints, and the last request left a
-    /// warm prefix on a short rolling TTL. Returns `None` otherwise.
+    /// option is on, the provider caches at explicit breakpoints and accepts keep-warm for this
+    /// request, and the last request left a warm prefix on a short rolling TTL. Returns `None`
+    /// otherwise.
     ///
     /// Each refresh re-sends the last request as it was sent, so the session's messages are
     /// never touched; its small cost is added to the session metrics. Dropping the guard
@@ -163,6 +196,9 @@ impl Agent {
                 .as_ref()
                 .filter(|fp| fp.provider == provider.name() && fp.model == cfg.model)?;
             let request = fp.keep_warm_request.clone()?;
+            if !provider.can_keep_warm(&request) {
+                return None;
+            }
             let schedule = keep_warm_schedule(
                 fp.cached_prefix_tokens,
                 fp.rolling_ttl_ms,
@@ -175,6 +211,7 @@ impl Agent {
             (request, schedule)
         };
         let cancel = self.cancel_current.lock().await.child_token();
+        let stopped = CancellationToken::new();
         let task = KeepWarmTask {
             provider,
             request,
@@ -184,10 +221,12 @@ impl Agent {
             last_refresh_ms: Arc::clone(&self.keep_warm_last_ms),
             events: Arc::clone(&self.events),
             cancel: cancel.clone(),
+            stopped: stopped.clone(),
         };
         Some(KeepWarmGuard {
             cancel,
-            task: tokio::spawn(task.run()),
+            stopped,
+            _task: tokio::spawn(task.run()),
         })
     }
 }

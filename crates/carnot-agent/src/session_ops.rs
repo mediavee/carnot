@@ -394,11 +394,6 @@ impl Agent {
         };
         drop(effect_guard);
 
-        for m in &self.modules {
-            let _ = m
-                .after_tool_result(tool_name, &effective_input, &mut out)
-                .await;
-        }
         {
             let mut batch = [carnot_ext::ToolBatchItem {
                 tool_name,
@@ -408,6 +403,11 @@ impl Agent {
             for m in &self.modules {
                 let _ = m.after_tool_batch(&mut batch).await;
             }
+        }
+        for m in &self.modules {
+            let _ = m
+                .after_tool_result(tool_name, &effective_input, &mut out)
+                .await;
         }
         {
             let mut seg = self.active_segment.lock().await;

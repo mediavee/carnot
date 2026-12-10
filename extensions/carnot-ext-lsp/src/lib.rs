@@ -100,10 +100,18 @@ struct RawDiag {
     message: String,
 }
 
+#[derive(Debug, Clone)]
+struct PublishedDiags {
+    version: Option<i64>,
+    seq: u64,
+    diags: Vec<RawDiag>,
+}
+
 struct LspConn {
     write_tx: mpsc::Sender<Vec<u8>>,
     pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<Value>>>>,
-    diagnostics: Arc<StdMutex<HashMap<String, Vec<RawDiag>>>>,
+    diagnostics: Arc<StdMutex<HashMap<String, PublishedDiags>>>,
+    publish_seq: Arc<AtomicU64>,
     diag_notify: Arc<Notify>,
     doc_versions: Arc<StdMutex<HashMap<String, i32>>>,
     next_id: AtomicU64,
@@ -147,8 +155,9 @@ impl LspConn {
         let (write_tx, mut write_rx) = mpsc::channel::<Vec<u8>>(128);
         let pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<Value>>>> =
             Arc::new(StdMutex::new(HashMap::new()));
-        let diagnostics: Arc<StdMutex<HashMap<String, Vec<RawDiag>>>> =
+        let diagnostics: Arc<StdMutex<HashMap<String, PublishedDiags>>> =
             Arc::new(StdMutex::new(HashMap::new()));
+        let publish_seq = Arc::new(AtomicU64::new(0));
         let diag_notify = Arc::new(Notify::new());
 
         tokio::spawn(async move {
@@ -161,6 +170,7 @@ impl LspConn {
 
         let p_r = Arc::clone(&pending);
         let d_r = Arc::clone(&diagnostics);
+        let s_r = Arc::clone(&publish_seq);
         let n_r = Arc::clone(&diag_notify);
         let w_r = write_tx.clone();
         tokio::spawn(async move {
@@ -254,9 +264,18 @@ impl LspConn {
                             });
                         }
                     }
+                    let version = params.get("version").and_then(Value::as_i64);
+                    let seq = s_r.fetch_add(1, Ordering::AcqRel) + 1;
                     d_r.lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(uri.to_string(), errs);
+                        .insert(
+                            uri.to_string(),
+                            PublishedDiags {
+                                version,
+                                seq,
+                                diags: errs,
+                            },
+                        );
                     n_r.notify_waiters();
                     continue;
                 }
@@ -276,6 +295,7 @@ impl LspConn {
             write_tx,
             pending,
             diagnostics,
+            publish_seq,
             diag_notify,
             doc_versions: Arc::new(StdMutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
@@ -337,7 +357,7 @@ impl LspConn {
         }
     }
 
-    async fn sync_document(&self, path: &Path, lang: LspLang, text: &str) -> String {
+    async fn sync_document(&self, path: &Path, lang: LspLang, text: &str) -> (String, i32) {
         let uri = path_to_file_uri(path);
         let next_ver = {
             let mut m = self
@@ -371,7 +391,11 @@ impl LspConn {
             )
             .await;
         }
-        uri
+        (uri, next_ver)
+    }
+
+    fn publish_seq(&self) -> u64 {
+        self.publish_seq.load(Ordering::Acquire)
     }
 
     fn current_diagnostics(&self, uri: &str) -> Vec<RawDiag> {
@@ -379,8 +403,32 @@ impl LspConn {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(uri)
-            .cloned()
+            .map(|p| p.diags.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns diagnostics for `uri` only if they were published after `min_seq` and (when the
+    /// server included a document `version`) match `expected_version`.
+    fn fresh_diagnostics(
+        &self,
+        uri: &str,
+        min_seq: u64,
+        expected_version: Option<i32>,
+    ) -> Option<Vec<RawDiag>> {
+        let g = self
+            .diagnostics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = g.get(uri)?;
+        if entry.seq <= min_seq {
+            return None;
+        }
+        if let (Some(got), Some(want)) = (entry.version, expected_version)
+            && got != i64::from(want)
+        {
+            return None;
+        }
+        Some(entry.diags.clone())
     }
 }
 
@@ -389,6 +437,9 @@ struct LspServerPool {
     workspace_root: PathBuf,
     overrides: BTreeMap<LspLang, (String, Vec<String>)>,
     conns: Mutex<HashMap<LspLang, Option<Arc<LspConn>>>>,
+    /// Per-language single-flight spawn mutex so concurrent cold queries for one language start
+    /// exactly one server while different languages still spawn in parallel.
+    spawn_locks: StdMutex<HashMap<LspLang, Arc<Mutex<()>>>>,
     warming: StdMutex<HashSet<LspLang>>,
 }
 
@@ -398,8 +449,19 @@ impl LspServerPool {
             workspace_root,
             overrides,
             conns: Mutex::new(HashMap::new()),
+            spawn_locks: StdMutex::new(HashMap::new()),
             warming: StdMutex::new(HashSet::new()),
         }
+    }
+
+    fn spawn_lock_for(&self, lang: LspLang) -> Arc<Mutex<()>> {
+        Arc::clone(
+            self.spawn_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(lang)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     /// Returns an already-warm connection immediately without blocking, or starts background warm-up.
@@ -428,6 +490,14 @@ impl LspServerPool {
     }
 
     async fn get_or_spawn(&self, lang: LspLang) -> Option<Arc<LspConn>> {
+        {
+            let guard = self.conns.lock().await;
+            if let Some(slot) = guard.get(&lang) {
+                return slot.clone();
+            }
+        }
+        let lang_lock = self.spawn_lock_for(lang);
+        let _single_flight = lang_lock.lock().await;
         {
             let guard = self.conns.lock().await;
             if let Some(slot) = guard.get(&lang) {
@@ -600,14 +670,28 @@ impl LspQueryTool {
                 )));
             }
         };
-        let notified = conn.diag_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let uri = conn.sync_document(&path, lang, &content).await;
+        let before_seq = conn.publish_seq();
+        let (uri, version) = conn.sync_document(&path, lang, &content).await;
 
         if action == "diagnostics" {
-            let _ = tokio::time::timeout(Duration::from_millis(800), &mut notified).await;
-            let diags = conn.current_diagnostics(&uri);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+            let diags = loop {
+                if let Some(fresh) = conn.fresh_diagnostics(&uri, before_seq, Some(version)) {
+                    break fresh;
+                }
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break conn.current_diagnostics(&uri);
+                }
+                let mut notified = Box::pin(conn.diag_notify.notified());
+                notified.as_mut().enable();
+                if let Some(fresh) = conn.fresh_diagnostics(&uri, before_seq, Some(version)) {
+                    break fresh;
+                }
+                if tokio::time::timeout(rem, notified).await.is_err() {
+                    break conn.current_diagnostics(&uri);
+                }
+            };
             if diags.is_empty() {
                 return Ok(ToolOutput::ok_text(format!(
                     "[LspQuery diagnostics: 0 errors in {raw_path}]"
@@ -735,6 +819,8 @@ struct SyncedEdit {
     raw_path: String,
     path: PathBuf,
     uri: String,
+    version: i32,
+    before_seq: u64,
     content: String,
     conn: Arc<LspConn>,
 }
@@ -817,21 +903,18 @@ impl LspDiagnosticsModule {
                 .map(|(uri, path)| (uri.clone(), path.clone()))
                 .collect()
         };
-        let mut conns: Vec<&Arc<LspConn>> = Vec::new();
+        let mut conns: Vec<(&Arc<LspConn>, u64)> = Vec::new();
         for e in edits {
-            if !conns.iter().any(|c| Arc::ptr_eq(c, &e.conn)) {
-                conns.push(&e.conn);
+            if !conns.iter().any(|(c, _)| Arc::ptr_eq(c, &e.conn)) {
+                conns.push((&e.conn, e.before_seq));
             }
         }
         let mut fresh = Vec::new();
         for (uri, path) in others {
-            let Some(diags) = conns.iter().find_map(|c| {
-                c.diagnostics
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&uri)
-                    .cloned()
-            }) else {
+            let Some(diags) = conns
+                .iter()
+                .find_map(|(c, before_seq)| c.fresh_diagnostics(&uri, *before_seq, None))
+            else {
                 continue;
             };
             let content = if diags.is_empty() {
@@ -897,7 +980,7 @@ impl Module for LspDiagnosticsModule {
             let Ok(content) = tokio::fs::read_to_string(&path).await else {
                 return Ok(());
             };
-            let uri = conn.sync_document(&path, lang, &content).await;
+            let (uri, _) = conn.sync_document(&path, lang, &content).await;
             let diags = conn.current_diagnostics(&uri);
             self.open_docs
                 .lock()
@@ -944,23 +1027,22 @@ impl Module for LspDiagnosticsModule {
                 return Ok(());
             }
 
-            let mut conns: Vec<Arc<LspConn>> = Vec::new();
+            let mut conn_before_seq: Vec<(Arc<LspConn>, u64)> = Vec::new();
             for (.., conn) in &targets {
-                if !conns.iter().any(|c| Arc::ptr_eq(c, conn)) {
-                    conns.push(Arc::clone(conn));
+                if !conn_before_seq.iter().any(|(c, _)| Arc::ptr_eq(c, conn)) {
+                    conn_before_seq.push((Arc::clone(conn), conn.publish_seq()));
                 }
             }
-            // Register for the publishes before any document changes, then wait once for the
-            // whole wave: every server has answered, or the budget of one edit is spent.
-            let mut published = Vec::with_capacity(conns.len());
-            for conn in &conns {
-                let mut notified = Box::pin(conn.diag_notify.notified());
-                notified.as_mut().enable();
-                published.push(notified);
-            }
+            let seq_for = |conn: &Arc<LspConn>| -> u64 {
+                conn_before_seq
+                    .iter()
+                    .find(|(c, _)| Arc::ptr_eq(c, conn))
+                    .map_or(0, |(_, s)| *s)
+            };
             let mut edits = Vec::with_capacity(targets.len());
             for (item, raw_path, path, lang, content, conn) in targets {
-                let uri = conn.sync_document(&path, lang, &content).await;
+                let before_seq = seq_for(&conn);
+                let (uri, version) = conn.sync_document(&path, lang, &content).await;
                 self.open_docs
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -970,23 +1052,69 @@ impl Module for LspDiagnosticsModule {
                     raw_path,
                     path,
                     uri,
+                    version,
+                    before_seq,
                     content,
                     conn,
                 });
             }
             let budget = Duration::from_millis(self.diag_wait_ms);
-            let waited = std::time::Instant::now();
-            if tokio::time::timeout(budget, futures_util::future::join_all(published))
-                .await
-                .is_ok()
-            {
+            let deadline = tokio::time::Instant::now() + budget;
+            // Wait until every server in the wave has published a fresh, version-matching
+            // diagnostic update for at least one of its edited URIs (clean sibling files often
+            // emit no publish at all), or the wave budget expires; then settle briefly for
+            // sibling and cross-file publishes.
+            let servers_ready = |edits: &[SyncedEdit]| -> bool {
+                conn_before_seq.iter().all(|(conn, _)| {
+                    edits
+                        .iter()
+                        .filter(|e| Arc::ptr_eq(&e.conn, conn))
+                        .any(|e| {
+                            e.conn
+                                .fresh_diagnostics(&e.uri, e.before_seq, Some(e.version))
+                                .is_some()
+                        })
+                })
+            };
+            let all_ready = loop {
+                if servers_ready(&edits) {
+                    break true;
+                }
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break false;
+                }
+                let mut waiters = Vec::new();
+                for (conn, _) in &conn_before_seq {
+                    let mut n = Box::pin(conn.diag_notify.notified());
+                    n.as_mut().enable();
+                    waiters.push(n);
+                }
+                if servers_ready(&edits) {
+                    break true;
+                }
+                if tokio::time::timeout(rem, futures_util::future::select_all(waiters))
+                    .await
+                    .is_err()
+                {
+                    break false;
+                }
+            };
+            if all_ready {
                 let settle = Duration::from_millis(DIAG_SETTLE_MS)
-                    .min(budget.saturating_sub(waited.elapsed()));
-                tokio::time::sleep(settle).await;
+                    .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+                if !settle.is_zero() {
+                    tokio::time::sleep(settle).await;
+                }
             }
 
             for edit in &edits {
-                let diags = edit.conn.current_diagnostics(&edit.uri);
+                let Some(diags) =
+                    edit.conn
+                        .fresh_diagnostics(&edit.uri, edit.before_seq, Some(edit.version))
+                else {
+                    continue;
+                };
                 let fresh = self.new_errors(&edit.path, &diags, &edit.content, "");
                 if !fresh.is_empty() {
                     let note = format!(

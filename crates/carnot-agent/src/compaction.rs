@@ -215,7 +215,9 @@ fn compaction_summary_index(messages: &[Arc<Message>]) -> Option<usize> {
 }
 
 /// The turn-1 message carries the harness context (`[workspace-facts]`, project instructions,
-/// skills, deferred tools); keeping it verbatim preserves those rules and the 1h turn-1 cache.
+/// skills, deferred tools), non-text attachments (such as images), or a user prompt longer than
+/// `MAX_ANCHORED_GOAL_CHARS`; keeping it verbatim preserves attachments, full text, and the 1h
+/// turn-1 cache while staying under the 32k-token head cap.
 fn keeps_turn1_head(messages: &[Arc<Message>]) -> bool {
     const MAX_TURN1_HEAD_TOKENS: u64 = 32_000;
     const TURN1_MARKERS: [&str; 6] = [
@@ -230,11 +232,16 @@ fn keeps_turn1_head(messages: &[Arc<Message>]) -> bool {
         && messages.first().is_some_and(|m| {
             m.role == Role::User
                 && !is_compaction_summary(m)
+                && !m.has_tool_result()
                 && m.estimated_tokens() <= MAX_TURN1_HEAD_TOKENS
-                && m.content.iter().any(|b| {
+                && (m.content.iter().any(|b| {
                     matches!(b, ContentBlock::Text { text }
                         if TURN1_MARKERS.iter().any(|mk| text.contains(mk)))
-                })
+                }) || m
+                    .content
+                    .iter()
+                    .any(|b| !matches!(b, ContentBlock::Text { .. }))
+                    || m.text_concat().len() > MAX_ANCHORED_GOAL_CHARS)
         })
 }
 

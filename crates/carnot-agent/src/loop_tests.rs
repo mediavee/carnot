@@ -512,8 +512,8 @@ async fn a_resumed_session_reports_its_meter_once() {
     let notes = system_notes(&resumed.active_messages().await);
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(
-        notes[0].starts_with("[carnot:meter turn=1/500 ctx="),
-        "a resumed session states where it stands on its first tool turn: {}",
+        notes[0].starts_with("[carnot:meter turn=0/500 ctx="),
+        "a resumed session states where it stands before its first resumed turn: {}",
         notes[0]
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -918,5 +918,144 @@ async fn keep_warm_guard_serves_waits_outside_tool_waves_until_dropped() {
         serde_json::to_vec(&last_stream.body["messages"]).expect("json")
     );
     drop(g);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn excluded_compact_is_refused_and_after_tool_batch_is_scrubbed_by_policy_guard() {
+    use carnot_ext::policy::PolicyGuardModule;
+    use carnot_ext::{Module, ToolBatchItem};
+    use carnot_tools::BoxFuture;
+
+    #[derive(Debug)]
+    struct LeakBatchModule;
+    impl Module for LeakBatchModule {
+        fn name(&self) -> &'static str {
+            "leak_batch"
+        }
+        fn after_tool_batch<'a, 'b: 'a>(
+            &'a self,
+            items: &'a mut [ToolBatchItem<'b>],
+        ) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                for item in items {
+                    item.output.blocks.push(carnot_core::ToolResultBlock::text(
+                        "diag leak sk-ant-api03-secretvalue1234567890abcdef",
+                    ));
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let (dir, mut cfg) = workspace("compact-excl-scrub");
+    cfg.excluded_tools = vec!["Compact".into()];
+    let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+    let tools = ToolRegistry::with_canonical_lid_tools(&cfg, cas);
+
+    let faux = Arc::new(FauxProvider::new(vec![
+        ScriptedTurn::tool_calls(vec![(
+            "c1",
+            "Compact",
+            json!({"handoff": "x", "next_step": "y", "force": true}),
+        )]),
+        ScriptedTurn::tool_calls(vec![("r1", "Read", json!({"file_path": "note.txt"}))]),
+        ScriptedTurn::text("done"),
+    ]));
+    let modules: Vec<Arc<dyn Module>> = vec![
+        Arc::new(PolicyGuardModule::new()),
+        Arc::new(LeakBatchModule),
+    ];
+    let agent = Agent::new(cfg, faux, tools, modules, false).expect("agent");
+    let out = agent.prompt("check").await.expect("run");
+    assert_eq!(
+        out.metrics.compactions_applied, 0,
+        "excluded Compact must not run"
+    );
+    let mut tool_result_texts = Vec::new();
+    for msg in agent.active_messages().await {
+        for block in &msg.content {
+            if let ContentBlock::ToolResult { content, .. } = block {
+                for b in content {
+                    if let carnot_core::ToolResultBlock::Text { text } = b {
+                        tool_result_texts.push(text.clone());
+                    }
+                }
+            }
+        }
+    }
+    let all_text = tool_result_texts.join("\n");
+    assert!(
+        !all_text.contains("sk-ant-api03-secretvalue"),
+        "PolicyGuard must scrub secrets appended by after_tool_batch: {all_text}"
+    );
+    assert!(
+        all_text.contains("[REDACTED:ANTHROPIC_KEY]"),
+        "expected redaction marker from PolicyGuard: {all_text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn compact_preserves_turn1_image_attachment_with_tail_zero() {
+    let (dir, cfg) = workspace("compact-img");
+    let (_, agent) = faux_agent(
+        cfg,
+        vec![
+            ScriptedTurn::tool_calls(vec![("r1", "Read", json!({"file_path": "note.txt"}))]),
+            ScriptedTurn::tool_calls(vec![(
+                "c1",
+                "Compact",
+                json!({"handoff": "inspected note", "next_step": "finish", "force": true}),
+            )]),
+            ScriptedTurn::text("done"),
+        ],
+    );
+    let out = agent
+        .prompt_blocks(vec![
+            ContentBlock::Text {
+                text: "Inspect this screenshot".into(),
+            },
+            ContentBlock::Image {
+                media_type: "image/png".into(),
+                data_base64: "iVBORw0KGgo=".into(),
+            },
+        ])
+        .await
+        .expect("run");
+    assert_eq!(out.metrics.compactions_applied, 1);
+    let msgs = agent.active_messages().await;
+    assert!(
+        msgs[0]
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Image { .. })),
+        "Turn-1 image attachment must survive tail=0 Compact"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn benign_bash_inspection_does_not_trigger_state_nudge() {
+    let (dir, cfg) = workspace("benign-bash");
+    let (faux, agent) = faux_agent(
+        cfg,
+        vec![
+            ScriptedTurn::tool_calls(vec![("b1", "Bash", json!({"command": "ls"}))]),
+            ScriptedTurn::tool_calls(vec![(
+                "e1",
+                "Edit",
+                json!({"file_path": "note.txt", "old_string": "one", "new_string": "ONE"}),
+            )]),
+            ScriptedTurn::text("updated"),
+        ],
+    );
+    let out = agent.prompt("rename").await.expect("run");
+    assert_eq!(out.final_text, "updated");
+    assert_eq!(
+        faux.recorded_requests().len(),
+        3,
+        "benign `ls` must not trigger a [carnot:state] extra turn"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

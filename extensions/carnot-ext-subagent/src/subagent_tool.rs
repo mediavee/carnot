@@ -280,7 +280,7 @@ impl SubagentTool {
             if target_prov_name.eq_ignore_ascii_case(&live_provider_id)
                 && (same_model || !has_model_routes)
             {
-                if let Some(m) = req_model {
+                if !same_model && let Some(m) = req_model {
                     child_cfg.model = m.to_string();
                     if let Some(cw) = reg.context_window_for_model(m) {
                         child_cfg.context_window = cw;
@@ -288,11 +288,11 @@ impl SubagentTool {
                     if let Some(mo) = reg.max_output_tokens_for_model(m) {
                         child_cfg.max_output_tokens = mo;
                     }
-                }
-                let safe_max_out =
-                    ((child_cfg.context_window / 2).max(4096)).min(u64::from(u32::MAX)) as u32;
-                if child_cfg.max_output_tokens > safe_max_out {
-                    child_cfg.max_output_tokens = safe_max_out;
+                    let safe_max_out =
+                        ((child_cfg.context_window / 2).max(4096)).min(u64::from(u32::MAX)) as u32;
+                    if child_cfg.max_output_tokens > safe_max_out {
+                        child_cfg.max_output_tokens = safe_max_out;
+                    }
                 }
                 (live_provider, live_provider_id)
             } else {

@@ -315,6 +315,46 @@ impl Agent {
             seg.reset();
             seg.sensors.begin_prompt();
         }
+        // On a resumed session, emit the one-time `[carnot:meter ...]` note right before the
+        // first resumed LLM call so even a tool-free turn sees where the session stands.
+        {
+            let (eff_cfg, _) = self.effective_config_and_provider().await;
+            let due = eff_cfg.modules.sensors
+                && self
+                    .active_segment
+                    .lock()
+                    .await
+                    .sensors
+                    .is_resume_meter_due();
+            if due {
+                let spent = self.metrics.lock().await.total_usage.cost_usd;
+                let ctx_tokens = self.session.lock().await.effective_context_tokens();
+                let reading = MeterReading {
+                    turn: 0,
+                    max_turns: self.config.max_turns,
+                    context_tokens: ctx_tokens,
+                    context_window: eff_cfg.context_window,
+                    cost_usd: spent,
+                    max_cost_usd: self.cost_limit_usd(),
+                };
+                let sensor_notes = {
+                    let mut seg = self.active_segment.lock().await;
+                    seg.sensors.observe_meter(reading);
+                    seg.sensors.take_notes()
+                };
+                if !sensor_notes.is_empty() {
+                    let message = sensor_notes.join("\n");
+                    self.events.push(AgentEvent::ModuleAdvisory {
+                        signal: "sensors".into(),
+                        message: message.clone(),
+                    });
+                    self.session
+                        .lock()
+                        .await
+                        .push_message(Message::system_note(message))?;
+                }
+            }
+        }
         let mut final_text = String::new();
         let mut halted_reason: Option<String> = None;
         let mut settled_normally = false;
@@ -954,12 +994,29 @@ impl Agent {
                     .collect();
 
             let had_tools = !tool_calls.is_empty();
-            // A `Compact` call alone in its turn is run by the loop itself: it rewrites the
-            // session. Sharing a turn, it goes through the registry, which refuses it.
+            let has_opaque_server_call = assistant_msg.content.iter().any(|b| {
+                matches!(
+                    b,
+                    ContentBlock::Opaque { raw, .. }
+                        if matches!(
+                            raw.get("type").and_then(serde_json::Value::as_str),
+                            Some("server_tool_use" | "mcp_tool_use")
+                        )
+                )
+            });
+            // A `Compact` call alone in its turn (and still registered — not excluded via
+            // `excluded_tools`, nor sharing the turn with an Anthropic server tool call) is run
+            // by the loop itself because it rewrites the session.
+            let compact_registered = self.tools.get(crate::COMPACT_TOOL_NAME).is_some();
             let sole_compact = eff_cfg.modules.compaction
+                && compact_registered
+                && !has_opaque_server_call
                 && matches!(
                     tool_calls.as_slice(),
-                    [(_, name, input, None)] if compact_call_input(name, input).is_some()
+                    [(_, name, input, None)]
+                        if compact_call_input(name, input).is_some()
+                            && (name == crate::COMPACT_TOOL_NAME
+                                || self.tools.get(crate::tool_search::CALL_DEFERRED_TOOL_NAME).is_some())
                 );
             let mut compacted_by_model = false;
             if sole_compact {
@@ -1234,9 +1291,12 @@ impl Agent {
                 let next_followup = self.pending_follow_ups.lock().await.pop_front();
                 if let Some(followup) = next_followup {
                     pin_followup(&mut *self.user_instructions.lock().await, &followup);
-                    let mut s = self.session.lock().await;
-                    s.push_message(Message::user_text(followup))?;
-                    s.mark_checkpoint("user_followup")?;
+                    {
+                        let mut s = self.session.lock().await;
+                        s.push_message(Message::user_text(followup))?;
+                        s.mark_checkpoint("user_followup")?;
+                    }
+                    self.active_segment.lock().await.sensors.begin_prompt();
                     continue;
                 }
 
