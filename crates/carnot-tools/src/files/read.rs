@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 /// A bare `Read` of a source file longer than this returns its outline instead of the text.
-pub(crate) const AUTO_OUTLINE_MIN_LINES: usize = 400;
+pub(crate) const AUTO_OUTLINE_MIN_LINES: usize = 800;
 const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_READ_LINES: usize = 2_000;

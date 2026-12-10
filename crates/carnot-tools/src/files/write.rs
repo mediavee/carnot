@@ -134,7 +134,7 @@ impl Tool for WriteTool {
                     let tracked_digest = tracker
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .disk_hash(&path);
+                        .write_anchor_hash(&path);
                     match tracked_digest {
                         None => {
                             return Ok(ToolOutput::err_text(format!(

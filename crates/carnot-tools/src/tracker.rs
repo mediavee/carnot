@@ -136,6 +136,10 @@ pub struct TrackedFile {
     last_edit: Option<(u64, (usize, usize))>,
     /// Range of the last `UnchangedStub`; an identical follow-up read gets the full text.
     last_stub: Option<(usize, usize)>,
+    /// True only when an explicit `Read`/`Edit`/`Write` observed this exact `disk_hash`.
+    /// Partial snippets from `Grep` or `Bash` diagnostics seed `view` for targeted `Edit`
+    /// without unlocking whole-file `Write` overwrites.
+    write_anchored: bool,
 }
 
 impl TrackedFile {
@@ -149,6 +153,7 @@ impl TrackedFile {
             last_view_seq: 0,
             last_edit: None,
             last_stub: None,
+            write_anchored: false,
         }
     }
 }
@@ -421,6 +426,16 @@ impl ReadTracker {
             .entry(tracker_key(path))
             .or_insert_with(|| TrackedFile::new(path, disk_hash, None));
         entry.disk_hash = disk_hash;
+        entry.write_anchored = true;
+    }
+
+    /// Returns the `disk_hash` only when an explicit `Read`/`Edit`/`Write` anchored this file
+    /// version (used by `Write` so partial `Grep`/`Bash` snippets never unlock blind overwrites).
+    pub fn write_anchor_hash(&self, path: &Path) -> Option<[u8; 32]> {
+        self.files
+            .get(&tracker_key(path))
+            .filter(|e| e.write_anchored)
+            .map(|e| e.disk_hash)
     }
 
     /// Rebases `view` and updates `disk_hash` after a model-initiated `Edit` transforms `before`
@@ -445,6 +460,7 @@ impl ReadTracker {
             .entry(tracker_key(path))
             .or_insert_with(|| TrackedFile::new(path, after_hash, None));
         entry.disk_hash = after_hash;
+        entry.write_anchored = true;
         entry.last_edit = Some((seq, changed));
         entry.last_stub = None;
 
@@ -503,6 +519,7 @@ impl ReadTracker {
         let disk_hash = *blake3::hash(full_file_bytes).as_bytes();
         let total_lines = memchr::memchr_iter(b'\n', full_file_bytes).count() + 1;
         let mut file = TrackedFile::new(path, disk_hash, None);
+        file.write_anchored = true;
         file.last_edit = Some((self.bump_seq(), (1, total_lines)));
         let replaced = self.files.insert(tracker_key(path), file);
         self.raw_bytes -= raw_len(replaced.as_ref());
@@ -528,6 +545,7 @@ impl ReadTracker {
             .entry(key)
             .or_insert_with(|| TrackedFile::new(path, file_hash, Some(file_hash)));
         entry.disk_hash = file_hash;
+        entry.write_anchored = true;
         entry.last_view_seq = seq;
         entry.last_stub = None;
         if entry.view_disk_hash != Some(file_hash) {
@@ -568,10 +586,14 @@ impl ReadTracker {
             .flat_map(|&(start, lines)| lines.iter().enumerate().map(move |(i, l)| (start + i, *l)))
             .collect();
         self.record_viewed_lines(path, file_hash, &lines);
+        if let Some(entry) = self.files.get_mut(&tracker_key(path)) {
+            entry.write_anchored = true;
+        }
     }
 
     /// Records individual displayed lines `(line_no, text)` of the file version hashed as
-    /// `file_hash` into `disk_hash` and `view` (used by `Grep` and session rehydration).
+    /// `file_hash` into `disk_hash` and `view` (used by `Grep`, `Bash` diagnostic prefetch, and
+    /// failed-`Edit` windows without unlocking whole-file `Write` overwrites).
     pub fn record_viewed_lines(
         &mut self,
         path: &Path,
@@ -586,6 +608,9 @@ impl ReadTracker {
             .files
             .entry(tracker_key(path))
             .or_insert_with(|| TrackedFile::new(path, file_hash, Some(file_hash)));
+        if entry.disk_hash != file_hash {
+            entry.write_anchored = false;
+        }
         entry.disk_hash = file_hash;
         if entry.view_disk_hash != Some(file_hash) {
             entry.view.clear();
@@ -683,6 +708,9 @@ impl ReadTracker {
                 .collect();
             let file_hash = *blake3::hash(content.as_bytes()).as_bytes();
             self.record_viewed_lines(&path, file_hash, &matching);
+            if let Some(entry) = self.files.get_mut(&tracker_key(&path)) {
+                entry.write_anchored = true;
+            }
         }
     }
 

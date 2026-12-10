@@ -49,15 +49,15 @@ async fn line_edit(reg: &ToolRegistry, file: &str, line: usize, text: &str) -> T
 }
 
 #[tokio::test]
-async fn read_returns_whole_files_up_to_400_lines_and_outlines_longer_ones() {
-    let dir = workspace("read-400");
-    fs::write(dir.join("short.rs"), source(400)).expect("write");
-    fs::write(dir.join("long.rs"), source(401)).expect("write");
+async fn read_returns_whole_files_up_to_800_lines_and_outlines_longer_ones() {
+    let dir = workspace("read-800");
+    fs::write(dir.join("short.rs"), source(800)).expect("write");
+    fs::write(dir.join("long.rs"), source(801)).expect("write");
     let reg = registry(&dir, &[]);
 
     let short = call(&reg, "Read", json!({"file_path": "short.rs"})).await;
     assert_eq!(short.details["mode"], "full");
-    assert_eq!(short.details["lines"], json!([1, 400]));
+    assert_eq!(short.details["lines"], json!([1, 800]));
     let long = call(&reg, "Read", json!({"file_path": "long.rs"})).await;
     assert_eq!(long.details["mode"], "outline", "{}", long.text_only());
     let explicit = call(
@@ -66,7 +66,7 @@ async fn read_returns_whole_files_up_to_400_lines_and_outlines_longer_ones() {
         json!({"file_path": "long.rs", "offset": 1, "limit": 2000}),
     )
     .await;
-    assert_eq!(explicit.details["lines"], json!([1, 401]));
+    assert_eq!(explicit.details["lines"], json!([1, 801]));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -319,5 +319,44 @@ async fn bash_reruns_report_failure_delta_against_the_previous_run() {
     );
     let fourth = call(&reg, "Bash", json!({"command": cmd})).await;
     assert!(!fourth.text_only().contains("[carnot:delta"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grep_seeds_edit_without_unlocking_blind_write() {
+    let dir = workspace("grep-write-guard");
+    fs::write(
+        dir.join("app.rs"),
+        "fn alpha() -> i32 { 1 }\nfn beta() -> i32 { 2 }\n",
+    )
+    .expect("w");
+    let reg = registry(&dir, &[]);
+
+    let found = call(&reg, "Grep", json!({"pattern": "alpha"})).await;
+    assert!(!found.is_error, "{}", found.text_only());
+
+    // Blind whole-file Write must still be refused after a partial Grep match.
+    let write = call(
+        &reg,
+        "Write",
+        json!({"file_path": "app.rs", "content": "wiped\n"}),
+    )
+    .await;
+    assert!(write.is_error, "Grep must not unlock blind Write");
+    assert_eq!(write.details["write_blocked"], "unread");
+
+    // Targeted Edit on the matched line succeeds without a redundant Read.
+    let edit = call(
+        &reg,
+        "Edit",
+        json!({
+            "file_path": "app.rs",
+            "start_line": 1,
+            "end_line": 1,
+            "new_string": "fn alpha() -> i32 { 10 }"
+        }),
+    )
+    .await;
+    assert!(!edit.is_error, "{}", edit.text_only());
     let _ = fs::remove_dir_all(&dir);
 }
