@@ -472,12 +472,15 @@ impl JobRegistry {
         claimed
             .into_iter()
             .map(|(job_id, job, exit_code)| {
-                let delta_raw = job
-                    .output
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take_delta();
-                let combined_raw = job.take_combined_raw(&delta_raw);
+                let (delta_raw, combined_raw) = {
+                    let mut out_guard = job
+                        .output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let delta = out_guard.take_delta();
+                    let combined = job.take_combined_raw(&delta);
+                    (delta, combined)
+                };
                 CompletedBashJob {
                     job_id,
                     command: job.command.clone(),

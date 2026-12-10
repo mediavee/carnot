@@ -285,28 +285,63 @@ pub fn open_private_nofollow(
 
     #[cfg(not(unix))]
     {
+        let canon_parent = fs::canonicalize(parent_dir)?;
         let dir = match sub_dir {
             Some(sub) => {
-                let d = parent_dir.join(sub);
-                fs::create_dir_all(&d)?;
-                d
+                let d = canon_parent.join(sub);
+                if let Ok(meta) = fs::symlink_metadata(&d)
+                    && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("`{sub}` is not a real directory"),
+                    ));
+                }
+                if !d.exists() {
+                    fs::create_dir(&d)?;
+                }
+                let canon_d = fs::canonicalize(&d)?;
+                if canon_d.parent() != Some(canon_parent.as_path()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("`{sub}` resolves outside `{}`", canon_parent.display()),
+                    ));
+                }
+                canon_d
             }
-            None => parent_dir.to_path_buf(),
+            None => canon_parent,
         };
         let path = dir.join(file_name);
         if let Ok(meta) = fs::symlink_metadata(&path)
-            && !meta.file_type().is_file()
+            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("`{file_name}` is not a regular file"),
             ));
         }
-        OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
-            .open(&path)
+            .open(&path)?;
+        // Re-verify post-open that the target is still a regular file inside `dir` (not a
+        // symlink/reparse point swapped in concurrently) before the caller can truncate it.
+        let post_meta = fs::symlink_metadata(&path)?;
+        if post_meta.file_type().is_symlink() || !post_meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("`{file_name}` is not a regular file"),
+            ));
+        }
+        let canon_file = fs::canonicalize(&path)?;
+        if canon_file.parent() != Some(dir.as_path()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("`{file_name}` resolves outside `{}`", dir.display()),
+            ));
+        }
+        Ok(file)
     }
 }
 

@@ -86,6 +86,13 @@ impl KeepWarmGuard {
     pub async fn wait_stopped(&self) {
         self.stopped.cancelled().await;
     }
+
+    /// Cancels the keep-warm loop and waits for any in-flight ping to finish recording its cost
+    /// before returning.
+    pub async fn stop(self) {
+        self.cancel.cancel();
+        self.stopped.cancelled().await;
+    }
 }
 
 impl Drop for KeepWarmGuard {

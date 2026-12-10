@@ -420,7 +420,16 @@ impl BashTool {
             // Drop PTY master + writer immediately on exit so no stale fd/reader lingers.
             job_bg.close_pty();
             job_bg.flush_progress();
-            let _ = exit_tx.send(Some(exit));
+            // Publish final exit status while holding `output` lock so concurrent manual polls
+            // strictly serialize with the final output buffer and cannot drain post-exit bytes
+            // without observing `exit.is_some()`.
+            {
+                let _out_guard = job_bg
+                    .output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = exit_tx.send(Some(exit));
+            }
             jobs_reg.notify_completion();
         });
 
@@ -489,21 +498,36 @@ impl BashTool {
             }
             job.attach_progress(None);
 
-            let exit = *rx.borrow();
-            // Claim sole ownership of a finished job BEFORE draining its output buffer so a
-            // concurrent reactive wake-up cannot emit a duplicate empty/partial completion.
-            if exit.is_some() {
-                if !job.claim_consumed() {
-                    self.jobs.remove(job_id);
-                    return Ok(ToolOutput::ok_text(format!("[{job_id} already collected]")));
+            // Atomically observe exit status, claim final completion ownership (if finished), and
+            // drain buffered output under `job.output` lock so a concurrent exit + reactive wake-up
+            // can never race to emit a duplicate empty/partial completion.
+            let (exit, delta, combined_raw, already_collected) = {
+                let mut out_guard = job
+                    .output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let exit = *rx.borrow();
+                if exit.is_some() {
+                    if job.claim_consumed() {
+                        let d = out_guard.take_delta();
+                        let combined = job.take_combined_raw(&d);
+                        (exit, d, combined, false)
+                    } else {
+                        (exit, String::new(), String::new(), true)
+                    }
+                } else {
+                    let d = out_guard.take_delta();
+                    job.append_yielded_raw(&d);
+                    (None, d, String::new(), false)
                 }
+            };
+            if already_collected {
+                self.jobs.remove(job_id);
+                return Ok(ToolOutput::ok_text(format!("[{job_id} already collected]")));
+            }
+            if exit.is_some() {
                 self.jobs.remove(job_id);
             }
-            let delta = job
-                .output
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take_delta();
             let FormattedBashOutput {
                 text: mut shaped,
                 handle,
@@ -517,10 +541,8 @@ impl BashTool {
                 {
                     shaped.push_str(&note);
                 }
-                let combined_raw = job.take_combined_raw(&delta);
                 self.failure_followups(&job.command, &job.exec_dir, code, &combined_raw)
             } else {
-                job.append_yielded_raw(&delta);
                 (None, None)
             };
             let status = match exit {
@@ -760,7 +782,13 @@ impl BashTool {
                 }
 
                 job_bg.flush_progress();
-                let _ = exit_tx.send(Some(exit));
+                {
+                    let _out_guard = job_bg
+                        .output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ = exit_tx.send(Some(exit));
+                }
                 jobs_reg.notify_completion();
             });
 

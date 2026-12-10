@@ -1569,12 +1569,14 @@ impl Agent {
         let steer_notify = self.steer_notify();
 
         if !jobs.has_completed_unconsumed() && jobs.has_pending_wake_jobs() {
-            let _keep_warm = self.spawn_keep_warm_guard().await;
+            let keep_warm = self.spawn_keep_warm_guard().await;
             let wait_deadline = Instant::now() + Duration::from_millis(eff_cfg.bash_wake_wait_ms);
+            let mut steer_interrupted = false;
             while !jobs.has_completed_unconsumed() && jobs.has_pending_wake_jobs() {
                 let remaining = wait_deadline.saturating_duration_since(Instant::now());
                 if self.has_pending_steers().await {
-                    return Ok(Vec::new());
+                    steer_interrupted = true;
+                    break;
                 }
                 if remaining.is_zero() {
                     break;
@@ -1587,18 +1589,35 @@ impl Agent {
                 job_notified.as_mut().enable();
                 steer_notified.as_mut().enable();
                 if self.has_pending_steers().await {
-                    return Ok(Vec::new());
+                    steer_interrupted = true;
+                    break;
                 }
                 if jobs.has_completed_unconsumed() || !jobs.has_pending_wake_jobs() {
                     break;
                 }
                 tokio::select! {
                     biased;
-                    () = cancel.cancelled() => return Err(CarnotError::Cancelled),
-                    () = steer_notified => return Ok(Vec::new()),
+                    () = cancel.cancelled() => {
+                        if let Some(guard) = keep_warm {
+                            guard.stop().await;
+                        }
+                        return Err(CarnotError::Cancelled);
+                    }
+                    () = steer_notified => {
+                        steer_interrupted = true;
+                        break;
+                    }
                     () = job_notified => {}
                     () = tokio::time::sleep(remaining) => break,
                 }
+            }
+            // Wait for any in-flight keep-warm ping to finish recording its cost before the caller
+            // checks `cost_limit_usd()` and decides whether to start the next turn.
+            if let Some(guard) = keep_warm {
+                guard.stop().await;
+            }
+            if steer_interrupted {
+                return Ok(Vec::new());
             }
         }
 

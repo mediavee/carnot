@@ -151,7 +151,7 @@ mod imp {
             let Ok(entry_fd) = openat(
                 &dir_fd,
                 &file_name,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                 Mode::empty(),
             ) else {
                 continue;
