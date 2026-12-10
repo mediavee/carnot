@@ -468,7 +468,9 @@ fn rustc_block_signature(block: &DiagBlock<'_>) -> Option<String> {
         if t.starts_with('=') || t.starts_with("note:") || t.starts_with("help:") {
             in_note_continuation = true;
             let _ = write!(sig, "\n{}", normalize_volatile_tokens(t));
-        } else if let Some((_, after)) = t.split_once('|') {
+        } else if let Some((before, after)) = t.split_once('|')
+            && before.trim().chars().all(|c| c.is_ascii_digit())
+        {
             in_note_continuation = false;
             let a = after.trim();
             if a.starts_with('^') || a.starts_with('-') {
@@ -1517,6 +1519,37 @@ mod tests {
             "multiline continuation notes preserved and kept distinct: {ml_out}"
         );
         assert!(!ml_out.contains("repeated diagnostics grouped"), "{ml_out}");
+
+        // Continuation note containing `|` (e.g. a closure) must still participate in signature.
+        let pipe_note = concat!(
+            "   Compiling app v0.1.0\n",
+            "   Compiling dep1 v0.1.0\n",
+            "   Compiling dep2 v0.1.0\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/a.rs:10:9\n",
+            "   |\n",
+            "10 |     take(|x| x);\n",
+            "   |          ^^^^^ expected fn pointer\n",
+            "   |\n",
+            "   = note: expected fn pointer `fn(u32)`\n",
+            "                 found closure `|x: u32| -> u32 { x + 1 }`\n",
+            "\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/a.rs:20:9\n",
+            "   |\n",
+            "20 |     take(|y| y);\n",
+            "   |          ^^^^^ expected fn pointer\n",
+            "   |\n",
+            "   = note: expected fn pointer `fn(u32)`\n",
+            "                 found closure `|y: u32| -> u32 { y + 2 }`\n",
+            "\n",
+        );
+        let (pn_out, _) = compress_cargo(&clean_terminal_noise(pipe_note)).expect("compressed");
+        assert!(
+            pn_out.contains("{ x + 1 }") && pn_out.contains("{ y + 2 }"),
+            "note continuation containing `|` must stay distinct: {pn_out}"
+        );
+        assert!(!pn_out.contains("repeated diagnostics grouped"), "{pn_out}");
     }
 
     #[test]

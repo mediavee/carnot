@@ -269,9 +269,33 @@ pub fn read_confined_utf8_bounded(
     String::from_utf8(bytes).ok().map(|text| (path, text))
 }
 
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
+fn open_confined_nofollow(_ws_canon: &Path, path: &Path, rel: &Path) -> Option<fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    if rel.as_os_str().is_empty() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    // `O_NOFOLLOW_ANY` rejects symlinks in EVERY path component from `/` to leaf in one syscall,
+    // without requiring read permission on execute-only (`0111`) ancestor directories.
+    // `NONBLOCK` ensures a concurrently swapped FIFO cannot stall the open before `is_file()`.
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW_ANY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    Some(fs::File::from(fd))
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
 fn open_confined_nofollow(ws_canon: &Path, _path: &Path, rel: &Path) -> Option<fs::File> {
     use rustix::fs::{Mode, OFlags, open, openat};
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
 
     let mut ws_comps = Vec::new();
     let mut saw_root = false;
@@ -295,22 +319,11 @@ fn open_confined_nofollow(ws_canon: &Path, _path: &Path, rel: &Path) -> Option<f
     }
     let (leaf, rel_parents) = rel_comps.split_last()?;
 
-    // Walk from `/` with `O_NOFOLLOW` on every component of both the canonical workspace root and
-    // the workspace-relative path so no ancestor symlink swap can redirect the open.
-    let mut dir_fd = open(
-        Path::new("/"),
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .ok()?;
+    // Walk from `/` with `O_NOFOLLOW` (and `O_PATH` where supported, allowing execute-only `0111`
+    // ancestors) across every component of `ws_canon` and `rel` so no symlink swap can redirect.
+    let mut dir_fd = open(Path::new("/"), dir_flags, Mode::empty()).ok()?;
     for seg in ws_comps.into_iter().chain(rel_parents.iter().copied()) {
-        dir_fd = openat(
-            &dir_fd,
-            seg,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .ok()?;
+        dir_fd = openat(&dir_fd, seg, dir_flags, Mode::empty()).ok()?;
     }
     // `NONBLOCK` ensures a concurrently swapped FIFO cannot stall the open before `is_file()`.
     let fd = openat(
@@ -327,7 +340,11 @@ fn open_confined_nofollow(ws_canon: &Path, _path: &Path, rel: &Path) -> Option<f
 fn open_confined_nofollow(ws_canon: &Path, path: &Path, rel: &Path) -> Option<fs::File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_SHARE_READ: u32 = 0x0001;
+    const FILE_SHARE_WRITE: u32 = 0x0002;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
     let mut comps = Vec::new();
@@ -338,13 +355,30 @@ fn open_confined_nofollow(ws_canon: &Path, path: &Path, rel: &Path) -> Option<fs
         }
     }
     let (leaf, parents) = comps.split_last()?;
-    let mut cur = ws_canon.to_path_buf();
-    for parent in parents {
-        cur.push(parent);
-        let m = fs::symlink_metadata(&cur).ok()?;
-        if !m.file_type().is_dir() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+
+    // Pin `ws_canon` and every ancestor directory inside it without `FILE_SHARE_DELETE` and with
+    // `FILE_FLAG_OPEN_REPARSE_POINT` so no ancestor can be renamed or swapped for a junction
+    // while we open the leaf file.
+    let open_pinned_dir = |dir: &Path| -> Option<fs::File> {
+        let h = fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir)
+            .ok()?;
+        let m = h.metadata().ok()?;
+        if !m.is_dir() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return None;
         }
+        Some(h)
+    };
+
+    let mut pinned = Vec::with_capacity(parents.len() + 1);
+    let mut cur = ws_canon.to_path_buf();
+    pinned.push(open_pinned_dir(&cur)?);
+    for parent in parents {
+        cur.push(parent);
+        pinned.push(open_pinned_dir(&cur)?);
     }
     cur.push(leaf);
     let file = fs::OpenOptions::new()
@@ -359,6 +393,7 @@ fn open_confined_nofollow(ws_canon: &Path, path: &Path, rel: &Path) -> Option<fs
     if fs::canonicalize(&cur).ok().as_deref() != Some(path) {
         return None;
     }
+    drop(pinned);
     Some(file)
 }
 

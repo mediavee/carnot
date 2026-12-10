@@ -10,7 +10,7 @@
 - `Read` accepts `fresh: true` (skipping stubs and auto-outline); a range already shown for the same file version returns a one-line stub, and repeating the same call returns the full text (bare `Read` keeps the 800-line auto-outline threshold).
 - `Edit` and `Write` report `post_hash`; a rejected `Edit` records the numbered window it shows, so the retry needs no `Read`.
 - The `ReadTracker` survives compaction and session resume: compaction keeps full-file hashes for `Edit`/`Write` conflict checks and shows current text around the latest edits of up to five files in the footer, while `--resume`, `session/load` and cold-pruning rebuild line views from surviving `Read` results (lines checked against disk) for targeted line-range `Edit` without unlocking blind `Write`.
-- `Bash` waits 120 s before yielding a job (was 60 s); the default hard timeout stays 60 min; collecting a job waits up to `min(yield_ms, 10 min)` by default (120 s with default config) and up to 30 min with an explicit `timeout` (was 2 min).
+- `Bash` waits 120 s before yielding a job (was 60 s); the default hard timeout stays 60 min; collecting a job waits up to `min(yield_ms, max_timeout_ms, 10 min)` by default (120 s with default config) and up to `min(max_timeout_ms, 30 min)` with an explicit `timeout` (was 2 min).
 
 ### Performance & footprint
 - Cargo output compression applies from three collapsed lines (was eight), drops empty test suites and groups repeated identical rustc diagnostics per file as `header (×N; first at path:line)` after the first occurrence.

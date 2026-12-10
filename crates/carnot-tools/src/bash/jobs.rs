@@ -310,9 +310,11 @@ impl BackgroundJob {
             while start < chunk.len() && !chunk.is_char_boundary(start) {
                 start += 1;
             }
+            let tail = &chunk[start..];
             buf.clear();
             buf.shrink_to(MAX_YIELDED_FOLLOWUP_BYTES);
-            buf.push_str(&chunk[start..]);
+            buf.reserve_exact(tail.len());
+            buf.push_str(tail);
             return;
         }
         let overflow = (buf.len() + chunk.len()).saturating_sub(MAX_YIELDED_FOLLOWUP_BYTES);
@@ -323,7 +325,13 @@ impl BackgroundJob {
             }
             buf.drain(..drop_n);
         }
+        if buf.len() + chunk.len() > buf.capacity() {
+            buf.reserve_exact(chunk.len());
+        }
         buf.push_str(chunk);
+        if buf.capacity() > MAX_YIELDED_FOLLOWUP_BYTES {
+            buf.shrink_to(MAX_YIELDED_FOLLOWUP_BYTES);
+        }
     }
 
     pub(super) fn take_combined_raw(&self, final_chunk: &str) -> String {
