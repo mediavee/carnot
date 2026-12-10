@@ -190,7 +190,7 @@ pub(crate) struct Cli {
     #[arg(long = "no-subagent")]
     pub(crate) no_subagent: bool,
 
-    /// Declarative Claude Code / Carnot hooks JSON file(s) (repeatable, requires `--features ext-hooks`)
+    /// Declarative Claude Code / Carnot hooks JSON file(s) (repeatable)
     #[cfg(feature = "ext-hooks")]
     #[arg(long = "hooks-file")]
     pub(crate) hooks_files: Vec<PathBuf>,
@@ -205,7 +205,7 @@ pub(crate) struct Cli {
     #[arg(long = "trust-workspace-hooks")]
     pub(crate) trust_workspace_hooks: bool,
 
-    /// Claude Code plugin directory path(s) (equivalent to `--plugin-dir`, repeatable, requires `--features ext-claude-plugins`)
+    /// Claude Code plugin directory path(s) (equivalent to `--plugin-dir`, repeatable)
     #[cfg(feature = "ext-claude-plugins")]
     #[arg(long = "claude-plugin")]
     pub(crate) claude_plugins: Vec<PathBuf>,

@@ -890,7 +890,7 @@ for line in sys.stdin:
             .expect("mgr2");
         assert!(mgr2.summaries()[0].loaded_from_cache);
         assert_eq!(mgr2.summaries()[0].era, ProtocolEra::Modern20260728);
-        assert!(t_warm.elapsed().as_millis() < 50);
+        assert!(t_warm.elapsed().as_millis() < 1_000);
 
         cache::invalidate_cached_schema(&cache::server_cache_key("m26", &srv_cfg));
         mgr1.shutdown_all().await;

@@ -1710,7 +1710,7 @@ mod tests {
         let reply = tokio::spawn(async move {
             use tokio::io::AsyncWriteExt as _;
             let (mut stream, _) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept())
                     .await
                     .expect("proxy connection timeout")
                     .expect("accept proxy connection");

@@ -280,8 +280,8 @@ carnot replay ./run.cassette.jsonl --fork-at 3 --model anthropic/sonnet --fork-p
 | **Terminal TUI / REPL** | `carnot` / `carnot --plain` | Ratatui TUI with mid-turn steer, `/btw`, `/context`, `/cache`, `/goal`, `/fleet`, `/fork`, `/undo` |
 
 Built-in extensions (10 crates, all optional on the `carnot` library crate):
-- Included in default `carnot-cli` builds: `web`, `lsp`, `subagent`, `memory`, `goal`, `repl` (OS-sandboxed persistent `PythonRepl`, deferred when `python3` is available and eager with `--repl`).
-- Opt-in (`--features ext-...` or `--features all-ext`): `hooks`, `claude-plugins`, `claude-sub` (detached Claude Pro/Max subscription provider), `codemode` (persistent QuickJS async sandbox via `rquickjs`).
+- Included in default `carnot-cli` builds: `web`, `lsp`, `subagent`, `hooks`, `claude-plugins`, `claude-sub` (detached opt-in Claude Pro/Max subscription provider), `memory`, `goal`, `repl` (OS-sandboxed persistent `PythonRepl`, deferred when `python3` is available and eager with `--repl`).
+- Opt-in (`--features ext-...` or `--features all-ext`): `codemode` (persistent QuickJS async sandbox via `rquickjs`).
 - Drop-in file extensions: place executable scripts in `~/.carnot/extensions/` or pass `--ext ./my_ext.py` (`carnot-ext/1` JSON-RPC).
 
 ## Providers
