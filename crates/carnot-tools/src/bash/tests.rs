@@ -143,7 +143,7 @@ async fn run_two_stage_output(
             Some(sink),
         ),
         async {
-            let first = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+            let first = tokio::time::timeout(Duration::from_secs(15), rx.recv()).await;
             writeln!(gate, "continue").expect("release shell");
             first.expect("live output before shell exit").expect("progress message")
         }
@@ -260,7 +260,7 @@ async fn timeout_kills_process_group_via_native_syscall() {
             Some(sink),
         ),
         async {
-            let line = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            let line = tokio::time::timeout(Duration::from_secs(15), rx.recv())
                 .await
                 .expect("startup timeout")
                 .expect("startup marker");

@@ -36,15 +36,15 @@ default-ext = [
     "ext-web",
     "ext-lsp",
     "ext-subagent",
+    "ext-hooks",
+    "ext-claude-plugins",
+    "ext-claude-sub",
     "ext-memory",
     "ext-goal",
     "ext-repl",
 ]
 all-ext = [
     "default-ext",
-    "ext-hooks",
-    "ext-claude-plugins",
-    "ext-claude-sub",
     "ext-codemode",
 ]
 

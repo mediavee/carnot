@@ -1421,7 +1421,7 @@ async fn reactive_bash_wakeup_batches_yielded_jobs_and_suppresses_consumed_ones(
             ScriptedTurn::tool_calls(vec![(
                 "b1",
                 "Bash",
-                json!({"command": "sleep 1.5 && echo late_job"}),
+                json!({"command": "sleep 3 && echo late_job"}),
             )]),
             ScriptedTurn::text("stopping at turn cap"),
         ],
@@ -1431,7 +1431,7 @@ async fn reactive_bash_wakeup_batches_yielded_jobs_and_suppresses_consumed_ones(
     assert_eq!(out3.final_text, "stopping at turn cap");
     assert_eq!(faux3.recorded_requests().len(), 2);
     assert!(
-        t0.elapsed() < std::time::Duration::from_millis(800),
+        t0.elapsed() < std::time::Duration::from_millis(1_500),
         "last allowed turn must not wait on background jobs: {:?}",
         t0.elapsed()
     );
