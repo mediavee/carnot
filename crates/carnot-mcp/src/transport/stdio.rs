@@ -177,11 +177,12 @@ impl StdioActor {
     }
 
     /// Tells the server to stop working on request `id`; the handshake methods have no
-    /// cancellation in the protocol.
-    async fn notify_cancelled(&self, method: &str, id: u64, reason: &str) {
+    /// cancellation in the protocol. Best-effort non-blocking so a saturated write queue never
+    /// stalls cancellation or timeout teardown.
+    fn notify_cancelled(&self, method: &str, id: u64, reason: &str) {
         if !matches!(method, "initialize" | "server/discover") {
             let params = json!({ "requestId": id, "reason": reason });
-            let _ = self.notify("notifications/cancelled", params).await;
+            let _ = self.peer.try_notify("notifications/cancelled", params);
         }
     }
 
@@ -209,23 +210,24 @@ impl StdioActor {
         }
 
         let id = self.peer.reserve_id();
-        let prog_token = on_progress.map(|cb| {
-            let tok = format!("pt-{id}");
-            merge_progress_token(&mut params, &tok);
-            if let Ok(mut pm) = self.progress.lock() {
-                pm.insert(tok.clone(), cb);
-            }
-            tok
-        });
-        let _progress_guard = ProgressGuard {
-            progress: &self.progress,
-            token: prog_token,
-        };
+        let reply = {
+            let prog_token = on_progress.map(|cb| {
+                let tok = format!("pt-{id}");
+                merge_progress_token(&mut params, &tok);
+                if let Ok(mut pm) = self.progress.lock() {
+                    pm.insert(tok.clone(), cb);
+                }
+                tok
+            });
+            let _progress_guard = ProgressGuard {
+                progress: &self.progress,
+                token: prog_token,
+            };
 
-        let reply = self
-            .peer
-            .request_with_id(id, method, params, timeout, cancel.cancelled())
-            .await;
+            self.peer
+                .request_with_id(id, method, params, timeout, cancel.cancelled())
+                .await
+        };
 
         let failure = match reply {
             Ok(result) => return Ok(result),
@@ -233,12 +235,11 @@ impl StdioActor {
                 return Err(TransportError::Rpc(Box::new(parse_rpc_error(&error))));
             }
             Err(PeerError::Cancelled) => {
-                self.notify_cancelled(method, id, "cancelled by Carnot agent")
-                    .await;
+                self.notify_cancelled(method, id, "cancelled by Carnot agent");
                 CarnotError::Cancelled
             }
             Err(PeerError::Timeout) => {
-                self.notify_cancelled(method, id, "request timed out").await;
+                self.notify_cancelled(method, id, "request timed out");
                 self.tool_error(format!(
                     "MCP `{method}` timed out after {}ms",
                     timeout.as_millis()

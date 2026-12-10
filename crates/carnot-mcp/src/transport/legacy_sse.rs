@@ -114,12 +114,54 @@ impl LegacySseActor {
             let mut ep_tx = Some(ep_tx);
             let mut stream = resp.bytes_stream();
             let mut decoder = SseDecoder::new();
+            let mut handle_event = |event: carnot_core::sse::SseEvent<'_>| {
+                let data = event.data().unwrap_or_default();
+                let data = data.trim();
+                if data.is_empty() {
+                    return;
+                }
+                if event.event().map(str::trim) == Some("endpoint") {
+                    if let Some(tx) = ep_tx.take() {
+                        let resolved = match base_bg.join(data) {
+                            Ok(u) if u.origin() == base_bg.origin() => Ok(u.to_string()),
+                            Ok(u) => Err(format!(
+                                "refusing cross-origin SSE endpoint `{u}` (expected origin `{}`)",
+                                base_bg.origin().ascii_serialization()
+                            )),
+                            Err(e) => Err(format!("invalid SSE endpoint `{data}`: {e}")),
+                        };
+                        let _ = tx.send(resolved);
+                    }
+                    return;
+                }
+                if let Ok(msg) = serde_json::from_str::<Value>(data)
+                    && let Some(id) = msg.get("id").and_then(Value::as_u64)
+                    && let Some(tx) = pending_bg.lock().ok().and_then(|mut m| m.remove(&id))
+                {
+                    let reply = match msg.get("error") {
+                        Some(err) => Err(TransportError::Rpc(Box::new(RpcErrorPayload {
+                            code: err.get("code").and_then(Value::as_i64).unwrap_or(-32000),
+                            message: err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("MCP SSE RPC error")
+                                .to_string(),
+                            data: err.get("data").cloned(),
+                        }))),
+                        None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+                    };
+                    let _ = tx.send(reply);
+                }
+            };
             loop {
                 let next_chunk = tokio::select! {
                     () = cancel_bg.cancelled() => None,
                     c = stream.next() => c,
                 };
                 let Some(Ok(chunk)) = next_chunk else {
+                    if let Some(event) = decoder.finish() {
+                        handle_event(event);
+                    }
                     break;
                 };
                 if decoder.pending_len().saturating_add(chunk.len()) > MAX_WIRE_MESSAGE_BYTES {
@@ -130,43 +172,7 @@ impl LegacySseActor {
                 }
                 decoder.push(&chunk);
                 while let Some(event) = decoder.next_event() {
-                    let data = event.data().unwrap_or_default();
-                    let data = data.trim();
-                    if data.is_empty() {
-                        continue;
-                    }
-                    if event.event().map(str::trim) == Some("endpoint") {
-                        if let Some(tx) = ep_tx.take() {
-                            let resolved = match base_bg.join(data) {
-                                Ok(u) if u.origin() == base_bg.origin() => Ok(u.to_string()),
-                                Ok(u) => Err(format!(
-                                    "refusing cross-origin SSE endpoint `{u}` (expected origin `{}`)",
-                                    base_bg.origin().ascii_serialization()
-                                )),
-                                Err(e) => Err(format!("invalid SSE endpoint `{data}`: {e}")),
-                            };
-                            let _ = tx.send(resolved);
-                        }
-                        continue;
-                    }
-                    if let Ok(msg) = serde_json::from_str::<Value>(data)
-                        && let Some(id) = msg.get("id").and_then(Value::as_u64)
-                        && let Some(tx) = pending_bg.lock().ok().and_then(|mut m| m.remove(&id))
-                    {
-                        let reply = match msg.get("error") {
-                            Some(err) => Err(TransportError::Rpc(Box::new(RpcErrorPayload {
-                                code: err.get("code").and_then(Value::as_i64).unwrap_or(-32000),
-                                message: err
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("MCP SSE RPC error")
-                                    .to_string(),
-                                data: err.get("data").cloned(),
-                            }))),
-                            None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
-                        };
-                        let _ = tx.send(reply);
-                    }
+                    handle_event(event);
                 }
             }
             closed_bg.store(true, Ordering::Release);

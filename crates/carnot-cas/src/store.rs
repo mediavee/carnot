@@ -381,7 +381,78 @@ fn gc_dir_older_than(dir: &Path, max_age: Duration, require_uid_match: bool) -> 
     removed
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn gc_dir_older_than(dir: &Path, max_age: Duration, _require_uid_match: bool) -> usize {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    const FILE_LIST_DIRECTORY: u32 = 0x0001;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_SHARE_READ: u32 = 0x0001;
+    const FILE_SHARE_WRITE: u32 = 0x0002;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let open_pinned_dir = |p: &Path| -> Option<fs::File> {
+        let h = OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(p)
+            .ok()?;
+        let m = h.metadata().ok()?;
+        if !m.is_dir() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+        Some(h)
+    };
+
+    let Some(parent) = dir.parent() else {
+        return 0;
+    };
+    // Pin both `<parent>` and `<parent>/h` without `FILE_SHARE_DELETE` so neither can be renamed
+    // or swapped for a directory junction during the GC scan and unlink pass.
+    let Some(_pinned_parent) = open_pinned_dir(parent) else {
+        return 0;
+    };
+    let Some(_pinned_dir) = open_pinned_dir(dir) else {
+        return 0;
+    };
+    let Ok(_cross) = FileLock::acquire(&dir.join(".cas.lock")) else {
+        return 0;
+    };
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in read_dir.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_cas_owned_file_name(name) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_file()
+            && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+            && let Ok(modified) = meta.modified()
+            && let Ok(age) = now.duration_since(modified)
+            && age > max_age
+            && fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(not(any(unix, windows)))]
 fn gc_dir_older_than(dir: &Path, max_age: Duration, _require_uid_match: bool) -> usize {
     let Some(parent) = dir.parent() else {
         return 0;

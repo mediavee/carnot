@@ -5,19 +5,21 @@ use std::borrow::Cow;
 /// Finds the next SSE blank-line delimiter (two consecutive EOLs where an EOL is `\r\n`, `\n`,
 /// or `\r`) in `buf`, returning `(frame_len, delimiter_len)`.
 ///
-/// When a trailing `\r` could still combine with a following `\n` from the next chunk, returns
-/// `None` so callers wait for the next byte (or flush via `SseDecoder::finish` at EOF).
+/// Delimiters ending in `\r` (`\r\r`, `\n\r`, `\r\n\r`) match immediately even at the end of a
+/// buffer so streaming callers never stall waiting for a trailing `\n`; [`SseDecoder`] pairs this
+/// with a `skip_lf` flag that consumes a following `\n` if one arrives in the next chunk.
 pub fn find_frame_end(buf: &[u8]) -> Option<(usize, usize)> {
     let mut i = 0;
     while i + 1 < buf.len() {
         match (buf[i], buf[i + 1]) {
             (b'\n', b'\n') => return Some((i, 2)),
             (b'\n' | b'\r', b'\r') => {
-                if i + 2 < buf.len() {
-                    let delim = if buf[i + 2] == b'\n' { 3 } else { 2 };
-                    return Some((i, delim));
-                }
-                return None;
+                let delim = if i + 2 < buf.len() && buf[i + 2] == b'\n' {
+                    3
+                } else {
+                    2
+                };
+                return Some((i, delim));
             }
             (b'\r', b'\n') => {
                 if i + 2 < buf.len() {
@@ -25,11 +27,12 @@ pub fn find_frame_end(buf: &[u8]) -> Option<(usize, usize)> {
                         return Some((i, 3));
                     }
                     if buf[i + 2] == b'\r' {
-                        if i + 3 < buf.len() {
-                            let delim = if buf[i + 3] == b'\n' { 4 } else { 3 };
-                            return Some((i, delim));
-                        }
-                        return None;
+                        let delim = if i + 3 < buf.len() && buf[i + 3] == b'\n' {
+                            4
+                        } else {
+                            3
+                        };
+                        return Some((i, delim));
                     }
                 }
                 i += 2;
@@ -129,11 +132,24 @@ pub struct SseDecoder {
     head: usize,
     /// Offset below which `buf` is known to hold no terminator.
     scanned: usize,
+    /// True when the previous delimiter ended on `\r`, so a single leading `\n` on the next
+    /// chunk completes that `\r\n` instead of starting an empty line.
+    skip_lf: bool,
 }
 
 impl SseDecoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn consume_pending_lf(&mut self) {
+        if self.skip_lf && self.head < self.buf.len() {
+            if self.buf[self.head] == b'\n' {
+                self.head += 1;
+                self.scanned = self.scanned.max(self.head);
+            }
+            self.skip_lf = false;
+        }
     }
 
     /// Appends a chunk read from the transport.
@@ -144,6 +160,7 @@ impl SseDecoder {
             self.head = 0;
         }
         self.buf.extend_from_slice(chunk);
+        self.consume_pending_lf();
     }
 
     /// Bytes buffered and not yet returned: callers cap it against unbounded events.
@@ -153,6 +170,7 @@ impl SseDecoder {
 
     /// The next complete event, if the buffer holds its terminating blank line.
     pub fn next_event(&mut self) -> Option<SseEvent<'_>> {
+        self.consume_pending_lf();
         // A `\r\n\r\n` delimiter may straddle the previous scan limit by up to three bytes.
         let from = self.scanned.saturating_sub(3).max(self.head);
         let Some((len, delim)) = find_frame_end(&self.buf[from..]) else {
@@ -161,31 +179,51 @@ impl SseDecoder {
         };
         let start = self.head;
         let end = from + len;
-        self.head = end + delim;
+        let delim_end = end + delim;
+        self.skip_lf = self.buf[delim_end - 1] == b'\r';
+        self.head = delim_end;
         self.scanned = self.head;
         Some(SseEvent::from_bytes(&self.buf[start..end]))
     }
 
-    /// The next complete line without its `\n`, for servers that do not separate events with a
-    /// blank line. Use either this or [`next_event`](Self::next_event) on one stream.
+    /// The next complete line without its EOL (`\r\n`, `\n`, or `\r`), for servers that do not
+    /// separate events with a blank line. Use either this or [`next_event`](Self::next_event) on
+    /// one stream.
     pub fn next_line(&mut self) -> Option<Cow<'_, str>> {
+        self.consume_pending_lf();
         let from = self.scanned.max(self.head);
-        let Some(offset) = self.buf[from..].iter().position(|&b| b == b'\n') else {
+        let Some(offset) = self.buf[from..]
+            .iter()
+            .position(|&b| b == b'\n' || b == b'\r')
+        else {
             self.scanned = self.buf.len();
             return None;
         };
         let start = self.head;
         let end = from + offset;
-        self.head = end + 1;
+        if self.buf[end] == b'\r' {
+            if end + 1 < self.buf.len() && self.buf[end + 1] == b'\n' {
+                self.head = end + 2;
+                self.skip_lf = false;
+            } else {
+                self.head = end + 1;
+                self.skip_lf = true;
+            }
+        } else {
+            self.head = end + 1;
+            self.skip_lf = false;
+        }
         self.scanned = self.head;
         Some(String::from_utf8_lossy(&self.buf[start..end]))
     }
 
     /// At end of stream, the trailing bytes no terminator followed, as a final event.
     pub fn finish(&mut self) -> Option<SseEvent<'_>> {
+        self.consume_pending_lf();
         let start = self.head;
         self.head = self.buf.len();
         self.scanned = self.head;
+        self.skip_lf = false;
         (start < self.buf.len()).then(|| SseEvent::from_bytes(&self.buf[start..]))
     }
 }
@@ -288,12 +326,28 @@ mod tests {
     #[test]
     fn yields_lines_for_streams_without_blank_separators() {
         let mut dec = SseDecoder::new();
-        dec.push(b"data: a\r\ndata: b\nda");
-        assert_eq!(dec.next_line().as_deref(), Some("data: a\r"));
+        dec.push(b"data: a\r\ndata: b\rdata: c\nda");
+        assert_eq!(dec.next_line().as_deref(), Some("data: a"));
         assert_eq!(dec.next_line().as_deref(), Some("data: b"));
+        assert_eq!(dec.next_line().as_deref(), Some("data: c"));
         assert_eq!(dec.next_line(), None);
-        dec.push(b"ta: c");
+        dec.push(b"ta: d\r");
+        assert_eq!(dec.next_line().as_deref(), Some("data: d"));
+        dec.push(b"\ndata: e");
         assert_eq!(dec.next_line(), None);
-        assert_eq!(dec.finish().expect("tail").raw(), "data: c");
+        assert_eq!(dec.finish().expect("tail").raw(), "data: e");
+    }
+
+    #[test]
+    fn emits_cr_cr_event_immediately_without_waiting_for_another_byte() {
+        let mut dec = SseDecoder::new();
+        dec.push(b"data: instant\r\r");
+        let ev = dec.next_event().expect("must emit immediately on \\r\\r");
+        assert_eq!(ev.data().as_deref(), Some("instant"));
+        assert_eq!(dec.pending_len(), 0);
+        // A following `\n` completes `\r\r\n` cleanly instead of leaving a stray byte.
+        dec.push(b"\n");
+        assert_eq!(dec.pending_len(), 0);
+        assert!(dec.finish().is_none());
     }
 }

@@ -250,12 +250,45 @@ impl StreamableHttpTransport {
         let mut stream = resp.bytes_stream();
         let mut decoder = SseDecoder::new();
 
+        let handle_event =
+            |event: carnot_core::sse::SseEvent<'_>| -> Option<std::result::Result<Value, TransportError>> {
+                let payload = event.data()?;
+                let v = serde_json::from_str::<Value>(&payload).ok()?;
+                if let Some(m) = v.get("method").and_then(Value::as_str) {
+                    if m == "notifications/tools/list_changed" {
+                        crate::cache::invalidate_cached_schema(&self.cache_key);
+                    } else if m == "notifications/progress"
+                        && let Some(ref cb) = on_progress
+                        && let Some(p) = v.get("params")
+                    {
+                        cb(
+                            p.get("progress").and_then(Value::as_f64).unwrap_or(0.0),
+                            p.get("total").and_then(Value::as_f64),
+                            p.get("message").and_then(Value::as_str).map(str::to_string),
+                        );
+                    }
+                    return None;
+                }
+                if v.get("id").and_then(Value::as_u64) == Some(target_id) {
+                    if let Some(err) = v.get("error") {
+                        return Some(Err(TransportError::Rpc(Box::new(parse_rpc_error(err)))));
+                    }
+                    return Some(Ok(v.get("result").cloned().unwrap_or(Value::Null)));
+                }
+                None
+            };
+
         loop {
             let chunk = tokio::select! {
                 () = cancel.cancelled() => return Err(TransportError::Other(CarnotError::Cancelled)),
                 c = stream.next() => c,
             };
             let Some(chunk_res) = chunk else {
+                if let Some(event) = decoder.finish()
+                    && let Some(done) = handle_event(event)
+                {
+                    return done;
+                }
                 break;
             };
             let bytes = chunk_res.map_err(|e| {
@@ -273,32 +306,8 @@ impl StreamableHttpTransport {
             decoder.push(&bytes);
 
             while let Some(event) = decoder.next_event() {
-                let Some(payload) = event.data() else {
-                    continue;
-                };
-                let Ok(v) = serde_json::from_str::<Value>(&payload) else {
-                    continue;
-                };
-                if let Some(m) = v.get("method").and_then(Value::as_str) {
-                    if m == "notifications/tools/list_changed" {
-                        crate::cache::invalidate_cached_schema(&self.cache_key);
-                    } else if m == "notifications/progress"
-                        && let Some(ref cb) = on_progress
-                        && let Some(p) = v.get("params")
-                    {
-                        cb(
-                            p.get("progress").and_then(Value::as_f64).unwrap_or(0.0),
-                            p.get("total").and_then(Value::as_f64),
-                            p.get("message").and_then(Value::as_str).map(str::to_string),
-                        );
-                    }
-                    continue;
-                }
-                if v.get("id").and_then(Value::as_u64) == Some(target_id) {
-                    if let Some(err) = v.get("error") {
-                        return Err(TransportError::Rpc(Box::new(parse_rpc_error(err))));
-                    }
-                    return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+                if let Some(done) = handle_event(event) {
+                    return done;
                 }
             }
         }

@@ -68,7 +68,7 @@ mod peer {
     pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
     const WRITE_QUEUE: usize = 256;
-    const REPLY_QUEUE: usize = 64;
+    const REPLY_QUEUE: usize = 256;
 
     /// How messages are delimited on the wire.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,8 +271,10 @@ mod peer {
                 loop {
                     match read_message(&mut reader, framing, max_message_bytes, &mut buf).await {
                         Ok(Some(message)) => {
-                            dispatch(&message, framing, handler.as_ref(), &pending_r, &reply_tx)
-                                .await;
+                            if !dispatch(&message, framing, handler.as_ref(), &pending_r, &reply_tx)
+                            {
+                                break;
+                            }
                         }
                         Ok(None) => {}
                         Err(()) => break,
@@ -309,6 +311,14 @@ mod peer {
             self.write_tx
                 .send(encode(self.framing, &rpc_notify(method, params)))
                 .await
+                .map_err(|_| PeerError::WriteClosed)
+        }
+
+        /// Best-effort non-blocking notification (e.g. `notifications/cancelled` after timeout
+        /// or cancel, which must never stall behind a saturated write queue).
+        pub fn try_notify(&self, method: &str, params: Value) -> Result<(), PeerError> {
+            self.write_tx
+                .try_send(encode(self.framing, &rpc_notify(method, params)))
                 .map_err(|_| PeerError::WriteClosed)
         }
 
@@ -366,13 +376,15 @@ mod peer {
         }
     }
 
-    async fn dispatch(
+    /// Returns `false` if the dedicated reply queue is completely saturated (peer flooded unread
+    /// server-initiated requests without draining stdin), closing the reader instead of blocking it.
+    fn dispatch(
         message: &Value,
         framing: Framing,
         handler: &dyn PeerHandler,
         pending: &Pending,
         reply_tx: &mpsc::Sender<Vec<u8>>,
-    ) {
+    ) -> bool {
         let params = message.get("params").unwrap_or(&Value::Null);
         match (
             message.get("method").and_then(Value::as_str),
@@ -384,21 +396,27 @@ mod peer {
                     Err((code, text)) => rpc_err(id.clone(), code, text),
                 };
                 let frame = encode(framing, &reply);
-                // Bounded backpressure on the dedicated reply channel: avoids spawning unbounded
-                // tasks while remaining independent of a full client request queue.
-                let _ = reply_tx.send(frame).await;
+                // Non-blocking enqueue on the dedicated reply queue: never spawns unbounded tasks
+                // and never blocks the reader from delivering incoming client responses.
+                !matches!(
+                    reply_tx.try_send(frame),
+                    Err(mpsc::error::TrySendError::Full(_))
+                )
             }
-            (Some(method), None) => handler.on_notification(method, params),
+            (Some(method), None) => {
+                handler.on_notification(method, params);
+                true
+            }
             (None, Some(id)) => {
-                let Some(tx) = id.as_u64().and_then(|id| lock(pending).remove(&id)) else {
-                    return;
-                };
-                let _ = tx.send(match message.get("error") {
-                    Some(error) => Err(PeerError::Rpc(error.clone())),
-                    None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
-                });
+                if let Some(tx) = id.as_u64().and_then(|id| lock(pending).remove(&id)) {
+                    let _ = tx.send(match message.get("error") {
+                        Some(error) => Err(PeerError::Rpc(error.clone())),
+                        None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                    });
+                }
+                true
             }
-            (None, None) => {}
+            (None, None) => true,
         }
     }
 
