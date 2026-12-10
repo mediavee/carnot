@@ -516,6 +516,20 @@ impl ReadTracker {
         entry.last_stub.set(None);
 
         if entry.view_disk_hash == Some(before_hash) && !entry.view.is_empty() {
+            // If any deleted or replaced source line was never in view (e.g., a truncated >2000-char
+            // line touched by `old_string`), skip seeding `Insert` hunks too so diff rearrangement
+            // (`Delete` + `Insert`) cannot promote an unviewed line's unseen tail into `view`.
+            let any_unviewed_deleted = ops.iter().any(|op| match *op {
+                DiffOp::Delete {
+                    old_index, old_len, ..
+                }
+                | DiffOp::Replace {
+                    old_index, old_len, ..
+                } => {
+                    !(old_index..old_index + old_len).all(|idx| entry.view.contains_key(&(idx + 1)))
+                }
+                DiffOp::Equal { .. } | DiffOp::Insert { .. } => false,
+            });
             let mut new_view = BTreeMap::new();
             for op in ops {
                 match *op {
@@ -534,14 +548,32 @@ impl ReadTracker {
                         }
                     }
                     DiffOp::Replace {
-                        new_index, new_len, ..
+                        old_index,
+                        old_len,
+                        new_index,
+                        new_len,
+                    } => {
+                        if (old_index..old_index + old_len)
+                            .all(|idx| entry.view.contains_key(&(idx + 1)))
+                        {
+                            for k in 0..new_len {
+                                new_view.insert(
+                                    new_index + k + 1,
+                                    viewed_line(after_lines[new_index + k]),
+                                );
+                            }
+                        }
                     }
-                    | DiffOp::Insert {
+                    DiffOp::Insert {
                         new_index, new_len, ..
                     } => {
-                        for k in 0..new_len {
-                            new_view
-                                .insert(new_index + k + 1, viewed_line(after_lines[new_index + k]));
+                        if !any_unviewed_deleted {
+                            for k in 0..new_len {
+                                new_view.insert(
+                                    new_index + k + 1,
+                                    viewed_line(after_lines[new_index + k]),
+                                );
+                            }
                         }
                     }
                     DiffOp::Delete { .. } => {}
@@ -621,6 +653,41 @@ impl ReadTracker {
         });
         self.raw_bytes += raw_slice.len();
         self.evict_raw_slices();
+    }
+
+    /// Records a `Read` slice that contained at least one truncated line: anchors `disk_hash`,
+    /// clears stale cached slices or views from older file versions, and seeds only the lines
+    /// shown in full so line-range `Edit` can never clobber unseen characters past truncation.
+    pub fn record_partial_read(
+        &mut self,
+        path: &Path,
+        full_file_bytes: &[u8],
+        untruncated_lines: &[(usize, &str)],
+    ) {
+        let file_hash = *blake3::hash(full_file_bytes).as_bytes();
+        let key = tracker_key(path);
+        self.raw_bytes -= raw_len(self.files.get(&key));
+        let seq = self.bump_seq();
+        let entry = self
+            .files
+            .entry(key)
+            .or_insert_with(|| TrackedFile::new(path, file_hash, Some(file_hash)));
+        entry.disk_hash = file_hash;
+        entry.write_anchored = true;
+        entry.last_stub.set(None);
+        entry.last_slice = None;
+        if entry.view_disk_hash != Some(file_hash) {
+            entry.view.clear();
+            entry.view_disk_hash = Some(file_hash);
+        }
+        for &(ln, line) in untruncated_lines {
+            if ln >= 1 {
+                entry.view.insert(ln, viewed_line(line));
+            }
+        }
+        if !untruncated_lines.is_empty() {
+            entry.last_view_seq = seq;
+        }
     }
 
     /// Records one or more displayed spans (`Read(symbol=...)`, diagnostic windows, failed-`Edit`
@@ -776,7 +843,11 @@ impl ReadTracker {
             return None;
         }
         let entry = self.files.get(&tracker_key(path))?;
-        let mut out = Vec::with_capacity(end_line - start_line + 1);
+        let count = end_line.checked_sub(start_line)?.checked_add(1)?;
+        if count > entry.view.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(count);
         for ln in start_line..=end_line {
             let vl = *entry.view.get(&ln)?;
             out.push(vl);
@@ -882,12 +953,30 @@ fn classify_reread(
     ReadDelta::FullNeeded
 }
 
+fn is_truncated_read_rendering(rest: &str) -> bool {
+    let Some((_, tail)) = rest.rsplit_once(" [... line truncated; ") else {
+        return false;
+    };
+    let Some(body) = tail.strip_suffix(']') else {
+        return false;
+    };
+    let Some(digits_end) = body.find(' ') else {
+        return false;
+    };
+    let (digits, after_digits) = body.split_at(digits_end);
+    let valid_tail = after_digits == " total chars"
+        || after_digits
+            .strip_prefix(" total chars; use Bash or Edit(old_string) past col ")
+            .is_some_and(|cols| !cols.is_empty() && cols.bytes().all(|b| b.is_ascii_digit()));
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && valid_tail
+}
+
 /// Parses `N\ttext` lines as rendered by `Read` (skipping truncated renderings).
 pub(crate) fn parse_numbered_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
     text.split('\n').filter_map(|line| {
         let (num, rest) = line.split_once('\t')?;
         let ln: usize = num.parse().ok()?;
-        (ln >= 1 && !rest.ends_with(" total chars]")).then_some((ln, rest))
+        (ln >= 1 && !is_truncated_read_rendering(rest)).then_some((ln, rest))
     })
 }
 

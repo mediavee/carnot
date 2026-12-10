@@ -19,7 +19,7 @@ pub(crate) const AUTO_OUTLINE_MIN_LINES: usize = 800;
 const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_READ_LINES: usize = 2_000;
-const MAX_RENDERED_LINE_CHARS: usize = 2_000;
+pub(super) const MAX_RENDERED_LINE_CHARS: usize = 2_000;
 
 #[derive(Debug)]
 pub struct ReadTool {
@@ -307,48 +307,76 @@ impl Tool for ReadTool {
                 let slice_lines = &all_lines[start.saturating_sub(1)..end];
                 let raw_slice = slice_lines.join("\n");
                 let is_full_file = start == 1 && end == total_lines;
+                let has_truncated_line = slice_lines.iter().any(|l| {
+                    l.len() > MAX_RENDERED_LINE_CHARS && l.chars().count() > MAX_RENDERED_LINE_CHARS
+                });
 
                 // Check disk-coherent ReadTracker on raw unnumbered lines (skipped when called
                 // internally by CodeMode so scripts always get real text and never poison model view).
+                // When any line exceeds MAX_RENDERED_LINE_CHARS, only record untruncated lines as
+                // viewed (plus `disk_hash`) so `Edit(start_line, end_line)` can never silently
+                // clobber unseen characters past column 2000.
                 if !suppress_tracking {
-                    let delta = if fresh {
-                        ReadDelta::FullNeeded
-                    } else {
+                    if has_truncated_line {
+                        let untruncated: Vec<(usize, &str)> = slice_lines
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, l)| {
+                                l.len() <= MAX_RENDERED_LINE_CHARS
+                                    || l.chars().count() <= MAX_RENDERED_LINE_CHARS
+                            })
+                            .map(|(i, l)| (start + i, *l))
+                            .collect();
                         tracker
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .check_reread(&path, content.as_bytes(), &raw_slice, (start, end), is_full_file)
-                    };
-                    match delta {
-                        ReadDelta::UnchangedStub(stub) => {
-                            return Ok(ToolOutput::ok_text(stub)
-                                .with_details(json!({"file_path": raw_path, "mode": "stub"})));
-                        }
-                        ReadDelta::UnifiedDiff(diff_txt) => {
+                            .record_partial_read(&path, content.as_bytes(), &untruncated);
+                    } else {
+                        let delta = if fresh {
+                            ReadDelta::FullNeeded
+                        } else {
                             tracker
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .record_slice(
+                                .check_reread(
                                     &path,
                                     content.as_bytes(),
                                     &raw_slice,
                                     (start, end),
                                     is_full_file,
-                                );
-                            return Ok(ToolOutput::ok_text(diff_txt)
-                                .with_details(json!({"file_path": raw_path, "mode": "diff"})));
-                        }
-                        ReadDelta::FullNeeded => {
-                            tracker
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .record_slice(
-                                    &path,
-                                    content.as_bytes(),
-                                    &raw_slice,
-                                    (start, end),
-                                    is_full_file,
-                                );
+                                )
+                        };
+                        match delta {
+                            ReadDelta::UnchangedStub(stub) => {
+                                return Ok(ToolOutput::ok_text(stub)
+                                    .with_details(json!({"file_path": raw_path, "mode": "stub"})));
+                            }
+                            ReadDelta::UnifiedDiff(diff_txt) => {
+                                tracker
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .record_slice(
+                                        &path,
+                                        content.as_bytes(),
+                                        &raw_slice,
+                                        (start, end),
+                                        is_full_file,
+                                    );
+                                return Ok(ToolOutput::ok_text(diff_txt)
+                                    .with_details(json!({"file_path": raw_path, "mode": "diff"})));
+                            }
+                            ReadDelta::FullNeeded => {
+                                tracker
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .record_slice(
+                                        &path,
+                                        content.as_bytes(),
+                                        &raw_slice,
+                                        (start, end),
+                                        is_full_file,
+                                    );
+                            }
                         }
                     }
                 }
@@ -371,7 +399,7 @@ impl Tool for ReadTool {
                                     .map_or(l.len(), |(idx, _)| idx);
                                 let _ = write!(
                                     rendered,
-                                    "{}\t{} [... line truncated; {total_chars} total chars]",
+                                    "{}\t{} [... line truncated; {total_chars} total chars; use Bash or Edit(old_string) past col {MAX_RENDERED_LINE_CHARS}]",
                                     start + i,
                                     &l[..head_end]
                                 );

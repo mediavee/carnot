@@ -1258,10 +1258,17 @@ impl Agent {
                 && stop_reason != StopReason::PauseTurn
                 && eff_cfg.bash_wake_wait_ms > 0
                 && !self.has_pending_steers().await
-                && (self.tools.job_registry.has_completed_unconsumed()
-                    || self.tools.job_registry.has_pending_wake_jobs())
+                && self.tools.job_registry.has_wakeable_jobs()
             {
-                let wake_notices = self.wait_and_drain_bash_wakeups(&eff_cfg, &cancel).await?;
+                // Reserve the final remaining turn for `bash-done` and honor
+                // `idle_turn_circuit_breaker` on silent runs so periodic `bash-running` heartbeats
+                // can never exhaust `max_turns` or spin past the idle cap before a job exits.
+                let within_idle_budget = self.config.idle_turn_circuit_breaker == 0
+                    || idle_turn_streak < self.config.idle_turn_circuit_breaker;
+                let allow_running_checkin = step + 2 < self.config.max_turns && within_idle_budget;
+                let (wake_signal, has_progress, wake_notices) = self
+                    .wait_and_drain_bash_wakeups(&eff_cfg, &cancel, allow_running_checkin)
+                    .await?;
                 if !wake_notices.is_empty() {
                     let combined = wake_notices.join("\n\n");
                     // Deliver as `Role::User` (never `Role::System` / OpenAI `developer`) so
@@ -1272,7 +1279,7 @@ impl Agent {
                         .await
                         .push_message(Message::user_text(combined.clone()))?;
                     self.events.push(AgentEvent::ModuleAdvisory {
-                        signal: "bash_done".into(),
+                        signal: wake_signal.into(),
                         message: combined,
                     });
                     let spent_after_wake = self.metrics.lock().await.total_usage.cost_usd;
@@ -1289,7 +1296,9 @@ impl Agent {
                         ));
                         break;
                     }
-                    idle_turn_streak = 0;
+                    if wake_signal == "bash_done" || has_progress {
+                        idle_turn_streak = 0;
+                    }
                     continue;
                 }
             }
@@ -1586,28 +1595,36 @@ impl Agent {
     /// Reactively waits for yielded background `Bash` jobs (0% CPU, keeping the KV-cache warm via
     /// `KeepWarmGuard`), coalesces simultaneous completions inside `bash_wake_batch_ms`, and
     /// formats each completed job into a closed `<harness_notice kind="bash-done">` block.
+    ///
+    /// If `bash_wake_wait_ms` elapses while non-detached jobs are still running (and no human
+    /// steer interrupted the wait), emits `<harness_notice kind="bash-running">` check-ins with
+    /// any new complete-line output delta when `allow_running_checkin` is true; when only the
+    /// final turn remains (`!allow_running_checkin`), continues waiting with `KeepWarmGuard` so
+    /// the last turn is reserved for `bash-done`.
     async fn wait_and_drain_bash_wakeups(
         &self,
         eff_cfg: &carnot_core::CarnotConfig,
         cancel: &CancellationToken,
-    ) -> Result<Vec<String>> {
+        allow_running_checkin: bool,
+    ) -> Result<(&'static str, bool, Vec<String>)> {
         use std::time::Duration;
 
         let jobs = &self.tools.job_registry;
         let job_notify = jobs.notify();
         let steer_notify = self.steer_notify();
+        let mut steer_interrupted = false;
 
         if !jobs.has_completed_unconsumed() && jobs.has_pending_wake_jobs() {
             let keep_warm = self.spawn_keep_warm_guard().await;
-            let wait_deadline = Instant::now() + Duration::from_millis(eff_cfg.bash_wake_wait_ms);
-            let mut steer_interrupted = false;
+            let wait_deadline = allow_running_checkin
+                .then(|| Instant::now() + Duration::from_millis(eff_cfg.bash_wake_wait_ms));
             while !jobs.has_completed_unconsumed() && jobs.has_pending_wake_jobs() {
-                let remaining = wait_deadline.saturating_duration_since(Instant::now());
                 if self.has_pending_steers().await {
                     steer_interrupted = true;
                     break;
                 }
-                if remaining.is_zero() {
+                let remaining = wait_deadline.map(|d| d.saturating_duration_since(Instant::now()));
+                if remaining.is_some_and(|r| r.is_zero()) {
                     break;
                 }
                 let job_notified = job_notify.notified();
@@ -1624,20 +1641,40 @@ impl Agent {
                 if jobs.has_completed_unconsumed() || !jobs.has_pending_wake_jobs() {
                     break;
                 }
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => {
-                        if let Some(guard) = keep_warm {
-                            guard.stop().await;
+                match remaining {
+                    Some(rem) => {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => {
+                                if let Some(guard) = keep_warm {
+                                    guard.stop().await;
+                                }
+                                return Err(CarnotError::Cancelled);
+                            }
+                            () = steer_notified => {
+                                steer_interrupted = true;
+                                break;
+                            }
+                            () = job_notified => {}
+                            () = tokio::time::sleep(rem) => break,
                         }
-                        return Err(CarnotError::Cancelled);
                     }
-                    () = steer_notified => {
-                        steer_interrupted = true;
-                        break;
+                    None => {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => {
+                                if let Some(guard) = keep_warm {
+                                    guard.stop().await;
+                                }
+                                return Err(CarnotError::Cancelled);
+                            }
+                            () = steer_notified => {
+                                steer_interrupted = true;
+                                break;
+                            }
+                            () = job_notified => {}
+                        }
                     }
-                    () = job_notified => {}
-                    () = tokio::time::sleep(remaining) => break,
                 }
             }
             // Wait for any in-flight keep-warm ping to finish recording its cost before the caller
@@ -1646,7 +1683,7 @@ impl Agent {
                 guard.stop().await;
             }
             if steer_interrupted {
-                return Ok(Vec::new());
+                return Ok(("bash_done", false, Vec::new()));
             }
         }
 
@@ -1683,16 +1720,52 @@ impl Agent {
         }
 
         let completed = jobs.take_completed_unconsumed();
-        let mut notices = Vec::with_capacity(completed.len());
-        for done in completed {
-            let formatted = self.tools.format_completed_bash_job(&done)?;
-            let safe = neutralize_harness_markers(&formatted);
-            notices.push(format!(
-                "<harness_notice kind=\"bash-done\" untrusted=\"true\" job=\"{}\" exit=\"{}\" duration_s=\"{:.2}\">\n{safe}\n</harness_notice>",
-                done.job_id, done.exit_code, done.elapsed_s
-            ));
+        if !completed.is_empty() {
+            let mut notices = Vec::with_capacity(completed.len());
+            for done in completed {
+                let formatted = self.tools.format_completed_bash_job(&done)?;
+                let safe = neutralize_harness_markers(&formatted);
+                notices.push(format!(
+                    "<harness_notice kind=\"bash-done\" untrusted=\"true\" job=\"{}\" exit=\"{}\" duration_s=\"{:.2}\">\n{safe}\n</harness_notice>",
+                    done.job_id, done.exit_code, done.elapsed_s
+                ));
+            }
+            return Ok(("bash_done", true, notices));
         }
-        Ok(notices)
+
+        if allow_running_checkin && !steer_interrupted && !self.has_pending_steers().await {
+            let running = jobs.snapshot_pending_wake_jobs();
+            if !running.is_empty() {
+                let has_progress = running.iter().any(|j| !j.delta_raw.is_empty());
+                let mut notices = Vec::with_capacity(running.len());
+                for job in running {
+                    let formatted = self.tools.format_running_bash_job(&job)?;
+                    let safe = neutralize_harness_markers(&formatted);
+                    notices.push(format!(
+                        "<harness_notice kind=\"bash-running\" untrusted=\"true\" job=\"{}\" elapsed_s=\"{:.2}\">\n{safe}\n</harness_notice>",
+                        job.job_id, job.elapsed_s
+                    ));
+                }
+                return Ok(("bash_running", has_progress, notices));
+            }
+            // Close the microsecond race where a job exited between `take_completed_unconsumed`
+            // and `snapshot_pending_wake_jobs`.
+            let late_completed = jobs.take_completed_unconsumed();
+            if !late_completed.is_empty() {
+                let mut notices = Vec::with_capacity(late_completed.len());
+                for done in late_completed {
+                    let formatted = self.tools.format_completed_bash_job(&done)?;
+                    let safe = neutralize_harness_markers(&formatted);
+                    notices.push(format!(
+                        "<harness_notice kind=\"bash-done\" untrusted=\"true\" job=\"{}\" exit=\"{}\" duration_s=\"{:.2}\">\n{safe}\n</harness_notice>",
+                        done.job_id, done.exit_code, done.elapsed_s
+                    ));
+                }
+                return Ok(("bash_done", true, notices));
+            }
+        }
+
+        Ok(("bash_done", false, Vec::new()))
     }
 
     /// Compares the provider-reported cache usage with what the previous request left cached

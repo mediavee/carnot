@@ -227,14 +227,6 @@ fn resolve_anchored_line_ranges<'a>(
             .collect()
     };
 
-    for (&(s, e, _), viewed) in ranges.iter().zip(&viewed_per_hunk) {
-        if viewed.is_none() {
-            return Err(format!(
-                "Cannot apply line-range Edit L{s}-L{e} on {raw_path}: lines were not previously read in this session (or tracker was cleared after compaction). Re-read the target range with Read or use `old_string`/`new_string`."
-            ));
-        }
-    }
-
     // 3. Split current disk content identically to `apply_line_range_hunks`.
     let has_trailing_nl = content.ends_with('\n');
     let body = content
@@ -246,6 +238,27 @@ fn resolve_anchored_line_ranges<'a>(
     } else {
         body.split('\n').map(|l| l.trim_end_matches('\r')).collect()
     };
+
+    for (&(s, e, _), viewed) in ranges.iter().zip(&viewed_per_hunk) {
+        if viewed.is_none() {
+            let max_chars = super::read::MAX_RENDERED_LINE_CHARS;
+            let clamped_end = e.min(disk_lines.len());
+            if s <= clamped_end
+                && let Some(long_ln) = (s..=clamped_end).find(|&ln| {
+                    disk_lines
+                        .get(ln - 1)
+                        .is_some_and(|l| l.len() > max_chars && l.chars().count() > max_chars)
+                })
+            {
+                return Err(format!(
+                    "Cannot apply line-range Edit L{s}-L{e} on {raw_path}: line L{long_ln} exceeds {max_chars} chars and was truncated on Read; use `old_string`/`new_string` or Bash to avoid clobbering unseen text."
+                ));
+            }
+            return Err(format!(
+                "Cannot apply line-range Edit L{s}-L{e} on {raw_path}: lines were not previously read in this session (or tracker was cleared after compaction). Re-read the target range with Read or use `old_string`/`new_string`."
+            ));
+        }
+    }
     let disk_hashes: Vec<u64> = disk_lines.iter().map(|l| hash_line(l)).collect();
 
     let mut resolved: Vec<(usize, usize, &'a str)> = Vec::with_capacity(ranges.len());

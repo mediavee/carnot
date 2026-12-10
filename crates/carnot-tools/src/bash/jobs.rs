@@ -81,9 +81,88 @@ impl BoundedOutput {
         s
     }
 
+    /// Drains incremental output from a still-running job while holding back unclosed PEM
+    /// private-key blocks (and, for non-PTY pipes, unterminated trailing lines) so secret
+    /// redaction never runs on a split token or half-streamed key.
+    pub(super) fn take_running_delta(&mut self, allow_unterminated_line: bool) -> String {
+        use std::fmt::Write as _;
+        let mut drain_len = if allow_unterminated_line {
+            self.pending_bytes.len()
+        } else {
+            let Some(last_nl) = self.pending_bytes.iter().rposition(|&b| b == b'\n') else {
+                return String::new();
+            };
+            last_nl + 1
+        };
+        if drain_len > 0 {
+            let prefix: Vec<u8> = self.pending_bytes.iter().take(drain_len).copied().collect();
+            if let Some(unclosed_pem_start) = find_unclosed_pem_private_key_start(&prefix) {
+                drain_len = unclosed_pem_start;
+            }
+        }
+        let mut s = String::new();
+        if self.omitted_bytes > 0 {
+            let _ = writeln!(
+                s,
+                "[... {} older bytes omitted after 8 MiB ring cap ...]",
+                self.omitted_bytes
+            );
+            self.omitted_bytes = 0;
+        }
+        if drain_len > 0 {
+            let bytes: Vec<u8> = self.pending_bytes.drain(..drain_len).collect();
+            s.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        s
+    }
+
     pub(super) fn take_all(&mut self) -> String {
         self.take_delta()
     }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn find_pem_private_key_marker(line: &[u8], prefix: &[u8]) -> Option<usize> {
+    let mut start = 0;
+    while let Some(rel) = find_subslice(&line[start..], prefix) {
+        let pos = start + rel;
+        let tail = &line[pos + prefix.len()..];
+        if let Some(end_rel) = find_subslice(tail, b"PRIVATE KEY-----")
+            && tail[..end_rel]
+                .iter()
+                .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
+        {
+            return Some(pos);
+        }
+        start = pos + 1;
+    }
+    None
+}
+
+/// Returns the byte offset of the line starting an unclosed `-----BEGIN ...PRIVATE KEY-----`
+/// block inside `buf`, or `None` when every PEM private-key header has a matching `-----END`.
+fn find_unclosed_pem_private_key_start(buf: &[u8]) -> Option<usize> {
+    let mut open_start: Option<usize> = None;
+    let mut offset = 0usize;
+    for line in buf.split_inclusive(|&b| b == b'\n') {
+        if open_start.is_none() {
+            if let Some(begin_pos) = find_pem_private_key_marker(line, b"-----BEGIN ")
+                && find_pem_private_key_marker(&line[begin_pos..], b"-----END ").is_none()
+            {
+                open_start = Some(offset);
+            }
+        } else if find_pem_private_key_marker(line, b"-----END ").is_some() {
+            open_start = None;
+        }
+        offset += line.len();
+    }
+    open_start
 }
 
 /// Strips ANSI CSI/OSC escape sequences and carriage returns, optionally redacts secrets across
@@ -237,6 +316,17 @@ pub struct CompletedBashJob {
     pub elapsed_s: f64,
     pub delta_raw: String,
     pub combined_raw: String,
+}
+
+/// Snapshot of a still-running yielded background `Bash` job emitted on a progress check-in
+/// when `bash_wake_wait_ms` elapses before exit.
+#[derive(Debug, Clone)]
+pub struct RunningBashJob {
+    pub job_id: String,
+    pub command: String,
+    pub is_pty: bool,
+    pub elapsed_s: f64,
+    pub delta_raw: String,
 }
 
 impl std::fmt::Debug for BackgroundJob {
@@ -424,6 +514,17 @@ impl JobRegistry {
         self.notify.notify_waiters();
     }
 
+    /// True if at least one non-detached, non-consumed yielded job is either running or waiting
+    /// to deliver its completion notice (checked atomically under one lock so an exit cannot slip
+    /// between separate running and completed checks).
+    pub fn has_wakeable_jobs(&self) -> bool {
+        let map = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.values().any(|j| !j.detached && !j.is_consumed())
+    }
+
     /// True if at least one non-detached, non-consumed yielded job is still running.
     pub fn has_pending_wake_jobs(&self) -> bool {
         let map = self
@@ -502,6 +603,125 @@ impl JobRegistry {
                 }
             })
             .collect()
+    }
+
+    /// Snapshots all still-running, non-detached, unconsumed background jobs in deterministic
+    /// `job-N` order, draining any new unread output delta (while appending it to `yielded_raw`
+    /// so final completion diagnostics remain complete).
+    pub fn snapshot_pending_wake_jobs(&self) -> Vec<RunningBashJob> {
+        let mut active: Vec<(String, Arc<BackgroundJob>)> = {
+            let map = self
+                .jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.iter()
+                .filter_map(|(id, j)| {
+                    if !j.detached && !j.is_consumed() && j.exit_rx.borrow().is_none() {
+                        Some((id.clone(), Arc::clone(j)))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        active.sort_by_key(|(id, _)| {
+            id.strip_prefix("job-")
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(u64::MAX)
+        });
+        active
+            .into_iter()
+            .filter_map(|(job_id, job)| {
+                if job.exit_rx.borrow().is_some() || job.is_consumed() {
+                    return None;
+                }
+                let delta_raw = {
+                    let mut out_guard = job
+                        .output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let delta = out_guard.take_running_delta(job.is_pty);
+                    job.append_yielded_raw(&delta);
+                    delta
+                };
+                Some(RunningBashJob {
+                    job_id,
+                    command: job.command.clone(),
+                    is_pty: job.is_pty,
+                    elapsed_s: job.started.elapsed().as_secs_f64(),
+                    delta_raw,
+                })
+            })
+            .collect()
+    }
+
+    /// Compact summary of all still-running background `Bash` jobs (yielded and detached) for
+    /// compaction's ground-truth workspace footer. Returns `None` when no jobs are live.
+    pub fn active_jobs_summary(&self) -> Option<String> {
+        let mut running: Vec<(String, bool, bool, bool, u64, String)> = {
+            let map = self
+                .jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.iter()
+                .filter_map(|(id, j)| {
+                    if !j.is_consumed() && j.exit_rx.borrow().is_none() {
+                        Some((
+                            id.clone(),
+                            j.detached,
+                            j.is_pty,
+                            j.redact_secrets,
+                            j.started.elapsed().as_secs(),
+                            j.command.clone(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if running.is_empty() {
+            return None;
+        }
+        running.sort_by_key(|(id, ..)| {
+            id.strip_prefix("job-")
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(u64::MAX)
+        });
+        let total = running.len();
+        let parts: Vec<String> = running
+            .into_iter()
+            .take(8)
+            .map(|(id, detached, is_pty, redact, secs, cmd)| {
+                let kind = match (detached, is_pty) {
+                    (true, true) => "detached-pty",
+                    (true, false) => "detached",
+                    (false, true) => "pty",
+                    (false, false) => "running",
+                };
+                // Redact BEFORE clipping so a secret crossing column 120 never leaks its prefix.
+                let safe_cmd = if redact {
+                    carnot_cas::redact_secrets_cow(&cmd)
+                } else {
+                    std::borrow::Cow::Borrowed(cmd.as_str())
+                };
+                let one_line: String = safe_cmd
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .take(120)
+                    .collect();
+                format!("{id} ({kind}, {secs}s): `{one_line}`")
+            })
+            .collect();
+        let more = if total > 8 {
+            format!(" (+{} more)", total - 8)
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "Active background Bash jobs: {}{more}",
+            parts.join("; ")
+        ))
     }
 
     pub(super) fn insert(&self, job: Arc<BackgroundJob>) -> String {
@@ -626,4 +846,36 @@ pub(super) async fn kill_process_group(child: &mut tokio::process::Child) {
     }
     let _ = child.kill().await;
     let _ = child.wait().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_delta_holds_unterminated_tokens_and_unclosed_pem_blocks() {
+        let mut out = BoundedOutput::default();
+        // Split API token without newline stays buffered until line completes.
+        out.push_bytes(b"ok line\nsk-ant-api03-partial");
+        assert_eq!(out.take_running_delta(false), "ok line\n");
+        assert_eq!(out.take_running_delta(false), "");
+        out.push_bytes(b"1234567890abcdefghij\n");
+        let done_tok = out.take_running_delta(false);
+        assert_eq!(done_tok, "sk-ant-api03-partial1234567890abcdefghij\n");
+        assert_eq!(
+            carnot_cas::redact_secrets(&done_tok),
+            "[REDACTED:ANTHROPIC_KEY]\n"
+        );
+
+        // Multi-line PEM private key stays buffered from `-----BEGIN` until `-----END` (pipe & PTY).
+        out.push_bytes(b"before pem\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpart1\n");
+        assert_eq!(out.take_running_delta(false), "before pem\n");
+        assert_eq!(out.take_running_delta(true), "");
+        out.push_bytes(b"MIIEpart2\n-----END RSA PRIVATE KEY-----\nafter pem\n");
+        let done_pem = out.take_running_delta(false);
+        assert_eq!(
+            carnot_cas::redact_secrets(&done_pem),
+            "[REDACTED:PRIVATE_KEY]\nafter pem\n"
+        );
+    }
 }
