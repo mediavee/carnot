@@ -3,8 +3,11 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Metadata for an immutable text blob stored under `.carnot/h/<blake3>.log`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,8 +144,9 @@ impl CasStore {
             });
         }
 
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = loc.root.join(format!(
-            ".{hash}.{}.{}.tmp",
+            ".{hash}.{}.{}.{seq}.tmp",
             std::process::id(),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)

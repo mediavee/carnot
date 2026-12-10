@@ -841,7 +841,7 @@ fn build_linux_bwrap_command(
 ///   - Only safe object/ref/worktree subdirs are returned — never `cd/config` or `cd/hooks`.
 fn resolve_verified_linked_git_dirs(canonical_ws: &Path) -> Vec<PathBuf> {
     let dot_git = canonical_ws.join(".git");
-    if !dot_git.is_file() {
+    if !std::fs::symlink_metadata(&dot_git).is_ok_and(|m| m.file_type().is_file()) {
         return Vec::new();
     }
     // Read the `gitdir:` pointer and `commondir` directly (what `git rev-parse --git-dir
@@ -943,9 +943,41 @@ fn is_valid_head_file(head: &Path) -> bool {
         return false;
     };
     if let Some(target) = line.strip_prefix("ref: ") {
-        return target.starts_with("refs/") && !target.contains("..");
+        return is_valid_git_refname(target);
     }
     matches!(line.len(), 40 | 64) && line.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validates a `refs/...` name against `git check-ref-format` rules so malformed or traversal
+/// ref targets in `HEAD` are rejected identically to Git.
+fn is_valid_git_refname(target: &str) -> bool {
+    let Some(rest) = target.strip_prefix("refs/") else {
+        return false;
+    };
+    if rest.is_empty()
+        || target.ends_with('/')
+        || target.ends_with('.')
+        || target.contains("..")
+        || target.contains("@{")
+    {
+        return false;
+    }
+    for component in rest.split('/') {
+        if component.is_empty()
+            || component.starts_with('.')
+            || Path::new(component)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+            || component.bytes().any(|b| {
+                b <= 0x20
+                    || b == 0x7f
+                    || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+            })
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Detects likely OS sandbox denial in stderr/stdout and returns a concise guidance note.
@@ -1690,5 +1722,32 @@ mod tests {
             None
         );
         assert_eq!(parse_loopback_proxy_port("http://127.0.0.1"), None);
+    }
+
+    #[test]
+    fn valid_git_refname_matches_check_ref_format_rules() {
+        assert!(is_valid_git_refname("refs/heads/main"));
+        assert!(is_valid_git_refname("refs/heads/feat/perf-2"));
+        for bad in [
+            "HEAD",
+            "refs/",
+            "refs/heads/main/",
+            "refs/heads/main.",
+            "refs/heads/.hidden",
+            "refs/heads/a..b",
+            "refs/heads/a@{b}",
+            "refs/heads/a.lock",
+            "refs/heads/a//b",
+            "refs/heads/a b",
+            "refs/heads/a~1",
+            "refs/heads/a^2",
+            "refs/heads/a:b",
+            "refs/heads/a?b",
+            "refs/heads/a*b",
+            "refs/heads/a[b",
+            "refs/heads/a\\b",
+        ] {
+            assert!(!is_valid_git_refname(bad), "should reject {bad:?}");
+        }
     }
 }

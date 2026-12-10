@@ -438,9 +438,10 @@ impl Agent {
                 );
                 let mut prev_guard = self.last_prefix_state.lock().await;
                 let mut detected_break: Option<(String, String, String)> = None;
+                let mut updated_in_place = false;
                 let mut next_hasher: Option<(blake3::Hasher, Vec<Weak<Message>>)> = None;
                 cache_baseline = None;
-                if let Some(ref prev) = *prev_guard
+                if let Some(ref mut prev) = *prev_guard
                     && prev.provider == prov_name
                     && prev.model == req.model
                 {
@@ -471,13 +472,26 @@ impl Agent {
                         &prev.msg_refs,
                         &persisted_slice[..prev.msg_count],
                     ) {
-                        // O(1) amortized: every earlier `Arc<Message>` is identical by pointer, so
-                        // clone the BLAKE3 hasher and feed only the newly appended tail.
-                        let mut h = prev.msg_hasher.clone();
-                        update_messages_prefix_hasher(&mut h, &persisted_slice[prev.msg_count..]);
-                        let mut refs = prev.msg_refs.clone();
-                        refs.extend(persisted_slice[prev.msg_count..].iter().map(Arc::downgrade));
-                        next_hasher = Some((h, refs));
+                        // Zero JSON re-serialization of unchanged history: extend the existing
+                        // BLAKE3 hasher and `Weak<Message>` vector in place for newly appended turns.
+                        if prev.wrote_cache {
+                            cache_baseline = Some((
+                                prev.cached_prefix_tokens,
+                                prev.request_start_ms,
+                                prev.rolling_ttl_ms,
+                            ));
+                        }
+                        let tail = &persisted_slice[prev.msg_count..];
+                        update_messages_prefix_hasher(&mut prev.msg_hasher, tail);
+                        prev.msg_refs.extend(tail.iter().map(Arc::downgrade));
+                        prev.msg_count = persisted_slice.len();
+                        prev.msg_prefix_hash = prev.msg_hasher.finalize().to_hex().to_string();
+                        prev.cached_prefix_tokens = 0;
+                        prev.wrote_cache = false;
+                        prev.request_start_ms = request_start_ms;
+                        prev.rolling_ttl_ms =
+                            active_provider.rolling_cache_ttl_ms(&req.model, req.cache_ttl);
+                        updated_in_place = true;
                     } else {
                         let mut reused = blake3::Hasher::new();
                         update_messages_prefix_hasher(
@@ -502,7 +516,7 @@ impl Agent {
                         let refs = persisted_slice.iter().map(Arc::downgrade).collect();
                         next_hasher = Some((reused, refs));
                     }
-                    if detected_break.is_none() && prev.wrote_cache {
+                    if !updated_in_place && detected_break.is_none() && prev.wrote_cache {
                         cache_baseline = Some((
                             prev.cached_prefix_tokens,
                             prev.request_start_ms,
@@ -533,27 +547,30 @@ impl Agent {
                         actual_hash,
                     });
                 }
-                let (msg_hasher, msg_refs) = next_hasher.unwrap_or_else(|| {
-                    let mut h = blake3::Hasher::new();
-                    update_messages_prefix_hasher(&mut h, persisted_slice);
-                    let refs = persisted_slice.iter().map(Arc::downgrade).collect();
-                    (h, refs)
-                });
-                let msg_prefix_hash = msg_hasher.finalize().to_hex().to_string();
-                *prev_guard = Some(PrefixFingerprint {
-                    provider: prov_name,
-                    model: req.model.clone(),
-                    static_hash,
-                    msg_count: persisted_slice.len(),
-                    msg_prefix_hash,
-                    msg_hasher,
-                    msg_refs,
-                    cached_params,
-                    cached_prefix_tokens: 0,
-                    wrote_cache: false,
-                    request_start_ms,
-                    rolling_ttl_ms: active_provider.rolling_cache_ttl_ms(&req.model, req.cache_ttl),
-                });
+                if !updated_in_place {
+                    let (msg_hasher, msg_refs) = next_hasher.unwrap_or_else(|| {
+                        let mut h = blake3::Hasher::new();
+                        update_messages_prefix_hasher(&mut h, persisted_slice);
+                        let refs = persisted_slice.iter().map(Arc::downgrade).collect();
+                        (h, refs)
+                    });
+                    let msg_prefix_hash = msg_hasher.finalize().to_hex().to_string();
+                    *prev_guard = Some(PrefixFingerprint {
+                        provider: prov_name,
+                        model: req.model.clone(),
+                        static_hash,
+                        msg_count: persisted_slice.len(),
+                        msg_prefix_hash,
+                        msg_hasher,
+                        msg_refs,
+                        cached_params,
+                        cached_prefix_tokens: 0,
+                        wrote_cache: false,
+                        request_start_ms,
+                        rolling_ttl_ms: active_provider
+                            .rolling_cache_ttl_ms(&req.model, req.cache_ttl),
+                    });
+                }
             }
 
             let expected_uncached_tokens: u64 = req

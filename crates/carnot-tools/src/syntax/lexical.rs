@@ -161,11 +161,10 @@ enum PyFrame {
         quote: u8,
         triple: bool,
         fmt: bool,
+        raw: bool,
     },
     /// Replacement field `{...}`, with its bracket depth.
-    Expr {
-        depth: usize,
-    },
+    Expr { depth: usize },
     /// Format spec after `:` in a replacement field (may hold nested fields).
     Spec,
 }
@@ -217,7 +216,7 @@ impl Lexer<'_> {
     }
 
     /// Identifier ending right before `i` (whitespace skipped), from the masked output.
-    fn word_before(&self, i: usize) -> &[u8] {
+    fn keyword_before(&self, i: usize) -> &[u8] {
         let mut j = i;
         while j > 0 && matches!(self.out[j - 1], b' ' | b'\t' | b'\r' | b'\n') {
             j -= 1;
@@ -225,6 +224,13 @@ impl Lexer<'_> {
         let mut k = j;
         while k > 0 && is_ident(self.out[k - 1]) {
             k -= 1;
+        }
+        let mut pre = k;
+        while pre > 0 && matches!(self.out[pre - 1], b' ' | b'\t' | b'\r' | b'\n') {
+            pre -= 1;
+        }
+        if pre > 0 && self.out[pre - 1] == b'.' {
+            return b"";
         }
         &self.out[k..j]
     }
@@ -367,27 +373,35 @@ impl Lexer<'_> {
         }
     }
 
-    /// Whether the Python string whose quote is at `quote` has an `f`/`t` prefix.
-    fn python_prefix_is_fmt(&self, quote: usize) -> bool {
+    /// Returns `(is_fmt, is_raw)` for the Python string prefix immediately before `quote`.
+    fn python_prefix_flags(&self, quote: usize) -> (bool, bool) {
         let mut k = quote;
         while k > 0 && self.b[k - 1].is_ascii_alphabetic() {
             k -= 1;
         }
         let prefix = &self.b[k..quote];
-        prefix.len() <= 2
+        let valid = prefix.len() <= 2
             && !(k > 0 && is_ident(self.b[k - 1]))
-            && prefix.iter().all(|c| b"rRbBuUfFtT".contains(c))
-            && prefix.iter().any(|c| b"fFtT".contains(c))
+            && prefix.iter().all(|c| b"rRbBuUfFtT".contains(c));
+        if !valid {
+            return (false, false);
+        }
+        (
+            prefix.iter().any(|c| b"fFtT".contains(c)),
+            prefix.iter().any(|c| b"rR".contains(c)),
+        )
     }
 
     /// Pushes the string opened at `quote`; returns the offset after its opening quotes.
     fn python_open(&self, frames: &mut Vec<PyFrame>, quote: usize) -> usize {
         let q = self.b[quote];
         let triple = self.at(quote + 1) == q && self.at(quote + 2) == q;
+        let (fmt, raw) = self.python_prefix_flags(quote);
         frames.push(PyFrame::Str {
             quote: q,
             triple,
-            fmt: self.python_prefix_is_fmt(quote),
+            fmt,
+            raw,
         });
         quote + if triple { 3 } else { 1 }
     }
@@ -403,9 +417,26 @@ impl Lexer<'_> {
             let c = self.b[j];
             let Some(&top) = frames.last() else { break };
             match top {
-                PyFrame::Str { quote, triple, fmt } => {
+                PyFrame::Str {
+                    quote,
+                    triple,
+                    fmt,
+                    raw,
+                } => {
                     if c == b'\\' {
-                        j += self.escape_len(j);
+                        // In Python f-strings `\` never escapes `{`/`}`, and in raw strings it
+                        // only escapes a following quote or backslash.
+                        if fmt && matches!(self.at(j + 1), b'{' | b'}') {
+                            j += 1;
+                        } else if raw {
+                            j += if self.at(j + 1) == quote || self.at(j + 1) == b'\\' {
+                                2
+                            } else {
+                                1
+                            };
+                        } else {
+                            j += self.escape_len(j);
+                        }
                     } else if c == quote
                         && (!triple || (self.at(j + 1) == quote && self.at(j + 2) == quote))
                     {
@@ -527,7 +558,7 @@ impl Lexer<'_> {
             }
             b'`' => self.js_template(i),
             b'(' => {
-                let kw = matches!(self.word_before(i), b"if" | b"while" | b"for" | b"with");
+                let kw = matches!(self.keyword_before(i), b"if" | b"while" | b"for" | b"with");
                 self.paren_kw.push(kw);
                 i + 1
             }
@@ -555,7 +586,7 @@ impl Lexer<'_> {
         }
         if is_ident(prev) {
             return matches!(
-                self.word_before(i),
+                self.keyword_before(i),
                 b"return"
                     | b"typeof"
                     | b"case"
@@ -1777,6 +1808,26 @@ func New() *Server { return &Server{} }\n\ntype ID int\n";
         let n = 100_000;
         let src = format!("{}\n{}\n", "(".repeat(n), "]".repeat(n));
         assert_eq!(errors("a.rs", &src), vec![1, 2]);
+    }
+
+    #[test]
+    fn js_member_if_division_and_python_raw_fstring_backslash_brace() {
+        assert_eq!(
+            errors("a.js", "const x = obj.if(4) / (2 / 4);\n"),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            errors("a.js", "const y = obj.return / 2;\n"),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            errors("a.py", "s = rf\"\\{d[\"(\"]}\"\n"),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            errors("a.py", "s = f\"\\{d[\"(\"]}\"\n"),
+            Vec::<usize>::new()
+        );
     }
 
     #[test]

@@ -18,6 +18,8 @@ const MAX_INSTRUCTIONS_BYTES: usize = 8 * 1024;
 const OVERVIEW_MAX_FILES: usize = 60;
 const OVERVIEW_MAX_PER_TOP_DIR: usize = 100;
 const OVERVIEW_MAX_VISITED: usize = 600;
+const OVERVIEW_MAX_DIRS: usize = 256;
+const OVERVIEW_MAX_ROOT_ENTRIES: usize = 2_000;
 const OVERVIEW_SKIP_DIRS: &[&str] = &[
     ".git",
     ".carnot",
@@ -298,7 +300,12 @@ fn build_project_overview(root: &Path) -> (Option<String>, bool) {
     let mut root_files: Vec<String> = Vec::new();
     let mut top_dirs: Vec<(String, PathBuf)> = Vec::new();
     let mut has_py_file = false;
-    for entry in rd.flatten() {
+    let mut root_truncated = false;
+    for (idx, entry) in rd.flatten().enumerate() {
+        if idx >= OVERVIEW_MAX_ROOT_ENTRIES {
+            root_truncated = true;
+            break;
+        }
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_symlink() {
             continue;
@@ -325,14 +332,15 @@ fn build_project_overview(root: &Path) -> (Option<String>, bool) {
         top_counts.insert(rf.clone(), (1, false));
     }
     let mut total_visited = root_files.len();
-    let mut detailed = files.len() <= OVERVIEW_MAX_FILES;
+    let mut dirs_visited = 0usize;
+    let mut detailed = !root_truncated && files.len() <= OVERVIEW_MAX_FILES;
 
     for (top_name, top_path) in &top_dirs {
         let mut dir_count = 0usize;
         let mut dir_truncated = false;
         let per_dir_cap =
             OVERVIEW_MAX_PER_TOP_DIR.min(OVERVIEW_MAX_VISITED.saturating_sub(total_visited));
-        if per_dir_cap == 0 {
+        if per_dir_cap == 0 || dirs_visited >= OVERVIEW_MAX_DIRS {
             top_counts.insert(format!("{top_name}/"), (0, true));
             detailed = false;
             continue;
@@ -341,6 +349,7 @@ fn build_project_overview(root: &Path) -> (Option<String>, bool) {
             root,
             top_path,
             per_dir_cap,
+            &mut dirs_visited,
             &mut dir_count,
             &mut dir_truncated,
             &mut has_py_file,
@@ -397,24 +406,21 @@ fn walk_top_dir(
     root: &Path,
     dir: &Path,
     cap: usize,
+    dirs_visited: &mut usize,
     count: &mut usize,
     truncated: &mut bool,
     has_py_file: &mut bool,
     detailed: &mut bool,
     files: &mut Vec<String>,
 ) {
-    if *count >= cap {
+    if *dirs_visited >= OVERVIEW_MAX_DIRS {
         *truncated = true;
         *detailed = false;
         return;
     }
+    *dirs_visited += 1;
     let Ok(rd) = fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
-        if *count >= cap {
-            *truncated = true;
-            *detailed = false;
-            break;
-        }
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_symlink() {
             continue;
@@ -426,17 +432,31 @@ fn walk_top_dir(
             if OVERVIEW_SKIP_DIRS.contains(&name_str.as_ref()) {
                 continue;
             }
+            if *count >= cap || *dirs_visited >= OVERVIEW_MAX_DIRS {
+                *truncated = true;
+                *detailed = false;
+                break;
+            }
             walk_top_dir(
                 root,
                 &path,
                 cap,
+                dirs_visited,
                 count,
                 truncated,
                 has_py_file,
                 detailed,
                 files,
             );
+            if *truncated {
+                break;
+            }
         } else if ft.is_file() {
+            if *count >= cap {
+                *truncated = true;
+                *detailed = false;
+                break;
+            }
             *count += 1;
             if !*has_py_file && path.extension().and_then(|e| e.to_str()) == Some("py") {
                 *has_py_file = true;
@@ -738,6 +758,18 @@ mod tests {
         assert!(overview.contains("README.md"), "{overview}");
         assert!(overview.contains("big/ (100+ files)"), "{overview}");
         assert!(overview.contains("small/ (1 files)"), "{overview}");
+
+        // Exactly 100 files (plus a skipped `target/` dir) must NOT display `+`.
+        let exact = std::env::temp_dir().join(format!("carnot-exact100-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(exact.join("pkg/target")).expect("mkdir");
+        for i in 0..100 {
+            fs::write(exact.join(format!("pkg/f{i}.rs")), "").expect("write");
+        }
+        let (ov_exact, _) = build_project_overview(&exact);
+        let ov_exact = ov_exact.expect("exact overview");
+        assert!(ov_exact.contains("pkg/ (100 files)"), "{ov_exact}");
+
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&exact);
     }
 }
