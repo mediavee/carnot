@@ -26,7 +26,11 @@ from typing import ClassVar, Literal
 
 from pydantic import Field
 
-from harbor.agents.agent_auth_resolution import ModelConnectionSpec, ProviderAccess
+from harbor.agents.agent_auth_resolution import (
+    ModelConnectionSpec,
+    ProviderAccess,
+    ResolvedModelConnection,
+)
 from harbor.agents.base import BaseAgent
 from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.options import AgentOptions
@@ -148,31 +152,68 @@ class CarnotHarborAgent(BaseAgent):
                 "XAI_API_KEY",
                 "GEMINI_API_KEY",
             ],
-            base_url_candidate_names=[
-                "ANTHROPIC_BASE_URL",
-                "OPENAI_BASE_URL",
-                "GOOGLE_GEMINI_BASE_URL",
-                "GEMINI_BASE_URL",
-            ],
+            base_url_candidate_names=[],
         ),
-        api_key_destination_names={"default": "ANTHROPIC_API_KEY"},
+        api_key_destination_names={
+            "anthropic": "ANTHROPIC_API_KEY",
+            "openai": "OPENAI_API_KEY",
+            "gemini": "GEMINI_API_KEY",
+            "default": "ANTHROPIC_API_KEY",
+        },
         base_url_destination_names={
-            "default": "ANTHROPIC_BASE_URL",
+            "anthropic": "ANTHROPIC_BASE_URL",
             "openai": "OPENAI_BASE_URL",
             "gemini": "GOOGLE_GEMINI_BASE_URL",
-            "google": "GOOGLE_GEMINI_BASE_URL",
+            "default": "ANTHROPIC_BASE_URL",
         },
         supported_api_formats=[
             ModelApiFormat.ANTHROPIC_MESSAGES,
             ModelApiFormat.OPENAI_CHAT_COMPLETIONS,
             ModelApiFormat.OPENAI_RESPONSES,
+            ModelApiFormat.GOOGLE_GENERATE_CONTENT,
         ],
         default_api_format_by_provider={
             "anthropic": ModelApiFormat.ANTHROPIC_MESSAGES,
             "openai": ModelApiFormat.OPENAI_RESPONSES,
+            "gemini": ModelApiFormat.GOOGLE_GENERATE_CONTENT,
             "default": ModelApiFormat.ANTHROPIC_MESSAGES,
         },
     )
+
+    @classmethod
+    def resolve_model_connection_for_execution(
+        cls,
+        model_name: str | None,
+        resolve_env,
+        *,
+        spec: ModelConnectionSpec | None = None,
+        **kwargs,
+    ) -> ResolvedModelConnection:
+        raw = (model_name or "").strip()
+        prov = raw.split("/", 1)[0].strip().lower() if "/" in raw else "anthropic"
+        if prov in ("gemini", "google", "google-gemini"):
+            # Share exact Gemini URL/key candidate order between Harbor preflight and runtime so
+            # OPENAI_BASE_URL / ANTHROPIC_BASE_URL never hijack Gemini and GEMINI_BASE_URL is honored.
+            base_spec = spec or cls.MODEL_CONNECTION
+            assert base_spec is not None
+            gemini_spec = ModelConnectionSpec(
+                default_provider="gemini",
+                agent_provider_access=ProviderAccess(
+                    api_key_candidate_names=["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+                    base_url_candidate_names=["GOOGLE_GEMINI_BASE_URL", "GEMINI_BASE_URL"],
+                ),
+                api_key_destination_names=base_spec.api_key_destination_names,
+                base_url_destination_names=base_spec.base_url_destination_names,
+                supported_api_formats=base_spec.supported_api_formats,
+                default_api_format_by_provider=base_spec.default_api_format_by_provider,
+            )
+            normalized_model = f"gemini/{raw.split('/', 1)[1]}" if "/" in raw else model_name
+            return super().resolve_model_connection_for_execution(
+                normalized_model, resolve_env, spec=gemini_spec, **kwargs
+            )
+        return super().resolve_model_connection_for_execution(
+            model_name, resolve_env, spec=spec, **kwargs
+        )
 
     @staticmethod
     def name() -> str:
@@ -232,21 +273,24 @@ class CarnotHarborAgent(BaseAgent):
             val = self._get_env(key)
             if val is not None and val != "":
                 env[key] = val
-        # Resolve Gemini base URL through Harbor's highest-precedence lookup so a trial-level
-        # GEMINI_BASE_URL overrides an ambient host GOOGLE_GEMINI_BASE_URL deterministically.
-        gemini_base = self._get_env("GOOGLE_GEMINI_BASE_URL", "GEMINI_BASE_URL")
-        if gemini_base:
-            env["GOOGLE_GEMINI_BASE_URL"] = gemini_base
-        # Respect explicit --base-url override if supplied to Harbor
-        if self._base_url:
-            provider, _ = self._resolve_provider_and_model()
+        # Apply the exact connection resolved by Harbor preflight (`model_connection`) so preflight
+        # and runtime always select the identical provider URL and credential.
+        conn = self.model_connection
+        resolved_url = conn.user_supplied_base_url or conn.resolved_base_url
+        provider, _ = self._resolve_provider_and_model()
+        if resolved_url:
             if provider == "anthropic":
-                env["ANTHROPIC_BASE_URL"] = self._base_url
+                env["ANTHROPIC_BASE_URL"] = resolved_url
             elif provider in ("gemini", "google", "google-gemini"):
-                env["GOOGLE_GEMINI_BASE_URL"] = self._base_url
+                env["GOOGLE_GEMINI_BASE_URL"] = resolved_url
                 env.pop("GEMINI_BASE_URL", None)
             else:
-                env["OPENAI_BASE_URL"] = self._base_url
+                env["OPENAI_BASE_URL"] = resolved_url
+        elif provider in ("gemini", "google", "google-gemini"):
+            gemini_base = self._get_env("GOOGLE_GEMINI_BASE_URL", "GEMINI_BASE_URL")
+            if gemini_base:
+                env["GOOGLE_GEMINI_BASE_URL"] = gemini_base
+                env.pop("GEMINI_BASE_URL", None)
         return env
 
     async def run(

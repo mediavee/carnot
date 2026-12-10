@@ -668,7 +668,9 @@ fn is_route_prefix_match(model: &str, prefix: &str) -> bool {
     )
 }
 
-fn normalized_url_origin(raw: &str) -> Option<(String, String, Option<u16>)> {
+type UrlOrigin = (String, String, Option<u16>);
+
+fn normalized_url_origin(raw: &str) -> Option<UrlOrigin> {
     let url = reqwest::Url::parse(raw.trim()).ok()?;
     let host = url.host_str()?.to_ascii_lowercase();
     Some((
@@ -678,42 +680,41 @@ fn normalized_url_origin(raw: &str) -> Option<(String, String, Option<u16>)> {
     ))
 }
 
-fn urls_share_origin(a: &str, b: &str) -> bool {
-    let a = a.trim().trim_end_matches('/');
-    let b = b.trim().trim_end_matches('/');
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    match (normalized_url_origin(a), normalized_url_origin(b)) {
-        (Some(oa), Some(ob)) => oa == ob,
-        _ => a.eq_ignore_ascii_case(b),
-    }
+fn embedded_upstream_origins() -> &'static [UrlOrigin] {
+    static ORIGINS: std::sync::OnceLock<Vec<UrlOrigin>> = std::sync::OnceLock::new();
+    ORIGINS.get_or_init(|| {
+        let Ok(embedded) = ProviderCatalog::embedded_arc() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in embedded.providers.values() {
+            let candidates = std::iter::once(entry.base_url.as_str())
+                .chain(entry.fallback_base_urls.iter().map(String::as_str))
+                .chain(
+                    entry
+                        .model_routes
+                        .iter()
+                        .filter_map(|r| r.base_url.as_deref()),
+                );
+            for url in candidates {
+                if let Some(origin) = normalized_url_origin(url)
+                    && !out.contains(&origin)
+                {
+                    out.push(origin);
+                }
+            }
+        }
+        out
+    })
 }
 
-/// True when `target_url` targets one of the embedded catalog's canonical upstream origins for
-/// `provider_id` (main `base_url`, `fallback_base_urls`, or any embedded `model_routes[].base_url`).
-fn is_canonical_upstream_url(provider_id: &str, target_url: &str) -> bool {
-    let Ok(embedded) = ProviderCatalog::embedded_arc() else {
+/// True when `target_url` targets any canonical upstream origin declared in the embedded catalog
+/// (independent of custom overlay provider IDs).
+fn is_canonical_upstream_url(target_url: &str) -> bool {
+    let Some(target) = normalized_url_origin(target_url) else {
         return false;
     };
-    let Some((_, entry)) = embedded.find_provider(provider_id) else {
-        return false;
-    };
-    if urls_share_origin(&entry.base_url, target_url) {
-        return true;
-    }
-    if entry
-        .fallback_base_urls
-        .iter()
-        .any(|u| urls_share_origin(u, target_url))
-    {
-        return true;
-    }
-    entry
-        .model_routes
-        .iter()
-        .filter_map(|r| r.base_url.as_deref())
-        .any(|u| urls_share_origin(u, target_url))
+    embedded_upstream_origins().contains(&target)
 }
 
 impl ResolvedProviderSpec {
@@ -810,8 +811,7 @@ impl ResolvedProviderSpec {
             None => routed,
         };
         if merged.gateway_session_id_header.is_some()
-            && (target_url.trim().is_empty()
-                || is_canonical_upstream_url(&self.provider_id, target_url))
+            && (target_url.trim().is_empty() || is_canonical_upstream_url(target_url))
         {
             merged.gateway_session_id_header = None;
         }
@@ -1735,6 +1735,35 @@ mod tests {
             .clone();
         assert_eq!(
             gemini_proxy
+                .effective_compat_for_url(
+                    "gemini-4-carbon",
+                    &format!("{official_gemini}/models/gemini-4-carbon:streamGenerateContent")
+                )
+                .gateway_session_id_header,
+            None
+        );
+
+        // Regression 4: even a custom overlay provider ID (not in embedded catalog) strips
+        // gateway affinity when falling back to an embedded official upstream origin.
+        let mut custom_overlay_spec = ResolvedProviderSpec::direct(
+            "my-custom-gemini",
+            "google-generative",
+            "https://gateway.example.internal",
+            ResolvedAuth::None,
+        );
+        custom_overlay_spec.compat.gateway_session_id_header = Some("x-session-affinity".into());
+        assert_eq!(
+            custom_overlay_spec
+                .effective_compat_for_url(
+                    "gemini-4-carbon",
+                    "https://gateway.example.internal/v1beta/models/gemini-4-carbon:streamGenerateContent"
+                )
+                .gateway_session_id_header
+                .as_deref(),
+            Some("x-session-affinity")
+        );
+        assert_eq!(
+            custom_overlay_spec
                 .effective_compat_for_url(
                     "gemini-4-carbon",
                     &format!("{official_gemini}/models/gemini-4-carbon:streamGenerateContent")

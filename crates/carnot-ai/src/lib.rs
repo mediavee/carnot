@@ -42,6 +42,35 @@ pub fn build_http_client() -> reqwest::Client {
     build_http_client_for_url("https://")
 }
 
+fn url_origin(url: &reqwest::Url) -> Option<(String, String, Option<u16>)> {
+    Some((
+        url.scheme().to_ascii_lowercase(),
+        url.host_str()?.to_ascii_lowercase(),
+        url.port_or_known_default(),
+    ))
+}
+
+/// Allows same-origin redirects (up to 10 hops) while refusing cross-origin redirects so custom
+/// credentials (`x-api-key`, `x-goog-api-key`) and gateway-only headers (`x-session-affinity`)
+/// can never be forwarded to a different origin via `307`/`308`.
+fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let same_origin = attempt
+            .previous()
+            .first()
+            .and_then(url_origin)
+            .is_some_and(|orig| url_origin(attempt.url()).as_ref() == Some(&orig));
+        if same_origin {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
 /// URL-aware HTTP client builder: avoids OS root-store / macOS Keychain initialization on
 /// plaintext `http://` endpoints (local proxies, Ollama, vLLM, tests), while preserving full
 /// OS-store + `webpki-root-certs` fallback for all `https://` endpoints.
@@ -55,6 +84,7 @@ pub fn build_http_client_for_url(base_url: &str) -> reqwest::Client {
             .connect_timeout(std::time::Duration::from_secs(15))
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .tcp_keepalive(std::time::Duration::from_secs(30))
+            .redirect(same_origin_redirect_policy())
     };
     if base_url.trim_start().starts_with("http://")
         && let Ok(client) = base().tls_certs_only(Vec::new()).build()
@@ -273,4 +303,66 @@ pub(crate) async fn send_authorized_json_post(
         return Ok(resp);
     }
     unreachable!("loop always returns on attempt 1")
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[tokio::test]
+    async fn cross_origin_redirect_is_stopped_without_forwarding_custom_headers() {
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind target");
+        let target_addr = target_listener.local_addr().expect("addr");
+        let target_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_flag = Arc::clone(&target_hit);
+        let target_srv = tokio::spawn(async move {
+            if let Ok(Ok((mut sock, _))) = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                target_listener.accept(),
+            )
+            .await
+            {
+                hit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind gw");
+        let gw_addr = gw_listener.local_addr().expect("addr");
+        let gw_srv = tokio::spawn(async move {
+            let (mut sock, _) = gw_listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/v1/messages\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+        });
+
+        let client = build_http_client_for_url(&format!("http://{gw_addr}"));
+        let resp = client
+            .post(format!("http://{gw_addr}/v1/messages"))
+            .header("x-session-affinity", "carnot-secret-affinity")
+            .body("{}")
+            .send()
+            .await
+            .expect("send");
+
+        assert_eq!(resp.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        gw_srv.await.expect("gw");
+        target_srv.await.expect("target");
+        assert!(
+            !target_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "cross-origin 307 redirect must never forward custom headers to another origin"
+        );
+    }
 }
