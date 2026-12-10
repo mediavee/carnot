@@ -1505,9 +1505,62 @@ async fn reactive_bash_wakeup_emits_progress_checkin_before_completion() {
 }
 
 #[tokio::test]
+async fn reactive_bash_wakeup_reserves_final_turn_for_completion() {
+    let (dir, mut cfg) = workspace("bash-wake-final-turn");
+    cfg.bash_yield_ms = 40;
+    cfg.bash_wake_wait_ms = 60;
+    cfg.bash_wake_batch_ms = 20;
+    cfg.max_turns = 3;
+
+    let (faux, agent) = faux_agent(
+        cfg,
+        vec![
+            ScriptedTurn::tool_calls(vec![(
+                "b1",
+                "Bash",
+                json!({"command": "sleep 0.25 && echo final_turn_done"}),
+            )]),
+            ScriptedTurn::text("waiting for final result"),
+            ScriptedTurn::text("processed completion on final turn"),
+        ],
+    );
+    let out = agent.prompt("wait for slow job").await.expect("run");
+    assert_eq!(out.final_text, "processed completion on final turn");
+    assert!(out.halted_reason.is_none(), "{:?}", out.halted_reason);
+    let reqs = faux.recorded_requests();
+    assert_eq!(
+        reqs.len(),
+        3,
+        "must not burn the final turn on bash-running before completion"
+    );
+    let final_user_texts: Vec<String> = reqs[2]
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| m.text_concat())
+        .collect();
+    assert!(
+        !final_user_texts
+            .iter()
+            .any(|t| t.contains("kind=\"bash-running\"")),
+        "must not emit bash-running when only 1 turn remains: {final_user_texts:?}"
+    );
+    assert!(
+        final_user_texts
+            .iter()
+            .any(|t| t.contains("kind=\"bash-done\"") && t.contains("final_turn_done")),
+        "final turn must receive bash-done completion: {final_user_texts:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn compact_preserves_active_background_bash_jobs_in_workspace_state() {
     let (dir, mut cfg) = workspace("compact-bg-job");
     cfg.bash_yield_ms = 40;
+    // Place secret across column 120 so clipping after redaction is exercised too.
+    let pad = "a".repeat(102);
     let secret = "sk-ant-api03-1234567890abcdefghij1234567890";
     let (faux, agent) = faux_agent(
         cfg,
@@ -1515,7 +1568,7 @@ async fn compact_preserves_active_background_bash_jobs_in_workspace_state() {
             ScriptedTurn::tool_calls(vec![(
                 "b1",
                 "Bash",
-                json!({"command": format!("sleep 3 # {secret}"), "detached": true}),
+                json!({"command": format!("sleep 3 # {pad} {secret}"), "detached": true}),
             )]),
             ScriptedTurn::tool_calls(vec![(
                 "c1",
@@ -1543,8 +1596,8 @@ async fn compact_preserves_active_background_bash_jobs_in_workspace_state() {
         "compaction footer must preserve active background job id and mode:\n{summary}"
     );
     assert!(
-        !summary.contains(secret),
-        "secrets in background job commands must be redacted in compaction footer:\n{summary}"
+        !summary.contains(secret) && !summary.contains("sk-ant-api03"),
+        "secrets crossing column 120 in background job commands must be redacted before clipping:\n{summary}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

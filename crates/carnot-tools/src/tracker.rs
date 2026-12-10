@@ -534,9 +534,23 @@ impl ReadTracker {
                         }
                     }
                     DiffOp::Replace {
-                        new_index, new_len, ..
+                        old_index,
+                        old_len,
+                        new_index,
+                        new_len,
+                    } => {
+                        if (old_index..old_index + old_len)
+                            .all(|idx| entry.view.contains_key(&(idx + 1)))
+                        {
+                            for k in 0..new_len {
+                                new_view.insert(
+                                    new_index + k + 1,
+                                    viewed_line(after_lines[new_index + k]),
+                                );
+                            }
+                        }
                     }
-                    | DiffOp::Insert {
+                    DiffOp::Insert {
                         new_index, new_len, ..
                     } => {
                         for k in 0..new_len {
@@ -922,7 +936,8 @@ pub(crate) fn parse_numbered_lines(text: &str) -> impl Iterator<Item = (usize, &
     text.split('\n').filter_map(|line| {
         let (num, rest) = line.split_once('\t')?;
         let ln: usize = num.parse().ok()?;
-        (ln >= 1 && !rest.ends_with(" total chars]")).then_some((ln, rest))
+        let is_truncated = rest.contains(" [... line truncated;") && rest.ends_with(']');
+        (ln >= 1 && !is_truncated).then_some((ln, rest))
     })
 }
 

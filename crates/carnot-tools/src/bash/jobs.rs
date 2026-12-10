@@ -81,6 +81,36 @@ impl BoundedOutput {
         s
     }
 
+    /// Drains complete newline-terminated lines for incremental running-job check-ins so partial
+    /// trailing lines (and any secret tokens on them) stay buffered until `\n` or job exit.
+    /// Falls back to draining the whole buffer if an unterminated line exceeds 4 KiB.
+    pub(super) fn take_complete_lines_delta(&mut self) -> String {
+        use std::fmt::Write as _;
+        const UNTERMINATED_FLUSH_BYTES: usize = 4 * 1024;
+        let last_nl = self.pending_bytes.iter().rposition(|&b| b == b'\n');
+        let drain_len = match last_nl {
+            Some(idx) => idx + 1,
+            None if self.pending_bytes.len() >= UNTERMINATED_FLUSH_BYTES => {
+                self.pending_bytes.len()
+            }
+            None => 0,
+        };
+        let mut s = String::new();
+        if self.omitted_bytes > 0 {
+            let _ = writeln!(
+                s,
+                "[... {} older bytes omitted after 8 MiB ring cap ...]",
+                self.omitted_bytes
+            );
+            self.omitted_bytes = 0;
+        }
+        if drain_len > 0 {
+            let bytes: Vec<u8> = self.pending_bytes.drain(..drain_len).collect();
+            s.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        s
+    }
+
     pub(super) fn take_all(&mut self) -> String {
         self.take_delta()
     }
@@ -435,6 +465,17 @@ impl JobRegistry {
         self.notify.notify_waiters();
     }
 
+    /// True if at least one non-detached, non-consumed yielded job is either running or waiting
+    /// to deliver its completion notice (checked atomically under one lock so an exit cannot slip
+    /// between separate running and completed checks).
+    pub fn has_wakeable_jobs(&self) -> bool {
+        let map = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.values().any(|j| !j.detached && !j.is_consumed())
+    }
+
     /// True if at least one non-detached, non-consumed yielded job is still running.
     pub fn has_pending_wake_jobs(&self) -> bool {
         let map = self
@@ -550,7 +591,7 @@ impl JobRegistry {
                         .output
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let delta = out_guard.take_delta();
+                    let delta = out_guard.take_complete_lines_delta();
                     job.append_yielded_raw(&delta);
                     delta
                 };
@@ -568,7 +609,7 @@ impl JobRegistry {
     /// Compact summary of all still-running background `Bash` jobs (yielded and detached) for
     /// compaction's ground-truth workspace footer. Returns `None` when no jobs are live.
     pub fn active_jobs_summary(&self) -> Option<String> {
-        let mut running: Vec<(String, bool, bool, u64, String)> = {
+        let mut running: Vec<(String, bool, bool, bool, u64, String)> = {
             let map = self
                 .jobs
                 .lock()
@@ -580,6 +621,7 @@ impl JobRegistry {
                             id.clone(),
                             j.detached,
                             j.is_pty,
+                            j.redact_secrets,
                             j.started.elapsed().as_secs(),
                             j.command.clone(),
                         ))
@@ -601,14 +643,24 @@ impl JobRegistry {
         let parts: Vec<String> = running
             .into_iter()
             .take(8)
-            .map(|(id, detached, is_pty, secs, cmd)| {
+            .map(|(id, detached, is_pty, redact, secs, cmd)| {
                 let kind = match (detached, is_pty) {
                     (true, true) => "detached-pty",
                     (true, false) => "detached",
                     (false, true) => "pty",
                     (false, false) => "running",
                 };
-                let one_line: String = cmd.replace(['\r', '\n'], " ").chars().take(120).collect();
+                // Redact BEFORE clipping so a secret crossing column 120 never leaks its prefix.
+                let safe_cmd = if redact {
+                    carnot_cas::redact_secrets_cow(&cmd)
+                } else {
+                    std::borrow::Cow::Borrowed(cmd.as_str())
+                };
+                let one_line: String = safe_cmd
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .take(120)
+                    .collect();
                 format!("{id} ({kind}, {secs}s): `{one_line}`")
             })
             .collect();
