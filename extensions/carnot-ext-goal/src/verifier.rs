@@ -21,9 +21,8 @@ const MAX_UNTRACKED_FILES: usize = 64;
 const MAX_HASHED_UNTRACKED_FILES: usize = 4_096;
 const MAX_UNTRACKED_HASH_BYTES: u64 = 1024 * 1024;
 const HALF_UNTRACKED_SAMPLE_BYTES: u64 = 512 * 1024;
-/// Files and total content bytes hashed when fingerprinting a non-git workspace.
+/// Files visited when fingerprinting a non-git workspace.
 const MAX_WALKED_FILES: usize = 2_048;
-const MAX_PLAIN_CONTENT_BUDGET: u64 = 16 * 1024 * 1024;
 const MAX_GIT_HASH_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const GIT_EVIDENCE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Room for the verdict after the verifier's own reasoning, which bills as output tokens.
@@ -197,68 +196,73 @@ pub(crate) async fn run_verify_command(
     })
 }
 
-/// Hashes a regular file (never following a symlink) into `hasher`: full bytes up to 1 MiB, or
-/// head 512 KiB + tail 512 KiB + length + mtime for larger files so edits anywhere past 1 MiB
-/// still change `state_hash`. Returns bytes read from disk.
-fn hash_file_bounded(hasher: &mut blake3::Hasher, path: &Path, budget_remaining: u64) -> u64 {
+fn stream_hash_bounded(hasher: &mut blake3::Hasher, mut reader: impl std::io::Read) {
+    let mut chunk = [0u8; 8_192];
+    while let Ok(n) = reader.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        hasher.update(&chunk[..n]);
+    }
+}
+
+/// Hashes a regular file (never following a symlink) into `hasher`:
+/// - For files `<= 1 MiB`: streams 100% of the file's bytes (no `mtime`, so rewriting identical
+///   bytes never resets stagnation detection!).
+/// - For files `> 1 MiB`: hashes head 512 KiB + tail 512 KiB + length + `mtime` so edits past
+///   the first MiB still change `state_hash`.
+fn hash_file_bounded(hasher: &mut blake3::Hasher, path: &Path) {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return 0;
+        return;
     };
     if !meta.is_file() {
-        return 0;
+        return;
     }
     let len = meta.len();
     hasher.update(&len.to_le_bytes());
-    if let Ok(since) = meta.modified().and_then(|m| {
-        m.duration_since(std::time::UNIX_EPOCH)
-            .map_err(std::io::Error::other)
-    }) {
-        hasher.update(&since.as_nanos().to_le_bytes());
-    }
-    if budget_remaining == 0 {
-        return 0;
-    }
     let Ok(mut file) = std::fs::File::open(path) else {
-        return 0;
+        return;
     };
-    let mut read_total = 0u64;
-    let max_bytes = MAX_UNTRACKED_HASH_BYTES.min(budget_remaining);
-    if len <= max_bytes {
-        let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(0).min(64 * 1024));
-        if (&file).take(max_bytes).read_to_end(&mut buf).is_ok() {
-            hasher.update(&buf);
-            read_total = buf.len() as u64;
-        }
+    if len <= MAX_UNTRACKED_HASH_BYTES {
+        stream_hash_bounded(hasher, (&file).take(MAX_UNTRACKED_HASH_BYTES));
     } else {
-        let half = (max_bytes / 2).min(HALF_UNTRACKED_SAMPLE_BYTES);
-        let mut head = Vec::new();
-        if (&file).take(half).read_to_end(&mut head).is_ok() {
-            hasher.update(&head);
-            read_total += head.len() as u64;
+        if let Ok(since) = meta.modified().and_then(|m| {
+            m.duration_since(std::time::UNIX_EPOCH)
+                .map_err(std::io::Error::other)
+        }) {
+            hasher.update(&since.as_nanos().to_le_bytes());
         }
-        if let Ok(seek_pos) = i64::try_from(half)
+        stream_hash_bounded(hasher, (&file).take(HALF_UNTRACKED_SAMPLE_BYTES));
+        if let Ok(seek_pos) = i64::try_from(HALF_UNTRACKED_SAMPLE_BYTES)
             && file.seek(SeekFrom::End(-seek_pos)).is_ok()
         {
-            let mut tail = Vec::new();
-            if (&file).take(half).read_to_end(&mut tail).is_ok() {
-                hasher.update(b"\0tail\0");
-                hasher.update(&tail);
-                read_total += tail.len() as u64;
-            }
+            hasher.update(b"\0tail\0");
+            stream_hash_bounded(hasher, (&file).take(HALF_UNTRACKED_SAMPLE_BYTES));
         }
     }
-    read_total
 }
 
-/// Fingerprints a workspace git cannot describe: sorted walk hashing path, length, mtime, and
-/// bounded file content (so same-size, same-second edits still change `state_hash`), skipping
-/// dependency and build directories.
+/// Converts raw NUL-delimited path bytes from `git ls-files -z` into a native `PathBuf` without
+/// lossy UTF-8 corruption on Unix.
+#[cfg(unix)]
+fn git_bytes_to_path(raw: &[u8]) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(raw))
+}
+
+#[cfg(not(unix))]
+fn git_bytes_to_path(raw: &[u8]) -> std::path::PathBuf {
+    std::path::PathBuf::from(String::from_utf8_lossy(raw).into_owned())
+}
+
+/// Fingerprints a workspace git cannot describe: sorted walk hashing path, length, and bounded
+/// file content (so same-size edits still change `state_hash`, while identical rewrites stay
+/// identical), skipping dependency and build directories.
 fn hash_plain_workspace(hasher: &mut blake3::Hasher, root: &Path) {
     const SKIPPED: [&str; 5] = [".git", ".carnot", "target", "node_modules", ".venv"];
     let mut pending = vec![root.to_path_buf()];
     let mut visited = 0usize;
-    let mut content_budget = MAX_PLAIN_CONTENT_BUDGET;
     while let Some(dir) = pending.pop() {
         let Ok(read) = std::fs::read_dir(&dir) else {
             continue;
@@ -282,8 +286,7 @@ fn hash_plain_workspace(hasher: &mut blake3::Hasher, root: &Path) {
                 }
                 hasher.update(path.to_string_lossy().as_bytes());
                 hasher.update(b"\0");
-                let spent = hash_file_bounded(hasher, &path, content_budget);
-                content_budget = content_budget.saturating_sub(spent);
+                hash_file_bounded(hasher, &path);
             }
         }
     }
@@ -420,19 +423,17 @@ pub(crate) async fn collect_workspace_evidence(
         }
         let mut display_untracked = Vec::new();
         if let Some(raw) = untracked_raw {
-            let mut content_budget = MAX_PLAIN_CONTENT_BUDGET;
             for (idx, chunk) in raw.split(|&b| b == 0).filter(|s| !s.is_empty()).enumerate() {
                 if idx >= MAX_HASHED_UNTRACKED_FILES {
                     break;
                 }
-                let rel = String::from_utf8_lossy(chunk).into_owned();
                 if display_untracked.len() < MAX_UNTRACKED_FILES {
-                    display_untracked.push(rel.clone());
+                    display_untracked.push(String::from_utf8_lossy(chunk).into_owned());
                 }
                 hasher.update(chunk);
                 hasher.update(b"\0");
-                let spent = hash_file_bounded(&mut hasher, &root.join(&rel), content_budget);
-                content_budget = content_budget.saturating_sub(spent);
+                let rel_path = git_bytes_to_path(chunk);
+                hash_file_bounded(&mut hasher, &root.join(rel_path));
             }
         }
         (display_untracked, *hasher.finalize().as_bytes())

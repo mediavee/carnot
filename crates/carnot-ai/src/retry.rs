@@ -1,10 +1,12 @@
 use crate::{BoxFuture, Provider, ProviderRequest, StreamEvent};
 use carnot_core::{CarnotError, Result};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+const MAX_TRACKED_SESSIONS: usize = 256;
 
 /// Exponential backoff retry + ordered provider failover wrapper.
 #[derive(Debug)]
@@ -12,9 +14,9 @@ pub struct ResilientProvider {
     providers: Vec<Arc<dyn Provider>>,
     max_attempts_per_provider: u32,
     base_backoff_ms: u64,
-    /// Index of the provider that served the most recent successful `stream` call, so failover
-    /// updates cache metadata and `keep_warm` targets accordingly.
-    last_active_idx: AtomicUsize,
+    /// Per-session index of the provider that served the most recent successful `stream` call,
+    /// so concurrent parent/subagent failovers stay isolated for `keep_warm`.
+    last_active_by_session: Mutex<HashMap<String, usize>>,
 }
 
 impl ResilientProvider {
@@ -23,13 +25,30 @@ impl ResilientProvider {
             providers,
             max_attempts_per_provider: 5,
             base_backoff_ms: 1_500,
-            last_active_idx: AtomicUsize::new(0),
+            last_active_by_session: Mutex::new(HashMap::new()),
         }
     }
 
-    fn active_provider(&self) -> Option<&Arc<dyn Provider>> {
-        let idx = self.last_active_idx.load(Ordering::Relaxed);
+    fn provider_for_session(&self, session_id: &str) -> Option<&Arc<dyn Provider>> {
+        let idx = self
+            .last_active_by_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .copied()
+            .unwrap_or(0);
         self.providers.get(idx).or_else(|| self.providers.first())
+    }
+
+    fn record_session_provider(&self, session_id: &str, idx: usize) {
+        let mut g = self
+            .last_active_by_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.len() >= MAX_TRACKED_SESSIONS && !g.contains_key(session_id) {
+            g.clear();
+        }
+        g.insert(session_id.to_string(), idx);
     }
 
     #[must_use]
@@ -59,27 +78,31 @@ impl Provider for ResilientProvider {
     }
 
     fn effort_preserves_cache(&self, model: &str) -> bool {
-        self.active_provider()
+        self.providers
+            .first()
             .is_some_and(|p| p.effort_preserves_cache(model))
     }
 
     fn max_output_affects_cache(&self, model: &str) -> bool {
-        self.active_provider()
+        self.providers
+            .first()
             .is_some_and(|p| p.max_output_affects_cache(model))
     }
 
     fn thinking_binds_prefix(&self, model: &str) -> bool {
-        self.active_provider()
+        self.providers
+            .first()
             .is_some_and(|p| p.thinking_binds_prefix(model))
     }
 
     fn uses_explicit_cache_breakpoints(&self, model: &str) -> bool {
-        self.active_provider()
+        self.providers
+            .first()
             .is_some_and(|p| p.uses_explicit_cache_breakpoints(model))
     }
 
     fn rolling_cache_ttl_ms(&self, model: &str, ttl: carnot_core::CacheTtl) -> u64 {
-        self.active_provider().map_or(
+        self.providers.first().map_or(
             match ttl {
                 carnot_core::CacheTtl::Long => 3_610_000,
                 carnot_core::CacheTtl::Short | carnot_core::CacheTtl::Hybrid => 310_000,
@@ -89,18 +112,18 @@ impl Provider for ResilientProvider {
     }
 
     fn can_keep_warm(&self, request: &ProviderRequest) -> bool {
-        self.active_provider()
+        self.provider_for_session(&request.session_id)
             .is_some_and(|p| p.can_keep_warm(request))
     }
 
-    /// One attempt on the provider that served the last stream (after failover, that is the
-    /// provider holding the warm cache entry).
+    /// One attempt on the provider that served this session's last stream (after failover, that
+    /// is the provider holding the warm cache entry for `request.session_id`).
     fn keep_warm(
         &self,
         request: &ProviderRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<Option<carnot_core::Usage>>> {
-        match self.active_provider() {
+        match self.provider_for_session(&request.session_id) {
             Some(p) => p.keep_warm(request, cancel),
             None => Box::pin(async { Ok(None) }),
         }
@@ -121,7 +144,7 @@ impl Provider for ResilientProvider {
                     }
                     match provider.stream(request.clone(), cancel.clone()).await {
                         Ok(rx) => {
-                            self.last_active_idx.store(idx, Ordering::Relaxed);
+                            self.record_session_provider(&request.session_id, idx);
                             return Ok(rx);
                         }
                         Err(CarnotError::Provider {

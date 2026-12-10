@@ -353,59 +353,55 @@ impl Provider for AnthropicProvider {
         let default_ttl = request.cache_ttl;
         Box::pin(async move {
             let raw_url = messages_url(&self.spec.base_url);
-            let exchange = async {
-                let resp = crate::send_authorized_json_post(
+            // Cancel cooperatively only while waiting for the HTTP response headers; once the
+            // server returns HTTP 200, finish reading the tiny usage body so billed spend is
+            // never lost from session metrics.
+            let resp = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(CarnotError::Cancelled),
+                res = crate::send_authorized_json_post(
                     &self.client,
                     &self.spec,
                     &raw_url,
                     &extra_headers,
                     &body,
                     KEEP_WARM_TIMEOUT,
-                )
-                .await?;
-                let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
-                if !status.is_success() {
-                    return Err(CarnotError::Provider {
-                        provider: self.spec.provider_id.clone(),
-                        message: format!("cache keep-warm HTTP {status}: {text}"),
-                        retryable: is_retryable_status(status.as_u16()),
-                        retry_after_ms: None,
-                    });
-                }
-                let parsed: Value =
-                    serde_json::from_str(&text).map_err(|e| CarnotError::Provider {
-                        provider: self.spec.provider_id.clone(),
-                        message: format!("cache keep-warm returned invalid JSON: {e}"),
-                        retryable: false,
-                        retry_after_ms: None,
-                    })?;
-                let mut usage = Usage::default();
-                if let Some(u) = parsed.get("usage") {
-                    stream::add_prompt_usage(&mut usage, u, default_ttl);
-                    usage.output_tokens =
-                        u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                }
-                usage.compute_cost(pricing);
-                Ok(Some(usage))
+                ) => res?,
             };
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => Err(CarnotError::Cancelled),
-                res = tokio::time::timeout(KEEP_WARM_TIMEOUT, exchange) => {
-                    res.unwrap_or_else(|_| {
-                        Err(CarnotError::Provider {
-                            provider: self.spec.provider_id.clone(),
-                            message: format!(
-                                "cache keep-warm timed out ({}s)",
-                                KEEP_WARM_TIMEOUT.as_secs()
-                            ),
-                            retryable: true,
-                            retry_after_ms: None,
-                        })
-                    })
-                }
+            let status = resp.status();
+            let text = tokio::time::timeout(KEEP_WARM_TIMEOUT, resp.text())
+                .await
+                .map_err(|_| CarnotError::Provider {
+                    provider: self.spec.provider_id.clone(),
+                    message: format!(
+                        "cache keep-warm body timed out ({}s)",
+                        KEEP_WARM_TIMEOUT.as_secs()
+                    ),
+                    retryable: true,
+                    retry_after_ms: None,
+                })?
+                .unwrap_or_default();
+            if !status.is_success() {
+                return Err(CarnotError::Provider {
+                    provider: self.spec.provider_id.clone(),
+                    message: format!("cache keep-warm HTTP {status}: {text}"),
+                    retryable: is_retryable_status(status.as_u16()),
+                    retry_after_ms: None,
+                });
             }
+            let parsed: Value = serde_json::from_str(&text).map_err(|e| CarnotError::Provider {
+                provider: self.spec.provider_id.clone(),
+                message: format!("cache keep-warm returned invalid JSON: {e}"),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+            let mut usage = Usage::default();
+            if let Some(u) = parsed.get("usage") {
+                stream::add_prompt_usage(&mut usage, u, default_ttl);
+                usage.output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+            }
+            usage.compute_cost(pricing);
+            Ok(Some(usage))
         })
     }
 

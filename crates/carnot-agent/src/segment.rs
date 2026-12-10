@@ -220,6 +220,7 @@ impl SensorState {
             return;
         }
         let slot = self.failing.iter().position(|c| c.command == key);
+        let benign = is_benign_inspection_command(&key);
         if exit_code == 0 {
             if let Some(idx) = slot {
                 self.failing.remove(idx);
@@ -231,14 +232,18 @@ impl SensorState {
                 .last_bash
                 .as_ref()
                 .is_some_and(|(prev, code)| *code != 0 && prev == &key);
-            if cleared_last_failure || !is_benign_inspection_command(&key) {
+            if cleared_last_failure || !benign {
                 self.last_bash = Some((key, 0));
                 self.edits_after_last_bash = 0;
             }
             return;
         }
-        self.last_bash = Some((key.clone(), exit_code));
-        self.edits_after_last_bash = 0;
+        // Benign inspection commands (e.g. `rg` exiting 1 on no match) must not overwrite the
+        // verification state tracked for `[carnot:state]`.
+        if !benign {
+            self.last_bash = Some((key.clone(), exit_code));
+            self.edits_after_last_bash = 0;
+        }
         let failure = failure_fingerprint(output, exit_code);
         let idx = match slot {
             Some(idx) if self.failing[idx].failure == failure => {

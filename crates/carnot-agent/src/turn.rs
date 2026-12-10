@@ -471,10 +471,9 @@ impl Agent {
                 (req, turn_num, ctx_est)
             };
             // What a cache refresh re-sends while tools or workers run: this request, without
-            // the notes that sit after its last breakpoint.
-            let keep_warm_req = (eff_cfg.keep_warm_cache
-                && active_provider.uses_explicit_cache_breakpoints(&eff_cfg.model))
-            .then(|| {
+            // the notes that sit after its last breakpoint. Capabilities are checked after
+            // `stream()` succeeds so a failover provider that supports keep-warm still qualifies.
+            let keep_warm_req = eff_cfg.keep_warm_cache.then(|| {
                 let mut r = req.clone();
                 r.ephemeral_tail_notes.clear();
                 r
@@ -882,7 +881,8 @@ impl Agent {
             )
             .await;
             if let Some(fp) = self.last_prefix_state.lock().await.as_mut() {
-                fp.keep_warm_request = keep_warm_req.filter(|_| fp.cached_prefix_tokens > 0);
+                fp.keep_warm_request = keep_warm_req
+                    .filter(|r| fp.cached_prefix_tokens > 0 && active_provider.can_keep_warm(r));
             }
             ephemeral_notes.clear();
             *self.inherited_tail.lock().await = None;

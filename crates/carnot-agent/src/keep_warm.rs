@@ -187,7 +187,7 @@ impl Agent {
     /// stops the clock.
     pub async fn spawn_keep_warm_guard(&self) -> Option<KeepWarmGuard> {
         let (cfg, provider) = self.effective_config_and_provider().await;
-        if !cfg.keep_warm_cache || !provider.uses_explicit_cache_breakpoints(&cfg.model) {
+        if !cfg.keep_warm_cache {
             return None;
         }
         let (request, schedule) = {

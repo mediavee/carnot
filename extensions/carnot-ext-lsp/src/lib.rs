@@ -311,7 +311,7 @@ impl LspConn {
                     "rootUri": root_uri,
                     "capabilities": {
                         "textDocument": {
-                            "publishDiagnostics": {},
+                            "publishDiagnostics": { "versionSupport": true },
                             "hover": { "contentFormat": ["markdown", "plaintext"] },
                             "definition": {},
                             "references": {}
@@ -403,6 +403,18 @@ impl LspConn {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(uri)
+            .map(|p| p.diags.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns cached diagnostics for `uri` only if the server either omitted `version` or
+    /// published them for `expected_version` (never returning a known-stale older version).
+    fn current_diagnostics_for_version(&self, uri: &str, expected_version: i32) -> Vec<RawDiag> {
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(uri)
+            .filter(|p| p.version.is_none_or(|v| v == i64::from(expected_version)))
             .map(|p| p.diags.clone())
             .unwrap_or_default()
     }
@@ -681,7 +693,7 @@ impl LspQueryTool {
                 }
                 let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if rem.is_zero() {
-                    break conn.current_diagnostics(&uri);
+                    break conn.current_diagnostics_for_version(&uri, version);
                 }
                 let mut notified = Box::pin(conn.diag_notify.notified());
                 notified.as_mut().enable();
@@ -689,7 +701,7 @@ impl LspQueryTool {
                     break fresh;
                 }
                 if tokio::time::timeout(rem, notified).await.is_err() {
-                    break conn.current_diagnostics(&uri);
+                    break conn.current_diagnostics_for_version(&uri, version);
                 }
             };
             if diags.is_empty() {
