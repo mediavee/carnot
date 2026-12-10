@@ -35,7 +35,7 @@ Carnot is a small, fast Rust coding-agent runtime and CLI engineered first for *
 
 Single-user interactive harnesses optimize for one terminal tab. Running **50 parallel workers across git worktrees** breaks those assumptions immediately:
 
-- **Memory & startup multiply by N:** 50 parallel Carnot workers consume **~590 MiB RSS total** and reach first HTTP byte in **7.1 ms** (**6.1 ms** in linked git worktrees with persisted sessions, **7.1 MB** binary) — vs ~6.0 GiB for Claude Code, ~6.7 GiB for Codex CLI, or ~26 GiB for OpenCode.
+- **Memory & startup multiply by N:** 50 parallel Carnot workers consume **~600 MiB RSS total** and reach first HTTP byte in **7.0 ms** (**6.1 ms** in linked git worktrees with persisted sessions, **7.2 MB** binary) — vs ~6.1 GiB for Claude Code, ~6.3 GiB for Codex CLI, or ~22.9 GiB for OpenCode.
 - **Prompt caches must share across worktrees:** Carnot's ~200-word descriptive static prompt and canonical tool schemas stay **100% byte-identical across worktrees, dates, and sessions** (`carnot audit-prefix`, offline `carnot prompt --inspect --json`), with **1,057 eager tokens** (**491 tok** in `--shell-only` mode), deferred tools (`ReadTranscript`, `Compact`, `FleetClaim`, extensions) via `defer_loading: true`, cache-warm `/btw` side questions, an automatic `max_tokens: 0` **cache keep-warm clock**, stateless OpenAI Responses routing (`developer` input item + 8 KiB `x-codex-turn-state`), and BLAKE3 CAS spilling for noisy tool logs.
 - **Long unattended loops cannot drift, hang, or cheat:** Carnot pins your original objective and follow-up constraints in a **Tier-0 Sacred Anchor** across repeated compactions, adds workspace-snapshot short-circuits, empty-reply & silent-overflow recovery, reactive post-turn `Bash` wake-ups, subscription quota park & auto-wake, OS `SessionLease` + PID-safe orphan reaping, a self-directed **`Compact` tool** with economic break-even guards, persistent OS-sandboxed **`PythonRepl`** (deferred by default when `python3` is available, eager with `--repl`) & opt-in persistent QuickJS **`CodeMode`**, and verifies `--goal` tasks with an **independent virgin-context judge** inspecting real `git diff`, untracked files, and sandboxed command evidence.
 - **Unattended workers need strict boundaries and reproducible debugging:** `carnot-sandbox` fails closed with hardened `$HOME` credential denylists, opt-in per-file workspace denies (`--deny-env-files` / `--deny-workspace-path`), external egress proxy hooks (`--egress-proxy`), and **$0 deterministic BLAKE3 cassette replay & turn-N forking** (`--record` / `carnot replay`).
@@ -57,11 +57,11 @@ All local scripts live in [`benchmarks/`](benchmarks/README.md). Every core benc
 
 | Harness | Startup (med) | Peak RSS | Installed Size | Static Prefix (Eager) | Turn-1 Cross-CWD Invariant |
 | :--- | ---: | ---: | ---: | ---: | :---: |
-| **Carnot (core, 5 eager tools)** | **7.1 ms** | **11.8 MiB** | **7.1 MB** | **1,057 tok** | **Yes** |
-| **Carnot (full, 16 tools / deferred)** | **8.3 ms** | **12.5 MiB** | **7.1 MB** | **1,057 tok** | **Yes** |
-| Codex CLI | 37.3 ms | 133.1 MiB | 266.1 MB | 10,640 tok | No |
-| Claude Code | 96.6 ms | 120.7 MiB | 293.0 MB | 19,262 tok | No |
-| OpenCode | 410.6 ms | 528.6 MiB | 225.9 MB | 6,760 tok | No |
+| **Carnot (core, 5 eager tools)** | **7.0 ms** | **12.0 MiB** | **7.2 MB** | **1,057 tok** | **Yes** |
+| **Carnot (full, 17 tools / deferred)** | **8.2 ms** | **12.9 MiB** | **7.2 MB** | **1,057 tok** | **Yes** |
+| Codex CLI | 31.4 ms | 125.7 MiB | 266.1 MB | 10,640 tok | No |
+| Claude Code | 81.2 ms | 122.0 MiB | 293.0 MB | 19,262 tok | No |
+| OpenCode | 390.1 ms | 457.2 MiB | 225.9 MB | 6,760 tok | No |
 
 *(Carnot `--shell-only` reduces eager static prefix further to **491 tok**; real linked git worktree + persisted session startup is **6.1 ms** median / **7.1 ms** p95.)*
 
@@ -79,11 +79,11 @@ Four isolated git worktrees (>1s apart to expose timestamp leaks) × 4 turns inc
 
 | Harness | Static Prefix | Cross-Worktree Static Shared | Turn-1 Dynamic | Noisy 14 KB Tool → Turn 2 | 50-wt Cache Hit | Est. 50-wt Cost (Native / Norm. Sonnet 4.5) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Carnot (core, 5 eager tools)** | **1,060 tok** | **100.0%** | **725 B** | **3,250 B** | 73.7% | **$0.532** |
-| **Carnot (standalone)** | **1,060 tok** | **100.0%** | **1,315 B** | **3,250 B** | 73.8% | **$0.566** |
+| **Carnot (core, 5 eager tools)** | **1,060 tok** | **100.0%** | **737 B** | **3,250 B** | 73.7% | **$0.532** |
+| **Carnot (standalone)** | **1,060 tok** | **100.0%** | **1,346 B** | **3,250 B** | 73.8% | **$0.568** |
 | Codex CLI (Responses) | 9,715 tok | 100.0% | 812 B | 11,167 B | 93.1% | $1.018 / $1.358 |
 | OpenCode | 6,763 tok | **59.1%** | 176 B | 16,212 B | 71.8% | $2.588 |
-| Claude Code | 19,264 tok | 100.0% | **19,580 B** | 16,344 B | 83.0% | $4.902 |
+| Claude Code | 19,264 tok | 100.0% | **19,784 B** | 16,344 B | 83.0% | $4.923 |
 
 - **Why the gap:** OpenCode leaks the worktree path inside `system[2]` (dropping cross-worktree static cache sharing to **59.1%**). Claude Code shares its 19.3k-tok static prefix, yet sends **19.6 KB of uncached Turn-1 dynamic preamble per worktree** plus **16.3 KB raw tool output** on Turn 2. Carnot defers optional tools (`1,060 tok` eager static prefix even in full standalone mode), spills the 14 KB noisy log to CAS (**3.25 KB** in context, error signal preserved), and keeps both static and dynamic overhead tiny.
 
@@ -144,6 +144,37 @@ Impartial 1-in-7 stratified 12-task slice of `terminal-bench/terminal-bench-2-1`
 - \*On `claude-opus-5-5`, Carnot passed **11/11 (100.0%)** of non-refused tasks (**0 cache breaks**, **$0.533/task**); `dna-insert` exited on Turn 1 in 2.4 s with Anthropic's safety `stop_reason: "refusal"`.
 - Switching `openai/gpt-6.2-sol` to stateless Responses + encrypted reasoning replay cut total agent wall time by **28.8%** (`3,044 s → 2,168 s`) and cost by **20.8%** vs Codex while consuming **3.5×–5.4× fewer input tokens**. Fixing Responses `developer` input placement + 8 KiB `x-codex-turn-state` in PR #33 raised aggregate `gpt-6.2-sol` cache hit by **+13.0 pp** (`76.3% → 89.3%`, reaching **96.3%** on 41-turn `schemelike-metacircular-eval`).
 - *Scope note:* This is a 12-task Terminal-Bench 2.1 slice (not the 66-task Terminal-Bench 4.0/4.1 leaderboard); `raman-fitting` passed 1/2 with `--repl` on `gpt-6.2-sol` (0/2 without) and 1/1 on `claude-opus-5-5`.
+
+### 6. End-to-End Terminal-Bench 4.1 Head-to-Head (`anthropic/claude-opus-5-5`, `effort=high`)
+
+Direct apples-to-apples comparison on **8 diverse CPU-only tasks** from `terminal-bench/terminal-bench-cpu-only@4.1.0` (`2026-12-10`, same host, same Docker/Harbor runner `-n 4`, same `anthropic/claude-opus-5-5` at `reasoning_effort=high`, zero task-specific tuning): **Carnot Wave-3** (`9be24a5`, `repl=eager`, `keep_warm_cache=true`) vs. official Harbor **`claude-code`**:
+
+| Harness | Evaluable Pass (6 tasks) | Harbor-Graded Pass (5 tasks) | Raw Pass (8 tasks) | Total Cost (8 tasks) | Cost on 3 Mutually Passing | Total Input Tokens | Weighted Cache Hit | Output Tokens |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Carnot Wave-3 (`9be24a5`)** | **4/6 (66.7%)** | **4/5 (80.0%)** | **4/8 (50.0%)** | **$27.63** (`$3.45`/task) | **$17.71** (`$5.90`/task) | **44.20 M** | **97.56%** | **675.8 K** |
+| Official Claude Code (`claude-code`) | 3/6 (50.0%) | 3/5 (60.0%) | 3/8 (37.5%) | $37.95 (`$4.74`/task) | $27.02 (`$9.01`/task) | 73.89 M | 97.46% | 696.5 K |
+| **Delta (Carnot vs. Claude Code)** | **+16.7 pp** | **+20.0 pp** | **+12.5 pp** | **−27.2% (−$10.32)** | **−34.5% (−$9.31)** | **1.67× fewer** | **+0.10 pp** | **−3.0%** |
+
+<details>
+<summary>Per-task Terminal-Bench 4.1 breakdown (8 tasks, identical model &amp; effort)</summary>
+
+| Task | Carnot Wave-3 (`9be24a5`) | Official Claude Code | Cost Delta | Input Token Ratio (CC / Carnot) |
+| :--- | :--- | :--- | ---: | ---: |
+| `vf2-speedup-networkx` | **PASS** — **$6.52** (79t, 1c, 97.1% hit, 17 keep-warm pings) | **PASS** — $13.18 (123t, 1c, 98.5% hit) | **−50.5%** | **3.09×** |
+| `payments-pipeline-fix` | **PASS** — **$7.37** (112t, 1c, 98.0% hit, 10 `PythonRepl`) | **PASS** — $10.29 (145t, 0c, 98.9% hit) | **−28.4%** | **2.04×** |
+| `interleaved-vigenere` | **PASS** — $3.82 (76t, 0c, 97.7% hit, 68 `PythonRepl`, 32.7m) | **PASS** — **$3.55** (49t, 0c, 89.0% hit, 59.2m) | +7.5% | 0.53× |
+| `mvcc-lsm-compaction` | **PASS** — **$0.40** (15t, 0c, 91.6% hit, 5.9m) | **FAIL** — $0.43 (12t, 0c, 86.0% hit, 17.1m) | **−6.4%** | 1.11× |
+| `foodstuff-beta-activity` | FAIL — $0.26 (8t, 0c, 74.6% hit) | FAIL — **$0.24** (7t, 0c, 90.8% hit) | +8.3% | 2.67× |
+| `wal-recovery-ordering` | FAIL\* — **$0.69** (14t, 0c, 90.0% hit) | FAIL\* — $0.86 (17t, 0c, 94.4% hit) | **−19.7%** | 2.03× |
+| `bun-sourcemap-leak` | Verifier env error† — $1.12 (19t, 0c, 92.3% hit) | Verifier env error† — $0.61 (12t, 0c, 91.9% hit) | +84.5% | 0.57× |
+| `cumulative-layout-shift` | Verifier timeout‡ — **$7.46** (146t, 1c, 98.0% hit, 6 keep-warm) | Verifier timeout‡ — $8.80 (103t, 0c, 95.7% hit) | **−15.3%** | 1.06× |
+
+</details>
+
+- \*`wal-recovery-ordering`: both arms failed the task's `pytest` `structural_gate` before `reward.txt` was emitted (counted as FAIL in the 6-task evaluable score).
+- †`bun-sourcemap-leak`: both arms hit `rewardkit`'s `Untrusted parent directory of /logs/verifier` check because Harbor's `--jobs-dir` was placed under `/tmp` (`1777`); use a `0700` jobs directory for `rewardkit`-verified tasks.
+- ‡`cumulative-layout-shift`: both arms hit Harbor's 900 s `VerifierTimeoutError` running Playwright/Chromium under QEMU x86_64 emulation on Apple Silicon.
+- *Scope note:* 8-task paired slice (`n = 1` per task), not the full 66-task `tbench.ai` leaderboard. On the single-task `dna-insert` Wave-3 regression replay (`openai/gpt-6.2-sol`, `effort=max`, `repl=eager`, container without `python3`), host `python3` probing omitted `PythonRepl` automatically (`0` wasted calls) and passed `1.000` in 13 turns (`$0.214`, `78.0%` cache hit, `0` cache breaks).
 
 ## Quick Start
 
