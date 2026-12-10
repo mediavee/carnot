@@ -596,6 +596,33 @@ mod tests {
     }
 
     #[test]
+    fn secret_created_right_after_a_scan_is_always_found() {
+        let ws = std::env::temp_dir().join(format!("carnot-deny-fresh-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(ws.join("sub")).expect("mkdir");
+        fs::write(ws.join(".env"), "A=1").expect("env");
+        let policy = WorkspaceDenyPolicy::try_from_patterns(DEFAULT_DENY_ENV_PATTERNS).expect("p");
+        let ws_canon = fs::canonicalize(&ws).expect("canon");
+
+        let (files, _) = policy.discover_targets(&ws);
+        assert_eq!(files, vec![ws_canon.join(".env")], "first scan");
+        // Same mtime tick as the scan above: a cache keyed on directory mtimes would miss these.
+        fs::write(ws.join("sub/.env.local"), "B=2").expect("new env");
+        fs::write(ws.join(".env.production"), "C=3").expect("new env");
+        let (mut files, _) = policy.discover_targets(&ws);
+        files.sort();
+        assert_eq!(
+            files,
+            vec![
+                ws_canon.join(".env"),
+                ws_canon.join(".env.production"),
+                ws_canon.join("sub/.env.local"),
+            ],
+            "every scan sees secrets created immediately before it"
+        );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
     fn invalid_glob_fails_closed() {
         let policy = WorkspaceDenyPolicy::from_patterns_fail_closed(&["[unclosed"]);
         assert!(policy.compile_error().is_some());

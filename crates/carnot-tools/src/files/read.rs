@@ -1,4 +1,4 @@
-//! Canonical `Read` tool: numbered slices, multimodal images, tree-sitter symbol/outline, and diff-on-reread.
+//! Canonical `Read` tool: numbered slices, multimodal images, symbol/outline, and diff-on-reread.
 
 use super::path::{
     detect_image_mime, effect_key_path, reject_denied_workspace_path, resolve_confined_path,
@@ -53,10 +53,7 @@ impl ReadTool {
 
 impl Tool for ReadTool {
     fn spec(&self) -> ToolSpec {
-        crate::canonical_tool_specs()
-            .into_iter()
-            .find(|s| s.name == "Read")
-            .expect("Read spec")
+        crate::canonical_tool_spec("Read")
     }
 
     fn effects(&self, input: &Value) -> ToolEffects {
@@ -246,7 +243,7 @@ impl Tool for ReadTool {
                     })));
                 }
 
-                // Direct tree-sitter symbol lookup (`Read(file_path, symbol="Foo::bar")`)
+                // Direct symbol lookup (`Read(file_path, symbol="Foo::bar")`)
                 if let Some(ref sym) = symbol {
                     let spans = find_symbol_ranges(&path, &content, sym);
                     if spans.is_empty() {
@@ -406,7 +403,7 @@ impl Tool for ReadTool {
     }
 }
 
-/// On-demand structural directory outline using bundled `tree-sitter` (zero Turn-1 cost!).
+/// On-demand structural directory outline (zero Turn-1 cost!).
 /// Confines every entry via `symlink_metadata` + `resolve_confined_path` and skips denied paths.
 fn build_directory_outline(
     ws: &Path,

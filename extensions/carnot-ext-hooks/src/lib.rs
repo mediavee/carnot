@@ -392,12 +392,16 @@ fn build_hook_http_client(timeout_secs: u64) -> std::result::Result<reqwest::Cli
     if let Ok(c) = make().build() {
         return Ok(c);
     }
-    let certs: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-        .iter()
-        .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
-        .collect();
+    // Apple and Windows always have a system root store; minimal Linux images may not.
+    #[cfg(not(any(target_vendor = "apple", windows)))]
+    let make = || {
+        let certs: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
+            .collect();
+        make().tls_certs_only(certs)
+    };
     make()
-        .tls_certs_only(certs)
         .build()
         .map_err(|e| format!("failed to build HTTP hook client: {e}"))
 }

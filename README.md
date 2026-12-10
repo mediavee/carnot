@@ -29,7 +29,7 @@
 
 Carnot is a small, fast Rust coding-agent runtime and CLI engineered first for **unattended autonomous loops**, **host embedding** (ACP/IDE, HTTP/SSE, Rust/Python/TS SDKs, CI pipelines), and **parallel multi-agent fleets**. It also ships a clean standalone CLI and TUI, while keeping the core (`carnot-core`, `carnot-agent`, `carnot-tools`) deliberately minimal and stable instead of chasing interactive TUI or plugin-marketplace parity.
 
-> All Carnot workspace crates and built-in extensions set `unsafe_code = "forbid"`. Optional C bindings exist only in `tree-sitter` syntax parsers (`carnot-tools` default feature) and the opt-in QuickJS `ext-codemode` extension (excluded from default `carnot-cli` builds).
+> All Carnot workspace crates and built-in extensions set `unsafe_code = "forbid"`. Optional C bindings exist only in `tree-sitter` syntax parsers (opt-in `syntax` feature of `carnot-tools` and `carnot-cli`) and the opt-in QuickJS `ext-codemode` extension (excluded from default `carnot-cli` builds).
 
 ## Why at Fleet Scale
 

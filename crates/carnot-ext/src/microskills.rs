@@ -16,7 +16,10 @@ use std::path::{Path, PathBuf};
 
 const MAX_INSTRUCTIONS_BYTES: usize = 8 * 1024;
 const OVERVIEW_MAX_FILES: usize = 60;
-const OVERVIEW_MAX_VISITED: usize = 4_000;
+const OVERVIEW_MAX_PER_TOP_DIR: usize = 100;
+const OVERVIEW_MAX_VISITED: usize = 600;
+const OVERVIEW_MAX_DIRS: usize = 256;
+const OVERVIEW_MAX_ROOT_ENTRIES: usize = 2_000;
 const OVERVIEW_SKIP_DIRS: &[&str] = &[
     ".git",
     ".carnot",
@@ -40,11 +43,12 @@ impl ExecMicroSkillsModule {
     }
 }
 
-fn has_binary_on_path(bin: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+fn path_search_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH").map_or_else(Vec::new, |v| std::env::split_paths(&v).collect())
+}
+
+fn has_binary_on_path(path_dirs: &[PathBuf], bin: &str) -> bool {
+    path_dirs.iter().any(|dir| dir.join(bin).is_file())
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
@@ -287,52 +291,102 @@ fn load_agent_skills(root: &Path, extra_dirs: &[PathBuf]) -> Option<String> {
     }
 }
 
-/// Pure-Rust bounded project file overview (0 subprocesses, ~0.3 ms,
+/// Pure-Rust bounded project file overview (0 subprocesses, < 1 ms even on huge monorepos,
 /// injected ONLY into Turn-1 user context so the static cached prefix stays 100% invariant!).
 fn build_project_overview(root: &Path) -> (Option<String>, bool) {
-    let mut files: Vec<String> = Vec::new();
-    let mut visited = 0usize;
-    let mut truncated = false;
+    let Ok(rd) = fs::read_dir(root) else {
+        return (None, false);
+    };
+    let mut root_files: Vec<String> = Vec::new();
+    let mut top_dirs: Vec<(String, PathBuf)> = Vec::new();
     let mut has_py_file = false;
-    walk_overview(
-        root,
-        root,
-        &mut visited,
-        &mut truncated,
-        &mut has_py_file,
-        &mut files,
-    );
-    if files.is_empty() {
+    let mut root_truncated = false;
+    for (idx, entry) in rd.flatten().enumerate() {
+        if idx >= OVERVIEW_MAX_ROOT_ENTRIES {
+            root_truncated = true;
+            break;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if ft.is_dir() {
+            if !OVERVIEW_SKIP_DIRS.contains(&name.as_str()) {
+                top_dirs.push((name, path));
+            }
+        } else if ft.is_file() {
+            if path.extension().and_then(|e| e.to_str()) == Some("py") {
+                has_py_file = true;
+            }
+            root_files.push(name);
+        }
+    }
+    root_files.sort();
+    top_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut files: Vec<String> = root_files.clone();
+    let mut top_counts: BTreeMap<String, (usize, bool)> = BTreeMap::new();
+    for rf in &root_files {
+        top_counts.insert(rf.clone(), (1, false));
+    }
+    let mut total_visited = root_files.len();
+    let mut dirs_visited = 0usize;
+    let mut detailed = !root_truncated && files.len() <= OVERVIEW_MAX_FILES;
+
+    for (top_name, top_path) in &top_dirs {
+        let mut dir_count = 0usize;
+        let mut dir_truncated = false;
+        let per_dir_cap =
+            OVERVIEW_MAX_PER_TOP_DIR.min(OVERVIEW_MAX_VISITED.saturating_sub(total_visited));
+        if per_dir_cap == 0 || dirs_visited >= OVERVIEW_MAX_DIRS {
+            top_counts.insert(format!("{top_name}/"), (0, true));
+            detailed = false;
+            continue;
+        }
+        walk_top_dir(
+            root,
+            top_path,
+            per_dir_cap,
+            &mut dirs_visited,
+            &mut dir_count,
+            &mut dir_truncated,
+            &mut has_py_file,
+            &mut detailed,
+            &mut files,
+        );
+        total_visited = total_visited.saturating_add(dir_count);
+        if dir_count > 0 || dir_truncated {
+            top_counts.insert(format!("{top_name}/"), (dir_count, dir_truncated));
+        }
+    }
+
+    if top_counts.is_empty() {
         return (None, false);
     }
-    files.sort();
-    let rendered = if files.len() <= OVERVIEW_MAX_FILES && !truncated {
-        let mut root_files: Vec<&str> = Vec::new();
+
+    let rendered = if detailed && files.len() <= OVERVIEW_MAX_FILES {
+        files.sort();
+        let mut plain_root: Vec<&str> = Vec::new();
         let mut by_dir: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for f in &files {
             match f.rsplit_once('/') {
                 Some((dir, name)) => by_dir.entry(dir).or_default().push(name),
-                None => root_files.push(f.as_str()),
+                None => plain_root.push(f.as_str()),
             }
         }
-        let mut lines: Vec<String> = root_files.into_iter().map(str::to_owned).collect();
+        let mut lines: Vec<String> = plain_root.into_iter().map(str::to_owned).collect();
         for (dir, names) in by_dir {
             lines.push(format!("{dir}/: {}", names.join(", ")));
         }
         lines.join("\n")
     } else {
-        let mut top: BTreeMap<String, usize> = BTreeMap::new();
-        for f in &files {
-            let key = match f.split_once('/') {
-                Some((dir, _)) => format!("{dir}/"),
-                None => f.clone(),
-            };
-            *top.entry(key).or_default() += 1;
-        }
-        let more = if truncated { "+" } else { "" };
-        top.into_iter()
-            .map(|(k, n)| {
+        top_counts
+            .into_iter()
+            .map(|(k, (n, trunc))| {
                 if k.ends_with('/') {
+                    let more = if trunc { "+" } else { "" };
                     format!("{k} ({n}{more} files)")
                 } else {
                     k
@@ -344,43 +398,76 @@ fn build_project_overview(root: &Path) -> (Option<String>, bool) {
     (Some(rendered), has_py_file)
 }
 
-fn walk_overview(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal recursive walker updates counters in place without extra heap state"
+)]
+fn walk_top_dir(
     root: &Path,
     dir: &Path,
-    visited: &mut usize,
+    cap: usize,
+    dirs_visited: &mut usize,
+    count: &mut usize,
     truncated: &mut bool,
     has_py_file: &mut bool,
-    out: &mut Vec<String>,
+    detailed: &mut bool,
+    files: &mut Vec<String>,
 ) {
-    if *visited >= OVERVIEW_MAX_VISITED {
+    if *dirs_visited >= OVERVIEW_MAX_DIRS {
         *truncated = true;
+        *detailed = false;
         return;
     }
+    *dirs_visited += 1;
     let Ok(rd) = fs::read_dir(dir) else { return };
     for entry in rd.flatten() {
-        if *visited >= OVERVIEW_MAX_VISITED {
-            *truncated = true;
-            break;
-        }
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_symlink() {
             continue;
         }
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
         let path = entry.path();
         if ft.is_dir() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
             if OVERVIEW_SKIP_DIRS.contains(&name_str.as_ref()) {
                 continue;
             }
-            walk_overview(root, &path, visited, truncated, has_py_file, out);
+            if *count >= cap || *dirs_visited >= OVERVIEW_MAX_DIRS {
+                *truncated = true;
+                *detailed = false;
+                break;
+            }
+            walk_top_dir(
+                root,
+                &path,
+                cap,
+                dirs_visited,
+                count,
+                truncated,
+                has_py_file,
+                detailed,
+                files,
+            );
+            if *truncated {
+                break;
+            }
         } else if ft.is_file() {
-            *visited += 1;
-            if path.extension().and_then(|e| e.to_str()) == Some("py") {
+            if *count >= cap {
+                *truncated = true;
+                *detailed = false;
+                break;
+            }
+            *count += 1;
+            if !*has_py_file && path.extension().and_then(|e| e.to_str()) == Some("py") {
                 *has_py_file = true;
             }
-            if let Ok(rel) = path.strip_prefix(root) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
+            if *detailed {
+                if files.len() >= OVERVIEW_MAX_FILES {
+                    *detailed = false;
+                    files.clear();
+                } else if let Ok(rel) = path.strip_prefix(root) {
+                    files.push(rel.to_string_lossy().replace('\\', "/"));
+                }
             }
         }
     }
@@ -451,16 +538,17 @@ fn collect_workspace_facts(
     facts.push(format!("platform: {userland}"));
 
     let (overview, has_py_file) = build_project_overview(root);
+    let path_dirs = path_search_dirs();
 
-    if root.join("Cargo.toml").exists() && has_binary_on_path("cargo") {
+    if root.join("Cargo.toml").exists() && has_binary_on_path(&path_dirs, "cargo") {
         facts.push("toolchain: rust/cargo (`cargo check`, `cargo test`)".into());
     }
     if root.join("package.json").exists() {
-        if root.join("bun.lock").exists() && has_binary_on_path("bun") {
+        if root.join("bun.lock").exists() && has_binary_on_path(&path_dirs, "bun") {
             facts.push("toolchain: bun (`bun test`)".into());
-        } else if root.join("pnpm-lock.yaml").exists() && has_binary_on_path("pnpm") {
+        } else if root.join("pnpm-lock.yaml").exists() && has_binary_on_path(&path_dirs, "pnpm") {
             facts.push("toolchain: pnpm (`pnpm test`)".into());
-        } else if has_binary_on_path("node") {
+        } else if has_binary_on_path(&path_dirs, "node") {
             facts.push("toolchain: node (`node --test`, `npm test`)".into());
         }
     }
@@ -469,16 +557,16 @@ fn collect_workspace_facts(
         || root.join("pytest.ini").exists()
         || root.join("setup.py").exists()
         || root.join("requirements.txt").exists())
-        && has_binary_on_path("python3")
+        && has_binary_on_path(&path_dirs, "python3")
     {
-        let cmd = if has_binary_on_path("pytest") {
+        let cmd = if has_binary_on_path(&path_dirs, "pytest") {
             "pytest` or `python3 -m unittest"
         } else {
             "python3 -m unittest"
         };
         facts.push(format!("toolchain: python3 (`{cmd}`)"));
     }
-    if root.join("go.mod").exists() && has_binary_on_path("go") {
+    if root.join("go.mod").exists() && has_binary_on_path(&path_dirs, "go") {
         facts.push("toolchain: go (`go test ./...`)".into());
     }
 
@@ -648,5 +736,40 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_overview_switches_to_bounded_top_level_counts_above_threshold() {
+        let dir = std::env::temp_dir().join(format!("carnot-overview-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("big")).expect("mkdir big");
+        fs::create_dir_all(dir.join("small")).expect("mkdir small");
+        for i in 0..120 {
+            fs::write(dir.join(format!("big/f{i}.rs")), "").expect("write");
+        }
+        fs::write(dir.join("small/a.py"), "").expect("write py");
+        fs::write(dir.join("README.md"), "").expect("write readme");
+
+        let (overview, has_py) = build_project_overview(&dir);
+        let overview = overview.expect("overview");
+        assert!(
+            has_py,
+            "must still detect .py files in later top-level dirs"
+        );
+        assert!(overview.contains("README.md"), "{overview}");
+        assert!(overview.contains("big/ (100+ files)"), "{overview}");
+        assert!(overview.contains("small/ (1 files)"), "{overview}");
+
+        // Exactly 100 files (plus a skipped `target/` dir) must NOT display `+`.
+        let exact = std::env::temp_dir().join(format!("carnot-exact100-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(exact.join("pkg/target")).expect("mkdir");
+        for i in 0..100 {
+            fs::write(exact.join(format!("pkg/f{i}.rs")), "").expect("write");
+        }
+        let (ov_exact, _) = build_project_overview(&exact);
+        let ov_exact = ov_exact.expect("exact overview");
+        assert!(ov_exact.contains("pkg/ (100 files)"), "{ov_exact}");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&exact);
     }
 }

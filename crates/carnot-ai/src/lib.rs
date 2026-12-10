@@ -61,12 +61,16 @@ pub fn build_http_client_for_url(base_url: &str) -> reqwest::Client {
     if let Ok(client) = base().build() {
         return client;
     }
-    let certs: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-        .iter()
-        .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
-        .collect();
+    // Apple and Windows always have a system root store; minimal Linux images may not.
+    #[cfg(not(any(target_vendor = "apple", windows)))]
+    let base = || {
+        let certs: Vec<reqwest::Certificate> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .filter_map(|der| reqwest::Certificate::from_der(der.as_ref()).ok())
+            .collect();
+        base().tls_certs_only(certs)
+    };
     base()
-        .tls_certs_only(certs)
         .build()
         .expect("reqwest client with bundled webpki roots should always build")
 }

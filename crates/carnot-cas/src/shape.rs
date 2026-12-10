@@ -58,13 +58,13 @@ pub fn clean_terminal_noise(raw: &str) -> String {
     if repeat_count > 0 {
         let _ = write!(out, "\n  [... repeated {repeat_count} more times]");
     }
-    collapse_repeated_line_cycles(&out)
+    collapse_repeated_line_cycles(out)
 }
 
 /// Collapses contiguous repeating multi-line blocks (period `2..=6` repeated `>= 3` times,
 /// e.g. recursive Python/Node/Rust/Java stack traces) into one occurrence + summary marker
 /// using an O(1) bounded sliding window (`<= 18` borrowed slices, zero `Vec<String>` blowup).
-fn collapse_repeated_line_cycles(input: &str) -> String {
+fn collapse_repeated_line_cycles(input: String) -> String {
     use std::collections::VecDeque;
 
     const MAX_PERIOD: usize = 6;
@@ -152,7 +152,7 @@ fn collapse_repeated_line_cycles(input: &str) -> String {
         }
     }
 
-    if changed { out } else { input.to_string() }
+    if changed { out } else { input }
 }
 
 fn clip_line(line: &str, max_bytes: usize) -> &str {

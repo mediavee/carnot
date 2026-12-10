@@ -1,13 +1,36 @@
-//! Tree-sitter Tier-0 silent syntax delta & structural code outliner
-//! (Rust, Python, TypeScript/JS, Go).
+//! Tier-0 silent syntax delta & structural outliner (Rust, Python, TypeScript/JS, Go, plus
+//! Markdown headings, JSON keys and TOML tables).
 //!
-//! Controlled by the `syntax` Cargo feature (enabled by default). When compiled with
-//! `--no-default-features`, falls back to zero-cost no-op stubs without linking C grammars.
+//! The default build uses the dependency-free lexical engine (`lexical` module). The opt-in
+//! `syntax` Cargo feature parses the code languages with tree-sitter grammars instead (about
+//! 4.5 MB of C grammars in the binary).
+
+mod lexical;
 
 #[cfg(feature = "syntax")]
 mod imp {
+    use std::cell::RefCell;
     use std::path::Path;
-    use tree_sitter::{Language, Node, Parser};
+    use tree_sitter::{Language, Node, Parser, Tree};
+
+    thread_local! {
+        /// One parser per language and thread, reused across calls.
+        static PARSERS: RefCell<Vec<(SourceLang, Parser)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn parse(lang: SourceLang, src: &str) -> Option<Tree> {
+        PARSERS.with_borrow_mut(|parsers| {
+            let idx = if let Some(i) = parsers.iter().position(|(l, _)| *l == lang) {
+                i
+            } else {
+                let mut parser = Parser::new();
+                parser.set_language(&lang.language()).ok()?;
+                parsers.push((lang, parser));
+                parsers.len() - 1
+            };
+            parsers[idx].1.parse(src, None)
+        })
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum SourceLang {
@@ -43,11 +66,9 @@ mod imp {
     }
 
     /// Counts `ERROR` and `MISSING` syntax nodes and collects their 1-based line numbers.
-    pub fn parse_error_lines(path: &Path, src: &str) -> Option<Vec<usize>> {
+    pub(super) fn parse_error_lines(path: &Path, src: &str) -> Option<Vec<usize>> {
         let lang = SourceLang::from_path(path)?;
-        let mut parser = Parser::new();
-        parser.set_language(&lang.language()).ok()?;
-        let tree = parser.parse(src, None)?;
+        let tree = parse(lang, src)?;
         let mut lines = Vec::new();
         collect_errors(tree.root_node(), &mut lines);
         lines.sort_unstable();
@@ -67,57 +88,11 @@ mod imp {
         }
     }
 
-    /// Tier-0 silent syntax delta: returns `Some(warning)` ONLY when `after` introduces MORE
-    /// syntax error nodes than `before`. Includes up to 2 compact offending source lines so the
-    /// agent can repair immediately without an extra `Read` round-trip. Returns `None` (0 bytes!)
-    /// on clean edits.
-    pub(super) fn tree_sitter_regression_warning(
-        path: &Path,
-        before: Option<&str>,
-        after: &str,
-    ) -> Option<String> {
-        let after_errs = parse_error_lines(path, after)?;
-        let before_count = before
-            .and_then(|b| parse_error_lines(path, b))
-            .map_or(0, |v| v.len());
-        if after_errs.len() > before_count {
-            let sample: Vec<String> = after_errs.iter().take(6).map(usize::to_string).collect();
-            let lines: Vec<&str> = after.lines().collect();
-            let mut snippets = String::new();
-            for &ln in after_errs.iter().take(2) {
-                if let Some(src_line) = lines.get(ln.saturating_sub(1)) {
-                    let trimmed = src_line.trim();
-                    let clipped: String = if trimmed.chars().count() > 110 {
-                        let s: String = trimmed.chars().take(110).collect();
-                        format!("{s}…")
-                    } else {
-                        trimmed.to_string()
-                    };
-                    if !clipped.is_empty() {
-                        use std::fmt::Write as _;
-                        let _ = write!(snippets, "\n  L{ln}: {clipped}");
-                    }
-                }
-            }
-            Some(format!(
-                "[syntax-warning] {} now has {} parse error(s) (was {}) near line(s): {}{snippets}",
-                path.display(),
-                after_errs.len(),
-                before_count,
-                sample.join(", ")
-            ))
-        } else {
-            None
-        }
-    }
-
     /// Generates a compact symbol+line-range outline for large source files (>300 lines),
     /// saving 70–85% input tokens on initial orientation.
-    pub fn structural_outline(path: &Path, src: &str) -> Option<String> {
+    pub(super) fn structural_outline(path: &Path, src: &str) -> Option<String> {
         let lang = SourceLang::from_path(path)?;
-        let mut parser = Parser::new();
-        parser.set_language(&lang.language()).ok()?;
-        let tree = parser.parse(src, None)?;
+        let tree = parse(lang, src)?;
         let lines: Vec<&str> = src.lines().collect();
         let mut items = Vec::new();
         collect_outline_items(tree.root_node(), lang, &lines, 0, &mut items);
@@ -191,26 +166,14 @@ mod imp {
 
     /// Looks up one or more 1-based `(start_line, end_line)` spans for a symbol query
     /// (`name`, `Type::method`, or `Class.method`) using tree-sitter.
-    pub fn find_symbol_ranges(path: &Path, src: &str, query: &str) -> Vec<(usize, usize)> {
+    pub(super) fn find_symbol_ranges(path: &Path, src: &str, query: &str) -> Vec<(usize, usize)> {
         let Some(lang) = SourceLang::from_path(path) else {
             return Vec::new();
         };
-        let mut parser = Parser::new();
-        if parser.set_language(&lang.language()).is_err() {
-            return Vec::new();
-        }
-        let Some(tree) = parser.parse(src, None) else {
+        let Some(tree) = parse(lang, src) else {
             return Vec::new();
         };
-        let (want_parent, want_leaf) = if let Some((p, m)) = query.rsplit_once("::") {
-            let parent = p.rsplit("::").next().unwrap_or(p).trim();
-            (Some(parent), m.trim())
-        } else if let Some((p, m)) = query.rsplit_once('.') {
-            let parent = p.rsplit('.').next().unwrap_or(p).trim();
-            (Some(parent), m.trim())
-        } else {
-            (None, query.trim())
-        };
+        let (want_parent, want_leaf) = super::split_symbol_query(query);
         if want_leaf.is_empty() {
             return Vec::new();
         }
@@ -306,7 +269,95 @@ mod imp {
 }
 
 #[cfg(feature = "syntax")]
-pub use imp::{SourceLang, find_symbol_ranges, parse_error_lines, structural_outline};
+pub use imp::SourceLang;
+
+/// Splits a symbol query (`name`, `Type::method`, `Class.method`) into `(parent, leaf)`.
+fn split_symbol_query(query: &str) -> (Option<&str>, &str) {
+    if let Some((p, m)) = query.rsplit_once("::") {
+        (Some(p.rsplit("::").next().unwrap_or(p).trim()), m.trim())
+    } else if let Some((p, m)) = query.rsplit_once('.') {
+        (Some(p.rsplit('.').next().unwrap_or(p).trim()), m.trim())
+    } else {
+        (None, query.trim())
+    }
+}
+
+/// 1-based lines holding syntax errors (`None` for unsupported file types).
+pub fn parse_error_lines(path: &std::path::Path, src: &str) -> Option<Vec<usize>> {
+    #[cfg(feature = "syntax")]
+    if let Some(lines) = imp::parse_error_lines(path, src) {
+        return Some(lines);
+    }
+    lexical::parse_error_lines(path, src)
+}
+
+/// Generates a compact symbol+line-range outline for large source files (>300 lines),
+/// saving 70–85% input tokens on initial orientation.
+pub fn structural_outline(path: &std::path::Path, src: &str) -> Option<String> {
+    #[cfg(feature = "syntax")]
+    if SourceLang::from_path(path).is_some() {
+        return imp::structural_outline(path, src);
+    }
+    lexical::structural_outline(path, src)
+}
+
+/// Looks up 1-based `(start_line, end_line)` spans for a symbol query (`name`, `Type::method`,
+/// or `Class.method`; a heading, key or table name in Markdown/JSON/TOML).
+pub fn find_symbol_ranges(path: &std::path::Path, src: &str, query: &str) -> Vec<(usize, usize)> {
+    #[cfg(feature = "syntax")]
+    if SourceLang::from_path(path).is_some() {
+        return imp::find_symbol_ranges(path, src, query);
+    }
+    lexical::find_symbol_ranges(path, src, query)
+}
+
+/// Returns `Some(warning)` only when `after` has more syntax errors than `before`, with up to
+/// 2 offending lines so the agent can repair without an extra `Read`.
+fn code_regression_warning(
+    path: &std::path::Path,
+    before: Option<&str>,
+    after: &str,
+) -> Option<String> {
+    if !lexical::Lang::from_path(path)?.is_code() {
+        return None;
+    }
+    let after_errs = parse_error_lines(path, after)?;
+    // Clean result: no need to parse `before`.
+    if after_errs.is_empty() {
+        return None;
+    }
+    let before_count = before
+        .and_then(|b| parse_error_lines(path, b))
+        .map_or(0, |v| v.len());
+    if after_errs.len() <= before_count {
+        return None;
+    }
+    let sample: Vec<String> = after_errs.iter().take(6).map(usize::to_string).collect();
+    let lines: Vec<&str> = after.lines().collect();
+    let mut snippets = String::new();
+    for &ln in after_errs.iter().take(2) {
+        if let Some(src_line) = lines.get(ln.saturating_sub(1)) {
+            let trimmed = src_line.trim();
+            let clipped: String = if trimmed.chars().count() > 110 {
+                let s: String = trimmed.chars().take(110).collect();
+                format!("{s}…")
+            } else {
+                trimmed.to_string()
+            };
+            if !clipped.is_empty() {
+                use std::fmt::Write as _;
+                let _ = write!(snippets, "\n  L{ln}: {clipped}");
+            }
+        }
+    }
+    Some(format!(
+        "[syntax-warning] {} now has {} parse error(s) (was {}) near line(s): {}{snippets}",
+        path.display(),
+        after_errs.len(),
+        before_count,
+        sample.join(", ")
+    ))
+}
 
 /// Returns `true` for standard JSON-with-comments (JSONC) configuration filenames where strict
 /// RFC-8259 JSON parsing would emit false-positive syntax warnings.
@@ -435,8 +486,8 @@ fn structured_data_regression_warning(
     }
 }
 
-/// Tier-0 silent syntax delta across Rust/Python/TypeScript/Go (via tree-sitter when `syntax` is
-/// enabled) AND `.json`/`.toml` config files. Returns `None` (0 bytes!) on clean edits.
+/// Tier-0 silent syntax delta across Rust/Python/TypeScript/Go AND `.json`/`.toml` config
+/// files. Returns `None` (0 bytes!) on clean edits.
 pub fn syntax_regression_warning(
     path: &std::path::Path,
     before: Option<&str>,
@@ -445,36 +496,10 @@ pub fn syntax_regression_warning(
     if let Some(w) = structured_data_regression_warning(path, before, after) {
         return Some(w);
     }
-    #[cfg(feature = "syntax")]
-    {
-        imp::tree_sitter_regression_warning(path, before, after)
-    }
-    #[cfg(not(feature = "syntax"))]
-    {
-        None
-    }
+    code_regression_warning(path, before, after)
 }
 
-#[cfg(not(feature = "syntax"))]
-pub fn parse_error_lines(_path: &std::path::Path, _src: &str) -> Option<Vec<usize>> {
-    None
-}
-
-#[cfg(not(feature = "syntax"))]
-pub fn structural_outline(_path: &std::path::Path, _src: &str) -> Option<String> {
-    None
-}
-
-#[cfg(not(feature = "syntax"))]
-pub fn find_symbol_ranges(
-    _path: &std::path::Path,
-    _src: &str,
-    _symbol: &str,
-) -> Vec<(usize, usize)> {
-    Vec::new()
-}
-
-#[cfg(all(test, feature = "syntax"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;

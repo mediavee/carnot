@@ -1347,3 +1347,29 @@ async fn short_second_compaction_preserves_prior_working_handoff() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn incremental_prefix_hash_matches_full_recomputation() {
+    let msgs = vec![
+        Arc::new(Message::user_text("turn 1")),
+        Arc::new(Message::assistant_text("reply 1")),
+        Arc::new(Message::user_text("turn 2")),
+        Arc::new(Message::assistant_text("reply 2")),
+    ];
+    let mut h = blake3::Hasher::new();
+    crate::context::update_messages_prefix_hasher(&mut h, &msgs[..2]);
+    let refs: Vec<_> = msgs[..2].iter().map(Arc::downgrade).collect();
+    assert!(crate::context::prefix_arcs_unchanged(&refs, &msgs[..2]));
+
+    let mut cloned = h.clone();
+    crate::context::update_messages_prefix_hasher(&mut cloned, &msgs[2..]);
+    assert_eq!(
+        cloned.finalize().to_hex().to_string(),
+        crate::context::compute_messages_prefix_hash(&msgs)
+    );
+
+    // Replacing an Arc at index 0 is detected immediately by pointer check.
+    let mut mutated = msgs.clone();
+    mutated[0] = Arc::new(Message::user_text("turn 1 altered"));
+    assert!(!crate::context::prefix_arcs_unchanged(&refs, &mutated[..2]));
+}

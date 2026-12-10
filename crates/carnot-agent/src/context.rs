@@ -9,7 +9,7 @@ use carnot_ext::prefix_guard::static_system_prompt;
 use carnot_tools::ToolRegistry;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Formats a Unix timestamp (seconds since 1970-01-01 UTC) as `YYYY-MM-DD` using Howard
@@ -76,6 +76,12 @@ pub(crate) struct PrefixFingerprint {
     pub(crate) static_hash: String,
     pub(crate) msg_count: usize,
     pub(crate) msg_prefix_hash: String,
+    /// Incremental BLAKE3 state covering `messages[..msg_count]`; cloned and extended in O(1)
+    /// when only new messages are appended so long sessions never re-serialize full history.
+    pub(crate) msg_hasher: blake3::Hasher,
+    /// Weak pointers to the exact `Arc<Message>` instances hashed into `msg_hasher` (zero RAM
+    /// retention after compaction, zero ABA via `Weak::upgrade` + `Arc::ptr_eq`).
+    pub(crate) msg_refs: Vec<Weak<Message>>,
     /// Request parameters the provider renders into the cached prefix (thinking budget inputs).
     pub(crate) cached_params: String,
     /// Tokens the provider reported cached (read + written) for this request; `0` until usage.
@@ -114,15 +120,27 @@ pub(crate) fn compute_wire_static_hash(
     carnot_session::compute_wire_prefix_hash(static_system_prompt, wire_tools, native_web)
 }
 
-pub(crate) fn compute_messages_prefix_hash(messages: &[Arc<Message>]) -> String {
-    let mut h = blake3::Hasher::new();
+pub(crate) fn update_messages_prefix_hasher(h: &mut blake3::Hasher, messages: &[Arc<Message>]) {
     for m in messages {
         if let Ok(b) = serde_json::to_vec(m.as_ref()) {
             h.update(&(b.len() as u64).to_le_bytes());
             h.update(&b);
         }
     }
+}
+
+pub(crate) fn compute_messages_prefix_hash(messages: &[Arc<Message>]) -> String {
+    let mut h = blake3::Hasher::new();
+    update_messages_prefix_hasher(&mut h, messages);
     h.finalize().to_hex().to_string()
+}
+
+pub(crate) fn prefix_arcs_unchanged(prev_refs: &[Weak<Message>], slice: &[Arc<Message>]) -> bool {
+    prev_refs.len() == slice.len()
+        && prev_refs
+            .iter()
+            .zip(slice)
+            .all(|(w, cur)| w.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, cur)))
 }
 
 pub(crate) fn effective_static_system_prompt(config: &CarnotConfig) -> String {

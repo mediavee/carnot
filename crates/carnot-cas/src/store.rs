@@ -3,8 +3,11 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Metadata for an immutable text blob stored under `.carnot/h/<blake3>.log`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,7 +110,7 @@ impl CasStore {
             .map_or_else(|_| self.workspace_root.as_path(), |l| l.root.as_path())
     }
 
-    /// Stores raw bytes atomically (`tmp + sync_all + rename`) under their full 256-bit BLAKE3 key.
+    /// Stores raw bytes atomically (`tmp + rename`) under their full 256-bit BLAKE3 key.
     /// Supports both UTF-8 logs and arbitrary binary snapshots (used by atomic CAS Undo!).
     pub fn put_bytes(&self, bytes: &[u8]) -> Result<CasHandle> {
         let loc = self.resolve_location()?;
@@ -122,10 +125,16 @@ impl CasStore {
         let lines = bytes.iter().filter(|&&b| b == b'\n').count()
             + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
 
-        if path.exists()
-            && let Ok(existing) = fs::read(&path)
-            && blake3::hash(&existing).to_hex().as_str() == hash
+        // Dedup only on a verified digest: a truncated, torn or tampered blob of the right
+        // length must be replaced, or a later verified read (Undo) would fail.
+        if let Ok(mut existing) = open_for_mtime_refresh(&path)
+            && existing
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+            && file_has_digest(&mut existing, &hash)
         {
+            // Refresh mtime so the age-based GC never prunes a blob that is still being produced.
+            let _ = existing.set_modified(SystemTime::now());
             return Ok(CasHandle {
                 hash,
                 path,
@@ -135,19 +144,22 @@ impl CasStore {
             });
         }
 
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = loc.root.join(format!(
-            ".{hash}.{}.{}.tmp",
+            ".{hash}.{}.{}.{seq}.tmp",
             std::process::id(),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
+        // No fsync: a blob lost on power failure fails verification on read and is rewritten on the
+        // next put, so a disk barrier per spill buys nothing. The rename also atomically replaces
+        // a corrupt blob without a window where readers see no file.
+        fs::write(&tmp, bytes)?;
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
         }
-        fs::rename(&tmp, &path)?;
 
         Ok(CasHandle {
             hash,
@@ -158,7 +170,7 @@ impl CasStore {
         })
     }
 
-    /// Stores UTF-8 text atomically (`tmp + sync_all + rename`) under its full 256-bit BLAKE3 key.
+    /// Stores UTF-8 text atomically (`tmp + rename`) under its full 256-bit BLAKE3 key.
     pub fn put_text(&self, text: &str) -> Result<CasHandle> {
         let mut h = self.put_bytes(text.as_bytes())?;
         h.lines = text.lines().count();
@@ -210,13 +222,35 @@ impl CasStore {
     }
 }
 
+/// Opens a blob so its mtime can be set: Windows needs `FILE_WRITE_ATTRIBUTES`, which a
+/// read-only handle lacks.
+fn open_for_mtime_refresh(path: &Path) -> std::io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        OpenOptions::new().read(true).write(true).open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(path)
+    }
+}
+
+fn file_has_digest(file: &mut fs::File, hash: &str) -> bool {
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(file, &mut hasher).is_ok() && hasher.finalize().to_hex().as_str() == hash
+}
+
 fn gc_dir_older_than(dir: &Path, max_age: Duration) -> Result<usize> {
     let now = SystemTime::now();
     let mut removed = 0usize;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("log") {
+        // `.tmp` files are leftovers of writes interrupted before their rename.
+        if !matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("log" | "tmp")
+        ) {
             continue;
         }
         if let Ok(meta) = entry.metadata()
@@ -313,6 +347,68 @@ mod tests {
             "line1\nline2\n"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_repairs_same_size_corrupt_blob_by_atomic_replace() {
+        let dir = std::env::temp_dir().join(format!("carnot-cas-same-{}", uuid::Uuid::new_v4()));
+        let store = CasStore::open(&dir).expect("open cas");
+        let snapshot = b"fn undo_me() {}\n";
+        let h = store.put_bytes(snapshot).expect("put");
+
+        // Same length, wrong content: a length-only dedup would keep it.
+        let mut corrupt = snapshot.to_vec();
+        corrupt[0] ^= 0xff;
+        fs::write(&h.path, &corrupt).expect("corrupt");
+        assert!(store.get_bytes_verified(&h.hash).is_err());
+        assert!(
+            h.path.is_file(),
+            "a failed verified read leaves the blob for put to replace"
+        );
+        #[cfg(unix)]
+        let corrupt_ino = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&h.path).expect("m"));
+
+        let h2 = store.put_bytes(snapshot).expect("repair");
+        assert_eq!(h2.hash, h.hash);
+        assert_eq!(fs::read(&h.path).expect("read"), snapshot);
+        assert_eq!(store.get_bytes_verified(&h.hash).expect("undo"), snapshot);
+        #[cfg(unix)]
+        assert_ne!(
+            std::os::unix::fs::MetadataExt::ino(&fs::metadata(&h.path).expect("m")),
+            corrupt_ino,
+            "repair renames a fresh file over the corrupt one"
+        );
+        let leftovers = fs::read_dir(store.root())
+            .expect("ls")
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedup_put_refreshes_mtime_of_verified_blob() {
+        let dir = std::env::temp_dir().join(format!("carnot-cas-mtime-{}", uuid::Uuid::new_v4()));
+        let store = CasStore::open(&dir).expect("open cas");
+        let h = store.put_bytes(b"keep me").expect("put");
+        let old = SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+        open_for_mtime_refresh(&h.path)
+            .and_then(|f| f.set_modified(old))
+            .expect("age blob");
+        store.put_bytes(b"keep me").expect("dedup");
+        let mtime = fs::metadata(&h.path)
+            .and_then(|m| m.modified())
+            .expect("mtime");
+        assert!(
+            mtime > old + Duration::from_secs(24 * 3600),
+            "mtime refreshed"
+        );
+        assert_eq!(
+            store.gc_older_than(Duration::from_secs(3600)).expect("gc"),
+            0
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

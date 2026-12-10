@@ -20,6 +20,8 @@ path = "src/main.rs"
 [features]
 default = ["tui", "default-ext"]
 tui = ["dep:carnot-tui"]
+# Tree-sitter outlines and syntax checks for Rust/Python/TypeScript/Go (~4.5 MB of C grammars).
+syntax = ["carnot-tools/syntax"]
 ext-web = ["carnot/ext-web"]
 ext-lsp = ["carnot/ext-lsp"]
 ext-subagent = ["carnot/ext-subagent"]

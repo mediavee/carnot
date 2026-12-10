@@ -832,39 +832,40 @@ fn build_linux_bwrap_command(
 }
 
 /// Strictly validates a linked git worktree once on the host:
+///   - `.git` must hold exactly `gitdir: <path>` (git's own `read_gitfile` format)
 ///   - `gd` must lie outside `canonical_ws`
 ///   - `gd` must have layout `<cd>/worktrees/<name>` (so `cd == gd/../..`)
 ///   - `<gd>/gitdir` must reciprocally resolve to `<canonical_ws>/.git`
+///   - `<gd>/HEAD` must be a regular file naming a ref or an object id, and `cd/objects` and
+///     `cd/refs` must be real directories (not symlinks that redirect writes elsewhere)
 ///   - Only safe object/ref/worktree subdirs are returned — never `cd/config` or `cd/hooks`.
 fn resolve_verified_linked_git_dirs(canonical_ws: &Path) -> Vec<PathBuf> {
     let dot_git = canonical_ws.join(".git");
-    if !dot_git.is_file() {
+    if !std::fs::symlink_metadata(&dot_git).is_ok_and(|m| m.file_type().is_file()) {
         return Vec::new();
     }
-    let Ok(out) = host_safe_git_command(canonical_ws)
-        .args(["rev-parse", "--git-dir", "--git-common-dir"])
-        .output()
-    else {
+    // Read the `gitdir:` pointer and `commondir` directly (what `git rev-parse --git-dir
+    // --git-common-dir` resolves) instead of spawning `git` on every policy build.
+    let Ok(pointer) = std::fs::read_to_string(&dot_git) else {
         return Vec::new();
     };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let txt = String::from_utf8_lossy(&out.stdout);
-    let mut lines = txt.lines();
-    let (Some(gd_raw), Some(cd_raw)) = (lines.next(), lines.next()) else {
+    let Some(gd_raw) = parse_single_line_pointer(&pointer, "gitdir: ") else {
         return Vec::new();
     };
-    let resolve = |raw: &str| {
-        let p = PathBuf::from(raw.trim());
-        let abs = if p.is_absolute() {
-            p
-        } else {
-            canonical_ws.join(p)
-        };
+    let resolve = |base: &Path, raw: &str| {
+        let p = PathBuf::from(raw);
+        let abs = if p.is_absolute() { p } else { base.join(p) };
         abs.canonicalize().ok()
     };
-    let (Some(gd), Some(cd)) = (resolve(gd_raw), resolve(cd_raw)) else {
+    let Some(gd) = resolve(canonical_ws, gd_raw) else {
+        return Vec::new();
+    };
+    let cd = match std::fs::read_to_string(gd.join("commondir")) {
+        Ok(raw) => parse_single_line_pointer(&raw, "").and_then(|r| resolve(&gd, r)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(gd.clone()),
+        Err(_) => None,
+    };
+    let Some(cd) = cd else {
         return Vec::new();
     };
 
@@ -887,23 +888,96 @@ fn resolve_verified_linked_git_dirs(canonical_ws: &Path) -> Vec<PathBuf> {
     let Ok(back_ptr) = std::fs::read_to_string(gd.join("gitdir")) else {
         return Vec::new();
     };
-    let back_path = PathBuf::from(back_ptr.trim())
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from(back_ptr.trim()));
+    let Some(back_ptr) = parse_single_line_pointer(&back_ptr, "") else {
+        return Vec::new();
+    };
+    // `worktree.useRelativePaths` writes this pointer relative to `gd`.
+    let back_raw = gd.join(back_ptr);
+    let back_path = back_raw.canonicalize().unwrap_or(back_raw);
     let expected_dot_git = dot_git.canonicalize().unwrap_or(dot_git);
     if back_path != expected_dot_git {
         return Vec::new();
     }
+    if !is_valid_head_file(&gd.join("HEAD")) {
+        return Vec::new();
+    }
+    let is_real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
+    if !is_real_dir(&cd.join("objects")) || !is_real_dir(&cd.join("refs")) {
+        return Vec::new();
+    }
 
     // Open only `gd`, `cd/objects`, `cd/refs`, `cd/logs` — never `cd/config` or `cd/hooks`.
-    let mut dirs = vec![gd];
-    for sub in ["objects", "refs", "logs"] {
-        let p = cd.join(sub);
-        if p.exists() {
-            dirs.push(p);
-        }
+    let mut dirs = vec![gd, cd.join("objects"), cd.join("refs")];
+    let logs = cd.join("logs");
+    match std::fs::symlink_metadata(&logs) {
+        Ok(m) if m.file_type().is_dir() => dirs.push(logs),
+        // A symlinked or non-directory `logs` could redirect writes outside the repository.
+        Ok(_) => return Vec::new(),
+        Err(_) => {}
     }
     dirs
+}
+
+/// Parses a one-line git pointer file (`<prefix><value>` plus optional trailing newline),
+/// rejecting embedded NULs, extra lines and empty values.
+fn parse_single_line_pointer<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
+    let line = raw
+        .strip_suffix('\n')
+        .map_or(raw, |l| l.strip_suffix('\r').unwrap_or(l));
+    let value = line.strip_prefix(prefix)?;
+    if value.is_empty() || value.contains(['\0', '\n', '\r']) || value.trim() != value {
+        return None;
+    }
+    Some(value)
+}
+
+/// Whether `head` is a regular, non-symlink file holding `ref: refs/...` or a hex object id.
+fn is_valid_head_file(head: &Path) -> bool {
+    if !std::fs::symlink_metadata(head).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(head) else {
+        return false;
+    };
+    let Some(line) = parse_single_line_pointer(&raw, "") else {
+        return false;
+    };
+    if let Some(target) = line.strip_prefix("ref: ") {
+        return is_valid_git_refname(target);
+    }
+    matches!(line.len(), 40 | 64) && line.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validates a `refs/...` name against `git check-ref-format` rules so malformed or traversal
+/// ref targets in `HEAD` are rejected identically to Git.
+fn is_valid_git_refname(target: &str) -> bool {
+    let Some(rest) = target.strip_prefix("refs/") else {
+        return false;
+    };
+    if rest.is_empty()
+        || target.ends_with('/')
+        || target.ends_with('.')
+        || target.contains("..")
+        || target.contains("@{")
+    {
+        return false;
+    }
+    for component in rest.split('/') {
+        if component.is_empty()
+            || component.starts_with('.')
+            || Path::new(component)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+            || component.bytes().any(|b| {
+                b <= 0x20
+                    || b == 0x7f
+                    || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+            })
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Detects likely OS sandbox denial in stderr/stdout and returns a concise guidance note.
@@ -975,6 +1049,197 @@ mod tests {
         assert!(!cfg.contains("fsmonitor"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_real_linked_worktree_like_git_rev_parse() {
+        let has_git = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_git {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("carnot-wt-ok-{}", uuid::Uuid::new_v4()));
+        let main = base.join("main");
+        std::fs::create_dir_all(&main).expect("main");
+        let git = |args: &[&str], dir: &Path| {
+            std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("spawn git")
+        };
+        assert!(git(&["init", "-q"], &main).status.success(), "git init");
+        assert!(
+            git(&["commit", "-q", "--allow-empty", "-m", "i"], &main)
+                .status
+                .success(),
+            "git commit"
+        );
+        for (name, extra) in [("abs", None), ("rel", Some("--relative-paths"))] {
+            let wt = base.join(name);
+            let mut args = vec!["worktree", "add", "-q"];
+            args.extend(extra);
+            let wt_str = wt.to_string_lossy().to_string();
+            args.push(&wt_str);
+            let out = git(&args, &main);
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                // Only `--relative-paths` may be missing (git < 2.48); any other failure is real.
+                assert!(
+                    extra.is_some() && stderr.contains("relative-paths"),
+                    "{name} worktree add failed: {stderr}"
+                );
+                continue;
+            }
+            let out = host_safe_git_command(&wt)
+                .args(["rev-parse", "--git-dir", "--git-common-dir"])
+                .output()
+                .expect("rev-parse");
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut lines = txt.lines().map(|l| {
+                let p = PathBuf::from(l);
+                let p = if p.is_absolute() { p } else { wt.join(p) };
+                p.canonicalize().expect("canon")
+            });
+            let (gd, cd) = (lines.next().expect("gd"), lines.next().expect("cd"));
+            let mut expected = vec![gd];
+            expected.extend(
+                ["objects", "refs", "logs"]
+                    .iter()
+                    .map(|s| cd.join(s))
+                    .filter(|p| p.exists()),
+            );
+            let policy = SandboxPolicy::for_workspace(wt, true, false);
+            assert_eq!(policy.frozen_git_write_dirs, expected, "{name} worktree");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Builds a hand-made linked worktree `base/ws` whose common dir is `base/repo/.git`.
+    fn fake_linked_worktree(base: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let ws = base.join("ws");
+        let cd = base.join("repo/.git");
+        let gd = cd.join("worktrees/ws");
+        for d in [&ws, &gd, &cd.join("objects"), &cd.join("refs")] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        std::fs::write(ws.join(".git"), format!("gitdir: {}\n", gd.display())).expect("dotgit");
+        std::fs::write(
+            gd.join("gitdir"),
+            format!("{}\n", ws.join(".git").display()),
+        )
+        .expect("ptr");
+        std::fs::write(gd.join("commondir"), "../..\n").expect("commondir");
+        std::fs::write(gd.join("HEAD"), "ref: refs/heads/main\n").expect("head");
+        (ws, gd, cd)
+    }
+
+    #[test]
+    fn hand_built_linked_worktree_is_accepted() {
+        let base = std::env::temp_dir().join(format!("carnot-wt-hb-{}", uuid::Uuid::new_v4()));
+        let (ws, gd, cd) = fake_linked_worktree(&base);
+        let policy = SandboxPolicy::for_workspace(ws, true, false);
+        let canon = |p: PathBuf| p.canonicalize().expect("canon");
+        assert_eq!(
+            policy.frozen_git_write_dirs,
+            vec![canon(gd), canon(cd.join("objects")), canon(cd.join("refs"))]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rejects_malformed_gitfile_pointer() {
+        for bad in [
+            "gitdir:{gd}\n",
+            "gitdir: \n",
+            "",
+            "gitdir: {gd}\0\n",
+            "gitdir: {gd}\nextra\n",
+            "GITDIR: {gd}\n",
+            " gitdir: {gd}\n",
+        ] {
+            let base = std::env::temp_dir().join(format!("carnot-wt-bad-{}", uuid::Uuid::new_v4()));
+            let (ws, gd, _) = fake_linked_worktree(&base);
+            let content = bad.replace("{gd}", &gd.display().to_string());
+            std::fs::write(ws.join(".git"), content).expect("dotgit");
+            let policy = SandboxPolicy::for_workspace(ws, true, false);
+            assert!(
+                policy.frozen_git_write_dirs.is_empty(),
+                "pointer {bad:?} must be rejected"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_head() {
+        enum Head {
+            Missing,
+            Content(&'static str),
+            Dir,
+        }
+        for (label, head) in [
+            ("missing", Head::Missing),
+            ("empty", Head::Content("")),
+            ("garbage", Head::Content("not a ref\n")),
+            ("short sha", Head::Content("abc123\n")),
+            ("escaping ref", Head::Content("ref: refs/../../x\n")),
+            ("dir", Head::Dir),
+        ] {
+            let base =
+                std::env::temp_dir().join(format!("carnot-wt-head-{}", uuid::Uuid::new_v4()));
+            let (ws, gd, _) = fake_linked_worktree(&base);
+            let head_path = gd.join("HEAD");
+            std::fs::remove_file(&head_path).expect("rm head");
+            match head {
+                Head::Missing => {}
+                Head::Content(c) => std::fs::write(&head_path, c).expect("head"),
+                Head::Dir => std::fs::create_dir(&head_path).expect("head dir"),
+            }
+            let policy = SandboxPolicy::for_workspace(ws, true, false);
+            assert!(
+                policy.frozen_git_write_dirs.is_empty(),
+                "{label} HEAD must be rejected"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+        let base = std::env::temp_dir().join(format!("carnot-wt-sha-{}", uuid::Uuid::new_v4()));
+        let (ws, gd, _) = fake_linked_worktree(&base);
+        std::fs::write(gd.join("HEAD"), format!("{}\n", "a".repeat(40))).expect("head");
+        let policy = SandboxPolicy::for_workspace(ws, true, false);
+        assert!(!policy.frozen_git_write_dirs.is_empty(), "detached HEAD ok");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_head_objects_refs_or_logs() {
+        for target in ["HEAD", "objects", "refs", "logs"] {
+            let base = std::env::temp_dir().join(format!("carnot-wt-sym-{}", uuid::Uuid::new_v4()));
+            let (ws, gd, cd) = fake_linked_worktree(&base);
+            let elsewhere = base.join("elsewhere");
+            std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+            let link = if target == "HEAD" {
+                let real = elsewhere.join("HEAD");
+                std::fs::write(&real, "ref: refs/heads/main\n").expect("real head");
+                std::fs::remove_file(gd.join("HEAD")).expect("rm head");
+                (real, gd.join("HEAD"))
+            } else {
+                let p = cd.join(target);
+                let _ = std::fs::remove_dir(&p);
+                (elsewhere, p)
+            };
+            std::os::unix::fs::symlink(&link.0, &link.1).expect("symlink");
+            let policy = SandboxPolicy::for_workspace(ws, true, false);
+            assert!(
+                policy.frozen_git_write_dirs.is_empty(),
+                "symlinked {target} must be rejected"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     #[test]
@@ -1457,5 +1722,32 @@ mod tests {
             None
         );
         assert_eq!(parse_loopback_proxy_port("http://127.0.0.1"), None);
+    }
+
+    #[test]
+    fn valid_git_refname_matches_check_ref_format_rules() {
+        assert!(is_valid_git_refname("refs/heads/main"));
+        assert!(is_valid_git_refname("refs/heads/feat/perf-2"));
+        for bad in [
+            "HEAD",
+            "refs/",
+            "refs/heads/main/",
+            "refs/heads/main.",
+            "refs/heads/.hidden",
+            "refs/heads/a..b",
+            "refs/heads/a@{b}",
+            "refs/heads/a.lock",
+            "refs/heads/a//b",
+            "refs/heads/a b",
+            "refs/heads/a~1",
+            "refs/heads/a^2",
+            "refs/heads/a:b",
+            "refs/heads/a?b",
+            "refs/heads/a*b",
+            "refs/heads/a[b",
+            "refs/heads/a\\b",
+        ] {
+            assert!(!is_valid_git_refname(bad), "should reject {bad:?}");
+        }
     }
 }

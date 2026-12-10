@@ -96,7 +96,7 @@ mod tests {
         let cas = Arc::new(CasStore::open(&tmp).expect("cas"));
         let reg = crate::ToolRegistry::with_canonical_lid_tools(&cfg, cas);
 
-        // Read directory returns structural tree-sitter outline!
+        // Read directory returns a structural outline!
         let dir_out = reg
             .get("Read")
             .expect("Read")
