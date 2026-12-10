@@ -145,7 +145,7 @@ impl BashTool {
             .failures
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .observe(command, exit, raw);
+            .observe(exec_dir, command, exit, raw);
         let context = match &self.tracker {
             Some(tracker) if exit != 0 => diagnostics::diagnostic_context(
                 &self.workspace_root,
@@ -282,10 +282,12 @@ impl BashTool {
         let (exit_tx, exit_rx) = watch::channel::<Option<i32>>(None);
         let job = Arc::new(BackgroundJob {
             command: command.to_string(),
+            exec_dir: exec_dir.to_path_buf(),
             is_pty: true,
             redact_secrets: self.redact_cas_secrets,
             started: Instant::now(),
             output: Mutex::new(BoundedOutput::default()),
+            yielded_raw: Mutex::new(String::new()),
             progress: Mutex::new(ProgressSlot::new(progress)),
             pty: Some(Mutex::new(Some(PtyHandle {
                 writer,
@@ -434,14 +436,21 @@ impl BashTool {
                 compressor,
                 deduplicated,
             } = self.format_output(&job.command, &delta, exit.is_some())?;
-            if let Some(code) = exit {
+            let (delta_line, context) = if let Some(code) = exit {
                 if code != 0
                     && let Some(note) = annotate_sandbox_denial(&delta, &self.sandbox)
                 {
                     shaped.push_str(&note);
                 }
+                let combined_raw = job.take_combined_raw(&delta);
+                let followups =
+                    self.failure_followups(&job.command, &job.exec_dir, code, &combined_raw);
                 self.jobs.remove(job_id);
-            }
+                followups
+            } else {
+                job.append_yielded_raw(&delta);
+                (None, None)
+            };
             let status = match exit {
                 Some(code) => format!(
                     "[{job_id} finished exit={code} in {:.1}s]",
@@ -452,11 +461,20 @@ impl BashTool {
                     job.started.elapsed().as_secs_f64()
                 ),
             };
-            let body = if shaped.is_empty() {
-                status
-            } else {
-                format!("{shaped}\n{status}")
-            };
+            let mut body = String::with_capacity(shaped.len() + 128);
+            for part in [
+                delta_line.as_deref(),
+                Some(shaped.as_str()),
+                context.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|p| !p.is_empty())
+            {
+                body.push_str(part);
+                body.push('\n');
+            }
+            body.push_str(&status);
             return Ok(ToolOutput {
                 blocks: vec![carnot_core::ToolResultBlock::text(body)],
                 is_error: exit.is_some_and(|c| c != 0),
@@ -469,6 +487,7 @@ impl BashTool {
                     "bytes_saved": bytes_saved,
                     "compressor": compressor,
                     "deduplicated": deduplicated,
+                    "diagnostic_context": context.is_some(),
                 }),
             });
         }
@@ -568,10 +587,12 @@ impl BashTool {
             let (exit_tx, exit_rx) = watch::channel::<Option<i32>>(None);
             let job = Arc::new(BackgroundJob {
                 command: command.to_string(),
+                exec_dir: exec_dir.clone(),
                 is_pty: false,
                 redact_secrets: self.redact_cas_secrets,
                 started: Instant::now(),
                 output: Mutex::new(BoundedOutput::default()),
+                yielded_raw: Mutex::new(String::new()),
                 progress: Mutex::new(ProgressSlot::new(progress)),
                 pty: None,
                 exit_rx: exit_rx.clone(),
@@ -711,6 +732,7 @@ impl BashTool {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take_delta();
+            job.append_yielded_raw(&partial);
             let job_id = self.jobs.insert(Arc::clone(&job));
             let header = if partial.is_empty() {
                 String::new()

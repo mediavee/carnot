@@ -431,7 +431,7 @@ fn build_canonical_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "Read".into(),
-            description: "Read file (`N\\ttext`), image, or dir outline (`symbol`, `outline`). Unchanged re-reads stub; modified return a diff; `fresh` returns the full text.".into(),
+            description: "Read file (`N\\ttext`), image, or dir outline (`symbol`, `outline`). Unchanged re-reads stub; modified return a diff; `fresh` skips stubs/auto-outline.".into(),
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,

@@ -1425,26 +1425,60 @@ async fn resume_rehydrates_read_tracker_from_surviving_read_results() {
     .expect("resume");
     let lib = std::fs::canonicalize(dir.join("lib.rs")).expect("canon lib");
     let env = std::fs::canonicalize(dir.join(".env")).expect("canon env");
-    let tracker = agent2.tools.read_tracker.lock().expect("tracker");
-    let hash = *blake3::hash(changed.as_bytes()).as_bytes();
-    assert_eq!(
-        tracker.disk_hash(&lib),
-        Some(hash),
-        "current disk hash known after resume"
-    );
+    {
+        let tracker = agent2.tools.read_tracker.lock().expect("tracker");
+        let hash = *blake3::hash(changed.as_bytes()).as_bytes();
+        assert_eq!(
+            tracker.disk_hash(&lib),
+            Some(hash),
+            "current disk hash known after resume"
+        );
+        assert!(
+            tracker.is_range_viewed(&lib, &hash, 4, 20),
+            "unchanged lines seeded"
+        );
+        assert!(
+            !tracker.is_range_viewed(&lib, &hash, 3, 3),
+            "changed line not seeded"
+        );
+        assert!(
+            tracker.disk_hash(&env).is_none(),
+            "denied path never rehydrated"
+        );
+        assert!(
+            tracker.write_anchor_hash(&lib).is_none(),
+            "resumed Read must not unlock blind Write over external disk edits"
+        );
+    }
+
+    let write_out = agent2
+        .tools
+        .get("Write")
+        .expect("Write")
+        .execute(
+            json!({"file_path": "lib.rs", "content": "clobbered\n"}),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("write");
+    assert!(write_out.is_error, "blind Write must be refused on resume");
+    assert_eq!(write_out.details["write_blocked"], "unread");
+
+    let edit_unchanged = agent2
+        .tools
+        .get("Edit")
+        .expect("Edit")
+        .execute(
+            json!({"file_path": "lib.rs", "start_line": 5, "end_line": 5, "new_string": "pub fn item_5() -> usize { 500 }"}),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("edit unchanged");
     assert!(
-        tracker.is_range_viewed(&lib, &hash, 4, 20),
-        "unchanged lines seeded"
+        !edit_unchanged.is_error,
+        "line-range edit on unchanged line succeeds: {}",
+        edit_unchanged.text_only()
     );
-    assert!(
-        !tracker.is_range_viewed(&lib, &hash, 3, 3),
-        "changed line not seeded"
-    );
-    assert!(
-        tracker.disk_hash(&env).is_none(),
-        "denied path never rehydrated"
-    );
-    drop(tracker);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1530,4 +1564,102 @@ async fn compaction_keeps_disk_hashes_and_reinjects_edited_snippets() {
         out.text_only()
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn compaction_snippets_enforce_confinement_deny_policy_and_full_byte_budget() {
+    let dir = std::env::temp_dir().join(format!("carnot-compact-sec-{}", uuid::Uuid::new_v4()));
+    let outside = std::env::temp_dir().join(format!("carnot-compact-out-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("mkdir dir");
+    std::fs::create_dir_all(&outside).expect("mkdir outside");
+    std::fs::write(outside.join("secret.txt"), "OUTSIDE_LEAK_TOKEN\n").expect("write outside");
+    std::fs::write(dir.join("swapped.rs"), "pub fn ok() -> usize { 1 }\n").expect("write swapped");
+    std::fs::write(dir.join("denied.rs"), "pub fn secret() -> usize { 1 }\n").expect("write deny");
+    for i in 0..5 {
+        use std::fmt::Write as _;
+        let mut body = String::new();
+        for l in 1..=50 {
+            let _ = writeln!(
+                body,
+                "pub fn f{i}_line_{l}() -> &'static str {{ \"{l:0>60}\" }}"
+            );
+        }
+        std::fs::write(dir.join(format!("big_{i}.rs")), body).expect("write big");
+    }
+
+    let mut cfg = CarnotConfig::new(dir.clone());
+    cfg.modules.sandbox = false;
+    cfg.compaction_tail_budget_tokens = 0;
+    let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+    let tools = ToolRegistry::with_canonical_lid_tools(&cfg, cas);
+
+    // Record edits on all files via EditTool, then swap `swapped.rs` to an outside symlink
+    // and enforce a deny policy on `denied.rs` before compaction runs.
+    let edit = tools.get("Edit").expect("Edit");
+    for (name, old, new) in [
+        ("swapped.rs", "1", "2"),
+        ("denied.rs", "1", "2"),
+        ("big_0.rs", "f0_line_10", "f0_line_10_x"),
+        ("big_1.rs", "f1_line_10", "f1_line_10_x"),
+        ("big_2.rs", "f2_line_10", "f2_line_10_x"),
+        ("big_3.rs", "f3_line_10", "f3_line_10_x"),
+        ("big_4.rs", "f4_line_10", "f4_line_10_x"),
+    ] {
+        let res = edit
+            .execute(
+                json!({"file_path": name, "old_string": old, "new_string": new}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("edit");
+        assert!(!res.is_error, "edit {name} failed: {}", res.text_only());
+    }
+    std::fs::remove_file(dir.join("swapped.rs")).expect("rm swapped");
+    std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("swapped.rs"))
+        .expect("symlink outside");
+
+    // Also test with deny_workspace_paths blocking `denied.rs` + swapped symlink.
+    let mut cfg_deny = cfg.clone();
+    cfg_deny.deny_workspace_paths = vec!["denied.rs".into()];
+    let faux = Arc::new(FauxProvider::new(vec![
+        ScriptedTurn::text("ok"),
+        ScriptedTurn::text("## 1. Exact Constraints & Edge Cases\n- none"),
+    ]));
+    let agent = Agent::new(cfg_deny, faux, tools, Vec::new(), false).expect("agent");
+    agent.prompt("ping").await.expect("prompt");
+    agent.compact_now().await.expect("compact");
+
+    let summary = agent
+        .active_messages()
+        .await
+        .iter()
+        .map(|m| m.text_concat())
+        .find(|t| t.contains("[carnot:compaction"))
+        .expect("compaction summary");
+    assert!(
+        !summary.contains("OUTSIDE_LEAK_TOKEN"),
+        "symlink escape must never leak into compaction summary"
+    );
+    assert!(
+        !summary.contains("pub fn secret()"),
+        "denied file must never leak into compaction summary"
+    );
+    if let Some((_, tail)) = summary.split_once(
+        "Current text around the latest edits (current line numbers; editable directly):\n",
+    ) {
+        let section = tail
+            .split_once("Continue immediately from [carnot:task-handoff]")
+            .map_or(tail, |(s, _)| s);
+        let full_section_len =
+            "Current text around the latest edits (current line numbers; editable directly):\n"
+                .len()
+                + section.len();
+        assert!(
+            full_section_len <= 6_144,
+            "full snippet section including headers exceeded 6 KiB: {full_section_len} bytes"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
 }

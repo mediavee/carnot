@@ -384,10 +384,17 @@ struct EditSnippet {
     disk_hash: [u8; 32],
 }
 
+const EDIT_SNIPPETS_HEADER: &str =
+    "Current text around the latest edits (current line numbers; editable directly):\n";
+
 /// Numbered text around the latest change of up to 5 recently edited files (<= 40 lines and
-/// 1.5 KiB each, 6 KiB total), stopping before any line that harness-marker neutralization
-/// would alter so the shown text always equals the file.
-fn collect_edit_snippets(tools: &ToolRegistry, workspace_root: &Path) -> Vec<EditSnippet> {
+/// 1.5 KiB each, 6 KiB total including section and file headers), stopping before any line that
+/// harness-marker neutralization would alter so the shown text always equals the file.
+fn collect_edit_snippets(
+    tools: &ToolRegistry,
+    workspace_root: &Path,
+    deny_patterns: &[String],
+) -> Vec<EditSnippet> {
     const MAX_FILES: usize = 5;
     const MAX_LINES: usize = 40;
     const MAX_FILE_BYTES: usize = 1_536;
@@ -400,49 +407,68 @@ fn collect_edit_snippets(tools: &ToolRegistry, workspace_root: &Path) -> Vec<Edi
         .lock()
         .map(|g| g.edited_files_snapshot(MAX_FILES))
         .unwrap_or_default();
+    let deny = carnot_sandbox::WorkspaceDenyPolicy::from_patterns_fail_closed(deny_patterns);
     let ws_canon =
         std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-    let mut total = 0usize;
+    let mut total = EDIT_SNIPPETS_HEADER.len();
     let mut out = Vec::new();
     for file in edited {
-        if !std::fs::metadata(&file.path).is_ok_and(|m| m.is_file() && m.len() <= MAX_SOURCE_BYTES)
-        {
+        let Some(raw) = file.path.to_str() else {
             continue;
-        }
-        let Ok(content) = std::fs::read_to_string(&file.path) else {
+        };
+        let Some((path, content)) = carnot_tools::files::read_confined_utf8_bounded(
+            workspace_root,
+            &deny,
+            raw,
+            MAX_SOURCE_BYTES,
+        ) else {
             continue;
         };
         let all: Vec<&str> = content.lines().collect();
         if all.is_empty() {
             continue;
         }
+        let display = neutralize_harness_markers(
+            &path
+                .strip_prefix(&ws_canon)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/")
+                .replace(['\r', '\n'], " "),
+        );
         let first_changed = file.changed.0.clamp(1, all.len());
         let start = first_changed.saturating_sub(5).max(1);
+        let max_end = (start + MAX_LINES - 1).min(all.len());
+        let header_reserve = format!("{display} L{start}-L{max_end}:\n").len();
+        if header_reserve >= MAX_FILE_BYTES || total + header_reserve >= MAX_TOTAL_BYTES {
+            continue;
+        }
         let mut lines = Vec::new();
-        let mut bytes = 0usize;
+        let mut lines_bytes = 0usize;
         for (idx, line) in all.iter().enumerate().skip(start - 1).take(MAX_LINES) {
             let cost = (idx + 1).to_string().len() + line.len() + 2;
-            if bytes + cost > MAX_FILE_BYTES
+            if header_reserve + lines_bytes + cost > MAX_FILE_BYTES
                 || line.chars().count() > MAX_LINE_CHARS
+                || line.contains('\r')
                 || neutralize_harness_markers(line) != *line
             {
                 break;
             }
-            bytes += cost;
+            lines_bytes += cost;
             lines.push((*line).to_string());
         }
-        if lines.is_empty() || total + bytes > MAX_TOTAL_BYTES {
+        if lines.is_empty() {
             continue;
         }
-        total += bytes;
+        let rendered_len =
+            format!("{display} L{start}-L{}:\n", start + lines.len() - 1).len() + lines_bytes;
+        if rendered_len > MAX_FILE_BYTES || total + rendered_len > MAX_TOTAL_BYTES {
+            continue;
+        }
+        total += rendered_len;
         out.push(EditSnippet {
-            display: file
-                .path
-                .strip_prefix(&ws_canon)
-                .unwrap_or(&file.path)
-                .to_string_lossy()
-                .replace('\\', "/"),
-            path: file.path,
+            display,
+            path,
             start,
             lines,
             disk_hash: *blake3::hash(content.as_bytes()).as_bytes(),
@@ -936,16 +962,15 @@ pub(crate) async fn execute_compaction(
             let _ = writeln!(summary, "- `{}`", neutralize_harness_markers(c));
         }
     }
-    let snippets = collect_edit_snippets(tools, &config.workspace_root);
+    let snippets =
+        collect_edit_snippets(tools, &config.workspace_root, &config.deny_workspace_paths);
     if !snippets.is_empty() {
-        summary.push_str(
-            "Current text around the latest edits (current line numbers; editable directly):\n",
-        );
+        summary.push_str(EDIT_SNIPPETS_HEADER);
         for snip in &snippets {
             let _ = writeln!(
                 summary,
                 "{} L{}-L{}:",
-                neutralize_harness_markers(&snip.display),
+                snip.display,
                 snip.start,
                 snip.start + snip.lines.len() - 1
             );

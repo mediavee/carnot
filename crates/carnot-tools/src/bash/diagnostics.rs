@@ -2,7 +2,7 @@
 //! [`ReadTracker`] so the model can `Edit` them directly) and a per-command delta of failure
 //! signatures between consecutive runs.
 
-use crate::files::{reject_denied_workspace_path, resolve_confined_path};
+use crate::files::read_confined_utf8_bounded;
 use crate::tracker::ReadTracker;
 use carnot_sandbox::WorkspaceDenyPolicy;
 use regex::Regex;
@@ -92,8 +92,11 @@ pub(super) fn diagnostic_context(
         let start = line_no.saturating_sub(WINDOW_RADIUS).max(1);
         let end = (line_no + WINDOW_RADIUS).min(lines.len());
         let window = &lines[start - 1..end];
-        // Clipped lines would make the recorded view differ from what the model saw.
-        if window.iter().any(|l| l.chars().count() > MAX_LINE_CHARS) {
+        // Skip lines that are too long, contain raw carriage returns, or embed harness markers
+        // so the shown window is safe and matches the recorded ReadTracker view verbatim.
+        if window.iter().any(|l| {
+            l.chars().count() > MAX_LINE_CHARS || l.contains('\r') || l.contains("[carnot:")
+        }) {
             continue;
         }
         let file_hash = *blake3::hash(content.as_bytes()).as_bytes();
@@ -107,7 +110,9 @@ pub(super) fn diagnostic_context(
             .strip_prefix(&ws_canon)
             .unwrap_or(&path)
             .to_string_lossy()
-            .replace('\\', "/");
+            .replace('\\', "/")
+            .replace(['\r', '\n'], " ")
+            .replace("[carnot:", "[carnot_");
         let mut section = format!("{display}:{line_no}\n");
         for (i, l) in window.iter().enumerate() {
             let _ = writeln!(section, "{}\t{l}", start + i);
@@ -140,7 +145,7 @@ pub(super) fn diagnostic_context(
 }
 
 /// Resolves a reported path (relative to `exec_dir`, then to the workspace) to a confined,
-/// allowed, regular UTF-8 text file and returns its canonical path and content.
+/// allowed, regular UTF-8 text file via a single non-following descriptor read.
 fn load_site(
     workspace_root: &Path,
     exec_dir: &Path,
@@ -148,40 +153,61 @@ fn load_site(
     raw: &str,
 ) -> Option<(PathBuf, String)> {
     let raw_path = Path::new(raw);
-    let candidate = if raw_path.is_absolute() {
-        raw_path.to_path_buf()
-    } else {
-        [exec_dir.join(raw_path), workspace_root.join(raw_path)]
-            .into_iter()
-            .find(|p| p.is_file())?
-    };
-    let candidate_str = candidate.to_string_lossy();
-    let path = resolve_confined_path(workspace_root, &[], &candidate_str).ok()?;
-    reject_denied_workspace_path(workspace_root, deny, &candidate_str, &path).ok()?;
-    let meta = fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_SOURCE_BYTES {
-        return None;
+    if raw_path.is_absolute() {
+        return read_confined_utf8_bounded(workspace_root, deny, raw, MAX_SOURCE_BYTES);
     }
-    let bytes = fs::read(&path).ok()?;
-    if bytes[..bytes.len().min(8_192)].contains(&0) {
-        return None;
+    for candidate in [exec_dir.join(raw_path), workspace_root.join(raw_path)] {
+        let Some(candidate_str) = candidate.to_str() else {
+            continue;
+        };
+        if let Some(loaded) =
+            read_confined_utf8_bounded(workspace_root, deny, candidate_str, MAX_SOURCE_BYTES)
+        {
+            return Some(loaded);
+        }
     }
-    String::from_utf8(bytes).ok().map(|content| (path, content))
+    None
 }
 
 /// Failure signatures of the latest failing run of recent commands (bounded ring).
 #[derive(Debug, Default)]
 pub(super) struct FailureMemory {
-    entries: VecDeque<(String, BTreeSet<String>)>,
+    entries: VecDeque<((PathBuf, String), BTreeSet<String>)>,
 }
 
 const FAILURE_MEMORY_COMMANDS: usize = 16;
+const MAX_SIGS_PER_COMMAND: usize = 64;
+const MAX_SIG_BYTES: usize = 256;
+
+fn bound_signatures(sigs: BTreeSet<String>) -> BTreeSet<String> {
+    sigs.into_iter()
+        .take(MAX_SIGS_PER_COMMAND)
+        .map(|s| {
+            if s.len() <= MAX_SIG_BYTES {
+                s
+            } else {
+                let mut end = MAX_SIG_BYTES;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s[..end].to_string()
+            }
+        })
+        .collect()
+}
 
 impl FailureMemory {
-    /// Records the outcome of `command` and returns the delta line against its previous failing
-    /// run, if there was one.
-    pub(super) fn observe(&mut self, command: &str, exit: i32, output: &str) -> Option<String> {
-        let key = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    /// Records the outcome of `(exec_dir, command)` and returns the delta line against its
+    /// previous failing run, if there was one.
+    pub(super) fn observe(
+        &mut self,
+        exec_dir: &Path,
+        command: &str,
+        exit: i32,
+        output: &str,
+    ) -> Option<String> {
+        let dir_key = fs::canonicalize(exec_dir).unwrap_or_else(|_| exec_dir.to_path_buf());
+        let key = (dir_key, command.trim().to_string());
         let previous = self
             .entries
             .iter()
@@ -193,7 +219,7 @@ impl FailureMemory {
                 .filter(|p| !p.is_empty())
                 .map(|p| format!("[carnot:delta all {} previous failures fixed]", p.len()));
         }
-        let current = carnot_cas::failure_signatures(output);
+        let current = bound_signatures(carnot_cas::failure_signatures(output));
         let line = previous
             .filter(|p| !p.is_empty() || !current.is_empty())
             .map(|p| {

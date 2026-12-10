@@ -223,9 +223,10 @@ impl Tool for ReadTool {
                 let all_lines: Vec<&str> = content.lines().collect();
                 let total_lines = all_lines.len();
 
-                // Explicit outline or auto-outline large source files on a bare Read (no offset/limit/symbol)
+                // Explicit outline or auto-outline large source files on a bare Read (no offset/limit/symbol/fresh)
                 let do_outline = want_outline
-                    || (symbol.is_none()
+                    || (!fresh
+                        && symbol.is_none()
                         && offset.is_none()
                         && limit.is_none()
                         && total_lines > AUTO_OUTLINE_MIN_LINES);

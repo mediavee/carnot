@@ -5,6 +5,7 @@ use crate::ToolProgressSink;
 use portable_pty::MasterPty;
 use std::collections::HashMap;
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -193,12 +194,18 @@ pub(super) struct PtyHandle {
     pub(super) _master: Box<dyn MasterPty + Send>,
 }
 
+const MAX_YIELDED_FOLLOWUP_BYTES: usize = 256 * 1024;
+
 pub(super) struct BackgroundJob {
     pub(super) command: String,
+    pub(super) exec_dir: PathBuf,
     pub(super) is_pty: bool,
     pub(super) redact_secrets: bool,
     pub(super) started: Instant,
     pub(super) output: Mutex<BoundedOutput>,
+    /// Bounded tail of chunks already drained on earlier yields so completion can still compute
+    /// `[carnot:delta]` and `[carnot:diagnostic-context]` across the whole job.
+    pub(super) yielded_raw: Mutex<String>,
     pub(super) progress: Mutex<ProgressSlot>,
     pub(super) pty: Option<Mutex<Option<PtyHandle>>>,
     pub(super) exit_rx: watch::Receiver<Option<i32>>,
@@ -288,6 +295,37 @@ impl BackgroundJob {
                 ))
             }
         }
+    }
+
+    pub(super) fn append_yielded_raw(&self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut buf = self
+            .yielded_raw
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        buf.push_str(chunk);
+        if buf.len() > MAX_YIELDED_FOLLOWUP_BYTES {
+            let mut drop_n = buf.len() - MAX_YIELDED_FOLLOWUP_BYTES;
+            while drop_n < buf.len() && !buf.is_char_boundary(drop_n) {
+                drop_n += 1;
+            }
+            buf.drain(..drop_n);
+        }
+    }
+
+    pub(super) fn take_combined_raw(&self, final_chunk: &str) -> String {
+        let mut buf = self
+            .yielded_raw
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if buf.is_empty() {
+            return final_chunk.to_string();
+        }
+        let mut combined = std::mem::take(&mut *buf);
+        combined.push_str(final_chunk);
+        combined
     }
 
     pub(super) fn close_pty(&self) {

@@ -336,6 +336,7 @@ fn is_genuine_diagnostic_line(line: &str) -> bool {
     low.starts_with("error:")
         || low.starts_with("error[")
         || low.contains(": error:")
+        || low.contains(": error[")
         || low.contains(": error ts")
         || low.starts_with("failed ")
         || low.starts_with("fail ")
@@ -428,20 +429,54 @@ pub fn failure_signatures(output: &str) -> std::collections::BTreeSet<String> {
 struct DiagBlock<'a> {
     lines: Vec<&'a str>,
     warning: bool,
-    /// Normalized header for rustc `error`/`warning` blocks (`None` for failures sections etc.).
-    signature: Option<String>,
+    /// True for rustc `error`/`warning` diagnostic blocks eligible for deduplication.
+    rustc_diag: bool,
 }
 
 /// Appends a non-diagnostic kept line, extending the previous plain block when possible.
 fn push_line<'a>(blocks: &mut Vec<DiagBlock<'a>>, line: &'a str, warning: bool) {
     match blocks.last_mut() {
-        Some(b) if b.signature.is_none() && b.warning == warning => b.lines.push(line),
+        Some(b) if !b.rustc_diag && b.warning == warning => b.lines.push(line),
         _ => blocks.push(DiagBlock {
             lines: vec![line],
             warning,
-            signature: None,
+            rustc_diag: false,
         }),
     }
+}
+
+/// Computes a lossless deduplication key for a rustc diagnostic block: normalized header + file
+/// path + normalized note/help/caret-label lines, so diagnostics targeting different files or
+/// carrying different expected/found notes are never collapsed together.
+fn rustc_block_signature(block: &DiagBlock<'_>) -> Option<String> {
+    if !block.rustc_diag {
+        return None;
+    }
+    let header = block.lines.first()?.trim();
+    let mut sig = normalize_volatile_tokens(header);
+    if let Some(file) = block
+        .lines
+        .iter()
+        .find_map(|l| rustc_location(l))
+        .and_then(|loc| loc.rsplit_once(':').map(|(f, _)| f))
+    {
+        let _ = write!(sig, "\n@{file}");
+    }
+    for line in block.lines.iter().skip(1) {
+        let t = line.trim();
+        if t.starts_with('=') || t.starts_with("note:") || t.starts_with("help:") {
+            let _ = write!(sig, "\n{}", normalize_volatile_tokens(t));
+        } else if let Some((_, after)) = t.split_once('|') {
+            let a = after.trim();
+            if a.starts_with('^') || a.starts_with('-') {
+                let label = a.trim_start_matches(['^', '-']).trim();
+                if !label.is_empty() {
+                    let _ = write!(sig, "\n^{}", normalize_volatile_tokens(label));
+                }
+            }
+        }
+    }
+    Some(sig)
 }
 
 /// Deterministic, lossless-diagnostic compressor for `cargo test|check|build|clippy`.
@@ -480,7 +515,7 @@ fn compress_cargo(cleaned: &str) -> Option<(String, &'static str)> {
         if trim == "running 0 tests" {
             // Drop the empty suite together with its `Running`/`Doc-tests` header.
             if let Some(b) = blocks.last_mut()
-                && b.signature.is_none()
+                && !b.rustc_diag
                 && b.lines.last().is_some_and(|l| {
                     let t = l.trim_start();
                     t.starts_with("Running ") || t.starts_with("Doc-tests ")
@@ -523,7 +558,7 @@ fn compress_cargo(cleaned: &str) -> Option<(String, &'static str)> {
             blocks.push(DiagBlock {
                 lines: vec![line],
                 warning: is_warning,
-                signature: rustc_header.then(|| normalize_volatile_tokens(trim)),
+                rustc_diag: rustc_header,
             });
             continue;
         }
@@ -556,12 +591,14 @@ fn compress_cargo(cleaned: &str) -> Option<(String, &'static str)> {
         }
     }
 
-    // Group repeated rustc diagnostics: keep the first block, count the rest.
+    // Group repeated rustc diagnostics with identical header, file, and notes/labels:
+    // keep the first block verbatim and summarize the rest.
+    let signatures: Vec<Option<String>> = blocks.iter().map(rustc_block_signature).collect();
     let mut first_by_sig: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     let mut repeats: Vec<usize> = vec![1; blocks.len()];
     let mut keep: Vec<bool> = vec![true; blocks.len()];
-    for (idx, block) in blocks.iter().enumerate() {
-        if let Some(sig) = block.signature.as_deref() {
+    for (idx, sig_opt) in signatures.iter().enumerate() {
+        if let Some(sig) = sig_opt.as_deref() {
             if let Some(&first) = first_by_sig.get(sig) {
                 repeats[first] += 1;
                 keep[idx] = false;
@@ -1391,6 +1428,45 @@ mod tests {
         );
         assert!(!out.contains("Running unittests"), "{out}");
         assert!(out.contains("could not compile"), "{out}");
+    }
+
+    #[test]
+    fn cargo_compressor_keeps_distinct_files_and_notes_separate() {
+        let log = concat!(
+            "   Compiling app v0.1.0\n",
+            "   Compiling dep1 v0.1.0\n",
+            "   Compiling dep2 v0.1.0\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/a.rs:10:9\n",
+            "   |\n",
+            "10 |     let x: u8 = \"s\";\n",
+            "   |                 ^^^ expected `u8`, found `&str`\n",
+            "\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/b.rs:42:9\n",
+            "   |\n",
+            "42 |     let y: u8 = \"s\";\n",
+            "   |                 ^^^ expected `u8`, found `&str`\n",
+            "\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/a.rs:25:9\n",
+            "   |\n",
+            "25 |     let z: bool = 1;\n",
+            "   |                   ^ expected `bool`, found integer\n",
+            "\n",
+        );
+        let (out, name) = compress_cargo(&clean_terminal_noise(log)).expect("compressed");
+        assert_eq!(name, "cargo");
+        assert!(out.contains("--> src/a.rs:10:9"), "{out}");
+        assert!(
+            out.contains("--> src/b.rs:42:9"),
+            "distinct file kept: {out}"
+        );
+        assert!(
+            out.contains("--> src/a.rs:25:9") && out.contains("expected `bool`"),
+            "distinct note kept: {out}"
+        );
+        assert!(!out.contains("repeated diagnostics grouped"), "{out}");
     }
 
     #[test]

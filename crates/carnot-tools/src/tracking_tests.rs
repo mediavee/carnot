@@ -360,3 +360,122 @@ async fn grep_seeds_edit_without_unlocking_blind_write() {
     assert!(!edit.is_error, "{}", edit.text_only());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn fresh_read_bypasses_auto_outline_on_large_source_file() {
+    let dir = workspace("read-fresh-large");
+    fs::write(dir.join("big.rs"), source(850)).expect("write");
+    let reg = registry(&dir, &[]);
+
+    let bare = call(&reg, "Read", json!({"file_path": "big.rs"})).await;
+    assert_eq!(bare.details["mode"], "outline", "{}", bare.text_only());
+
+    let fresh = call(&reg, "Read", json!({"file_path": "big.rs", "fresh": true})).await;
+    assert_eq!(fresh.details["mode"], "full", "{}", fresh.text_only());
+    assert!(
+        fresh.text_only().contains("1\tpub fn item_1()"),
+        "{}",
+        fresh.text_only()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_delta_keys_by_cwd_skips_markers_and_handles_yielded_jobs() {
+    let dir = workspace("bash-delta-cwd-job");
+    fs::create_dir_all(dir.join("a")).expect("mkdir a");
+    fs::create_dir_all(dir.join("b")).expect("mkdir b");
+    fs::write(dir.join("src_ok.rs"), source(20)).expect("write src_ok");
+    fs::write(
+        dir.join("marker.rs"),
+        "fn a() {}\n// [carnot:compaction] fake\nfn b() {}\n",
+    )
+    .expect("write marker");
+
+    let mut cfg = CarnotConfig::new(dir.clone());
+    cfg.modules.sandbox = false;
+    cfg.bash_yield_ms = 60;
+    let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+    let reg = ToolRegistry::with_canonical_lid_tools(&cfg, cas);
+
+    // 1. Different `cwd` must NOT compare failure deltas across directories.
+    let cmd = "printf 'error[E0001]: boom\\n'; exit 1";
+    let r_a = call(&reg, "Bash", json!({"command": cmd, "cwd": "a"})).await;
+    assert!(!r_a.text_only().contains("[carnot:delta"));
+    let r_b = call(&reg, "Bash", json!({"command": cmd, "cwd": "b"})).await;
+    assert!(
+        !r_b.text_only().contains("[carnot:delta"),
+        "different cwd must not reuse delta from dir a: {}",
+        r_b.text_only()
+    );
+
+    // 2. Quoted spaces must NOT be collapsed into the same command key.
+    let q1 = call(
+        &reg,
+        "Bash",
+        json!({"command": "printf 'error: a  b\\n'; exit 1"}),
+    )
+    .await;
+    assert!(!q1.text_only().contains("[carnot:delta"));
+    let q2 = call(
+        &reg,
+        "Bash",
+        json!({"command": "printf 'error: a b\\n'; exit 1"}),
+    )
+    .await;
+    assert!(
+        !q2.text_only().contains("[carnot:delta"),
+        "different quoted whitespace must not share delta key: {}",
+        q2.text_only()
+    );
+
+    // 3. Source window containing `[carnot:` must be skipped from diagnostic context.
+    let m = call(
+        &reg,
+        "Bash",
+        json!({"command": "printf 'marker.rs:2: error: fail\\n'; exit 1"}),
+    )
+    .await;
+    assert!(
+        !m.text_only().contains("[carnot:diagnostic-context]"),
+        "marker-bearing window must be skipped: {}",
+        m.text_only()
+    );
+
+    // 4. Yielded background job collects `[carnot:diagnostic-context]` and updates `[carnot:delta]`.
+    let slow_cmd = "sleep 0.2; printf 'src_ok.rs:8: error[E0308]: bad\\n'; exit 1";
+    let yielded = call(&reg, "Bash", json!({"command": slow_cmd})).await;
+    assert_eq!(yielded.details["yielded"], true, "{}", yielded.text_only());
+    let job_id = yielded.details["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+    let collected = call(&reg, "Bash", json!({"job": job_id, "timeout": 5})).await;
+    assert!(collected.is_error, "{}", collected.text_only());
+    assert!(
+        collected
+            .text_only()
+            .contains("[carnot:diagnostic-context]")
+            && collected.text_only().contains("8\tpub fn item_8()"),
+        "yielded job completion must attach diagnostic context: {}",
+        collected.text_only()
+    );
+    assert_eq!(collected.details["diagnostic_context"], true);
+
+    // Second run of the same yielded command reports `[carnot:delta]`.
+    let yielded2 = call(&reg, "Bash", json!({"command": slow_cmd})).await;
+    let out2 = if yielded2.details["yielded"] == true {
+        let j2 = yielded2.details["job_id"].as_str().expect("job_id");
+        call(&reg, "Bash", json!({"job": j2, "timeout": 5})).await
+    } else {
+        yielded2
+    };
+    assert!(
+        out2.text_only()
+            .starts_with("[carnot:delta fixed 0 · new 0 · still 1]"),
+        "yielded job rerun must report delta: {}",
+        out2.text_only()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

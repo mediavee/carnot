@@ -376,7 +376,7 @@ fn rank_and_trim(
         let (ra, ta) = file_rank[a.file];
         let (rb, tb) = file_rank[b.file];
         ra.cmp(&rb)
-            .then_with(|| is_definition(&b.text).cmp(&is_definition(&a.text)))
+            .then_with(|| b.is_def.cmp(&a.is_def))
             .then_with(|| ta.cmp(&tb))
             .then_with(|| files[a.file].rel.cmp(&files[b.file].rel))
             .then_with(|| a.line_no.cmp(&b.line_no))
@@ -439,6 +439,23 @@ fn is_definition(line: &str) -> bool {
     KEYWORDS.iter().any(|k| t.starts_with(k))
 }
 
+/// Line text bounded at collection time so minified files never bloat memory before rendering.
+#[derive(Debug)]
+struct ClippedLine {
+    text: String,
+    clipped: bool,
+}
+
+impl ClippedLine {
+    fn from_raw(line: &str) -> Self {
+        let (text, clipped) = clip_line(line);
+        Self {
+            text: text.into_owned(),
+            clipped,
+        }
+    }
+}
+
 fn clip_line(line: &str) -> (std::borrow::Cow<'_, str>, bool) {
     if line.chars().count() > MAX_LINE_CHARS {
         let s: String = line.chars().take(MAX_LINE_CHARS).collect();
@@ -464,9 +481,9 @@ fn render_and_seed(
         });
         lines.push(c.line_no);
     }
-    let match_text: HashMap<(usize, usize), &str> = shown
+    let match_line: HashMap<(usize, usize), &ClippedLine> = shown
         .iter()
-        .map(|c| ((c.file, c.line_no), c.text.as_str()))
+        .map(|c| ((c.file, c.line_no), &c.line))
         .collect();
 
     let mut out = String::new();
@@ -475,16 +492,16 @@ fn render_and_seed(
         let file = &files[file_idx];
         let mut matches = per_file.remove(&file_idx).unwrap_or_default();
         matches.sort_unstable();
-        // line -> (text, is_match), in line order.
-        let mut lines: BTreeMap<usize, (&str, bool)> = BTreeMap::new();
+        // line -> (clipped line, is_match), in line order.
+        let mut lines: BTreeMap<usize, (&ClippedLine, bool)> = BTreeMap::new();
         for &ln in &matches {
             for ctx in ln.saturating_sub(file.context_lines)..=ln + file.context_lines {
-                if let Some(text) = file.context.get(&ctx) {
-                    lines.entry(ctx).or_insert((text.as_str(), false));
+                if let Some(cl) = file.context.get(&ctx) {
+                    lines.entry(ctx).or_insert((cl, false));
                 }
             }
-            if let Some(&text) = match_text.get(&(file_idx, ln)) {
-                lines.insert(ln, (text, true));
+            if let Some(&cl) = match_line.get(&(file_idx, ln)) {
+                lines.insert(ln, (cl, true));
             }
         }
         if !out.is_empty() {
@@ -493,16 +510,15 @@ fn render_and_seed(
         let _ = write!(out, "{}:", file.rel);
         let mut prev: Option<usize> = None;
         let mut seed: Vec<(usize, &str)> = Vec::with_capacity(lines.len());
-        for (&ln, &(text, is_match)) in &lines {
+        for (&ln, &(cl, is_match)) in &lines {
             if prev.is_some_and(|p| ln > p + 1) {
                 out.push_str("\n  --");
             }
             prev = Some(ln);
-            let (clipped, was_clipped) = clip_line(text);
             let sep = if is_match { ':' } else { '-' };
-            let _ = write!(out, "\n  L{ln}{sep} {clipped}");
-            if !was_clipped {
-                seed.push((ln, text));
+            let _ = write!(out, "\n  L{ln}{sep} {}", cl.text);
+            if !cl.clipped {
+                seed.push((ln, cl.text.as_str()));
             }
         }
         if let Some(g) = guard.as_mut() {
@@ -577,12 +593,13 @@ struct SearchState<'a> {
     truncated: bool,
 }
 
-/// One matching line (raw text) of `files[file]`.
+/// One matching line (clipped at collection time) of `files[file]`.
 #[derive(Debug)]
 struct Candidate {
     file: usize,
     line_no: usize,
-    text: String,
+    line: ClippedLine,
+    is_def: bool,
 }
 
 /// A file with at least one candidate.
@@ -593,8 +610,8 @@ struct HitFile {
     path: PathBuf,
     hash: [u8; 32],
     context_lines: usize,
-    /// Context lines around this file's candidates.
-    context: BTreeMap<usize, String>,
+    /// Clipped context lines around this file's candidates.
+    context: BTreeMap<usize, ClippedLine>,
 }
 
 impl SearchState<'_> {
@@ -699,7 +716,7 @@ impl SearchState<'_> {
                 for ln in lo..=hi {
                     context
                         .entry(ln)
-                        .or_insert_with(|| lines[ln - 1].to_string());
+                        .or_insert_with(|| ClippedLine::from_raw(lines[ln - 1]));
                 }
             }
         }
@@ -758,7 +775,8 @@ impl SearchState<'_> {
         self.candidates.push(Candidate {
             file: self.files.len(),
             line_no,
-            text: line.to_string(),
+            line: ClippedLine::from_raw(line),
+            is_def: is_definition(line),
         });
         true
     }
@@ -854,7 +872,7 @@ mod tests {
                 let found: Vec<String> = state
                     .candidates
                     .iter()
-                    .map(|c| format!("{}:{}: {}", state.files[c.file].rel, c.line_no, c.text))
+                    .map(|c| format!("{}:{}: {}", state.files[c.file].rel, c.line_no, c.line.text))
                     .collect();
                 assert_eq!(
                     found,
@@ -1128,5 +1146,41 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&outer);
+    }
+
+    #[tokio::test]
+    async fn grep_clips_oversized_lines_at_collection_time_and_skips_seeding_them() {
+        let dir = std::env::temp_dir().join(format!("carnot-grep-clip-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let huge_ctx = format!("// {}", "c".repeat(20_000));
+        let huge_match = format!("fn needle_big() {{ /* {} */ }}", "x".repeat(20_000));
+        fs::write(dir.join("min.rs"), format!("{huge_ctx}\n{huge_match}\n")).expect("write");
+
+        let tracker = Arc::new(Mutex::new(ReadTracker::new()));
+        let grep = GrepTool::new(dir.clone(), Vec::new()).with_read_tracker(Arc::clone(&tracker));
+        let out = grep
+            .execute(
+                json!({"pattern": "needle_big", "context": 1}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("exec");
+        let txt = out.text_only();
+        assert!(txt.contains("needle_big"), "got: {txt}");
+        assert!(txt.len() < 1_024, "output must stay clipped: {}", txt.len());
+
+        let path = fs::canonicalize(dir.join("min.rs")).expect("canon");
+        let bytes = fs::read(&path).expect("read");
+        let hash = *blake3::hash(&bytes).as_bytes();
+        let guard = tracker.lock().expect("lock");
+        assert!(
+            !guard.is_range_viewed(&path, &hash, 2, 2),
+            "clipped match line must not be seeded into ReadTracker"
+        );
+        assert!(
+            !guard.is_range_viewed(&path, &hash, 1, 1),
+            "clipped context line must not be seeded into ReadTracker"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

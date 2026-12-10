@@ -4,7 +4,7 @@ use carnot_core::Result;
 use carnot_sandbox::WorkspaceDenyPolicy;
 use serde_json::Value;
 use std::fs;
-use std::io::Write;
+use std::io::{Read as _, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// Detects binary raster image formats by magic bytes (PNG, JPEG, GIF87a/89a, WebP).
@@ -236,6 +236,87 @@ pub(crate) fn reject_denied_workspace_path(
         ));
     }
     Ok(())
+}
+
+/// Opens a regular file strictly confined inside `workspace_root` and allowed by `deny`,
+/// preventing symlink-swap races and FIFO hangs, then reads at most `max_bytes` of UTF-8 text
+/// from that same open descriptor.
+pub fn read_confined_utf8_bounded(
+    workspace_root: &Path,
+    deny: &WorkspaceDenyPolicy,
+    raw_path: &str,
+    max_bytes: u64,
+) -> Option<(PathBuf, String)> {
+    let path = resolve_confined_path(workspace_root, &[], raw_path).ok()?;
+    reject_denied_workspace_path(workspace_root, deny, raw_path, &path).ok()?;
+    let ws_canon = fs::canonicalize(workspace_root).ok()?;
+    let rel = path.strip_prefix(&ws_canon).ok()?;
+
+    let file = open_confined_nofollow(&ws_canon, &path, rel)?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+
+    let cap = usize::try_from(meta.len()).unwrap_or(0).min(64 * 1024);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if (bytes.len() as u64) > max_bytes || bytes[..bytes.len().min(8_192)].contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok().map(|text| (path, text))
+}
+
+#[cfg(unix)]
+fn open_confined_nofollow(ws_canon: &Path, _path: &Path, rel: &Path) -> Option<fs::File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    let mut comps = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(seg) => comps.push(seg),
+            _ => return None,
+        }
+    }
+    let (leaf, parents) = comps.split_last()?;
+    let mut dir_fd = open(
+        ws_canon,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    for parent in parents {
+        dir_fd = openat(
+            &dir_fd,
+            *parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+    }
+    // `NONBLOCK` ensures a concurrently swapped FIFO cannot stall the open before `is_file()`.
+    let fd = openat(
+        &dir_fd,
+        *leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    Some(fs::File::from(fd))
+}
+
+#[cfg(not(unix))]
+fn open_confined_nofollow(_ws_canon: &Path, path: &Path, rel: &Path) -> Option<fs::File> {
+    if rel.components().any(|c| !matches!(c, Component::Normal(_))) || rel.as_os_str().is_empty() {
+        return None;
+    }
+    let sym = fs::symlink_metadata(path).ok()?;
+    if !sym.file_type().is_file() {
+        return None;
+    }
+    fs::File::open(path).ok()
 }
 
 /// Symlink-safe, permission-preserving atomic write with temp cleanup on failure.

@@ -16,6 +16,7 @@ use similar::{ChangeTag, DiffOp, TextDiff};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 tokio::task_local! {
@@ -118,6 +119,39 @@ struct LastSlice {
     seq: u64,
 }
 
+/// Lock-free `Send + Sync + Clone` slot for the last stubbed `(start, end)` range so
+/// `ReadTracker::check_reread` keeps its `&self` signature while preventing consecutive stubs.
+#[derive(Debug, Default)]
+struct StubCell(AtomicU64);
+
+impl Clone for StubCell {
+    fn clone(&self) -> Self {
+        Self(AtomicU64::new(self.0.load(Ordering::Relaxed)))
+    }
+}
+
+impl StubCell {
+    fn get(&self) -> Option<(usize, usize)> {
+        let packed = self.0.load(Ordering::Relaxed);
+        if packed == 0 {
+            None
+        } else {
+            Some(((packed >> 32) as usize, (packed & 0xFFFF_FFFF) as usize))
+        }
+    }
+
+    fn set(&self, range: Option<(usize, usize)>) {
+        let packed = match range {
+            Some((s, e)) if s >= 1 => match (u32::try_from(s), u32::try_from(e)) {
+                (Ok(s32), Ok(e32)) => (u64::from(s32) << 32) | u64::from(e32),
+                _ => 0,
+            },
+            _ => 0,
+        };
+        self.0.store(packed, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TrackedFile {
     /// Full-file BLAKE3 digest last observed/written by the harness.
@@ -135,7 +169,7 @@ pub struct TrackedFile {
     /// Sequence number and changed line range (current coordinates) of the latest mutation.
     last_edit: Option<(u64, (usize, usize))>,
     /// Range of the last `UnchangedStub`; an identical follow-up read gets the full text.
-    last_stub: Option<(usize, usize)>,
+    last_stub: StubCell,
     /// True only when an explicit `Read`/`Edit`/`Write` observed this exact `disk_hash`.
     /// Partial snippets from `Grep` or `Bash` diagnostics seed `view` for targeted `Edit`
     /// without unlocking whole-file `Write` overwrites.
@@ -152,7 +186,7 @@ impl TrackedFile {
             path: path.to_path_buf(),
             last_view_seq: 0,
             last_edit: None,
-            last_stub: None,
+            last_stub: StubCell::default(),
             write_anchored: false,
         }
     }
@@ -327,7 +361,7 @@ impl ReadTracker {
             f.view.clear();
             f.view_disk_hash = None;
             f.last_slice = None;
-            f.last_stub = None;
+            f.last_stub.set(None);
             f.last_view_seq = 0;
         }
         self.raw_bytes = 0;
@@ -462,7 +496,7 @@ impl ReadTracker {
         entry.disk_hash = after_hash;
         entry.write_anchored = true;
         entry.last_edit = Some((seq, changed));
-        entry.last_stub = None;
+        entry.last_stub.set(None);
 
         if entry.view_disk_hash == Some(before_hash) && !entry.view.is_empty() {
             let mut new_view = BTreeMap::new();
@@ -547,7 +581,7 @@ impl ReadTracker {
         entry.disk_hash = file_hash;
         entry.write_anchored = true;
         entry.last_view_seq = seq;
-        entry.last_stub = None;
+        entry.last_stub.set(None);
         if entry.view_disk_hash != Some(file_hash) {
             entry.view.clear();
             entry.view_disk_hash = Some(file_hash);
@@ -622,12 +656,14 @@ impl ReadTracker {
             }
         }
         entry.last_view_seq = seq;
-        entry.last_stub = None;
+        entry.last_stub.set(None);
     }
 
     /// Rebuilds views from the `Read` results still present in `messages` (after `--resume`,
     /// `load_session` or cold-pruning): every numbered line is checked against the file on disk
     /// and only lines that still match are seeded, under the file's current `disk_hash`.
+    /// Does not grant a `Write` anchor on newly created entries because historical full-file
+    /// hashes cannot be proven from `Read` text alone.
     pub fn rehydrate_from_messages(
         &mut self,
         workspace_root: &Path,
@@ -685,17 +721,12 @@ impl ReadTracker {
             .filter(|(_, l)| !l.is_empty())
             .take(MAX_FILES)
         {
-            let Ok(path) = crate::files::resolve_confined_path(workspace_root, &[], raw_path)
-            else {
-                continue;
-            };
-            if crate::files::reject_denied_workspace_path(workspace_root, &deny, raw_path, &path)
-                .is_err()
-                || !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE_BYTES)
-            {
-                continue;
-            }
-            let Ok(content) = std::fs::read_to_string(&path) else {
+            let Some((path, content)) = crate::files::read_confined_utf8_bounded(
+                workspace_root,
+                &deny,
+                raw_path,
+                MAX_FILE_BYTES,
+            ) else {
                 continue;
             };
             let disk: Vec<&str> = content.lines().collect();
@@ -708,9 +739,6 @@ impl ReadTracker {
                 .collect();
             let file_hash = *blake3::hash(content.as_bytes()).as_bytes();
             self.record_viewed_lines(&path, file_hash, &matching);
-            if let Some(entry) = self.files.get_mut(&tracker_key(&path)) {
-                entry.write_anchored = true;
-            }
         }
     }
 
@@ -747,14 +775,14 @@ impl ReadTracker {
     /// A range inside lines already in view (same file version) also stubs. Two identical
     /// consecutive stubbed reads never happen: the second one returns [`ReadDelta::FullNeeded`].
     pub fn check_reread(
-        &mut self,
+        &self,
         path: &Path,
         full_file_bytes: &[u8],
         current_raw: &str,
         range: (usize, usize),
         is_full_file: bool,
     ) -> ReadDelta {
-        let Some(entry) = self.files.get_mut(&tracker_key(path)) else {
+        let Some(entry) = self.files.get(&tracker_key(path)) else {
             return ReadDelta::FullNeeded;
         };
         let delta = classify_reread(
@@ -766,13 +794,13 @@ impl ReadTracker {
             is_full_file,
         );
         if matches!(delta, ReadDelta::UnchangedStub(_)) {
-            if entry.last_stub == Some(range) {
-                entry.last_stub = None;
+            if entry.last_stub.get() == Some(range) {
+                entry.last_stub.set(None);
                 return ReadDelta::FullNeeded;
             }
-            entry.last_stub = Some(range);
+            entry.last_stub.set(Some(range));
         } else {
-            entry.last_stub = None;
+            entry.last_stub.set(None);
         }
         delta
     }
@@ -904,6 +932,9 @@ mod tests {
 
     #[test]
     fn subrange_stub_escapes_on_repeat_and_compaction_keeps_disk_hashes() {
+        fn assert_sync<T: Send + Sync>() {}
+        assert_sync::<ReadTracker>();
+
         let mut tracker = ReadTracker::new();
         let p = Path::new("/ws/sub.rs");
         let full: Vec<String> = (1..=20).map(|i| format!("let v{i} = {i};")).collect();
@@ -911,13 +942,14 @@ mod tests {
         let bytes = full_raw.as_bytes();
         tracker.record_slice(p, bytes, &full_raw, (1, 20), true);
         let sub = full[4..8].join("\n");
+        let shared: &ReadTracker = &tracker;
         assert!(matches!(
-            tracker.check_reread(p, bytes, &sub, (5, 8), false),
+            shared.check_reread(p, bytes, &sub, (5, 8), false),
             ReadDelta::UnchangedStub(_)
         ));
         assert!(
             matches!(
-                tracker.check_reread(p, bytes, &sub, (5, 8), false),
+                shared.check_reread(p, bytes, &sub, (5, 8), false),
                 ReadDelta::FullNeeded
             ),
             "second identical stubbed read gets the full text"
