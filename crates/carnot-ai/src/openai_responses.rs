@@ -27,7 +27,8 @@ use tokio_util::sync::CancellationToken;
 
 const API_ID: &str = "openai-responses";
 const MAX_TRACKED_SESSIONS: usize = 1_024;
-const MAX_STICKY_HEADER_BYTES: usize = 512;
+// OpenAI `x-codex-turn-state` Fernet tokens are ~780+ bytes; cap at 8 KiB (standard header limit).
+const MAX_STICKY_HEADER_BYTES: usize = 8_192;
 
 #[derive(Debug)]
 pub struct OpenAiResponsesAdapter;
@@ -96,6 +97,14 @@ impl OpenAiResponsesProvider {
             "system"
         };
         let mut input_items: Vec<Value> = Vec::new();
+        // Send the static system prompt as a leading `developer`/`system` input item (omitting
+        // top-level `instructions`, matching Codex CLI) so Responses prompt caching indexes it.
+        if !req.static_system_prompt.is_empty() {
+            input_items.push(json!({
+                "role": sys_role,
+                "content": [{ "type": "input_text", "text": req.static_system_prompt }]
+            }));
+        }
 
         for msg in &req.messages {
             match msg.role {
@@ -271,7 +280,6 @@ impl OpenAiResponsesProvider {
         let store = compat.store.unwrap_or(false);
         let mut body = json!({
             "model": req.model,
-            "instructions": req.static_system_prompt,
             "input": input_items,
             "max_output_tokens": req.max_output_tokens,
             "stream": true,
@@ -798,10 +806,18 @@ mod tests {
             json!(false),
             "stateless store=false must be set"
         );
+        assert!(
+            body.get("instructions").is_none(),
+            "static system prompt must travel as leading developer input item, not top-level instructions"
+        );
+        let input = body["input"].as_array().expect("input array");
         assert_eq!(
-            body["instructions"],
-            json!("STATIC_PROMPT"),
-            "instructions must hold static system prompt"
+            input[0],
+            json!({
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "STATIC_PROMPT" }]
+            }),
+            "leading input item must carry static system prompt"
         );
         assert_eq!(
             body["include"],
@@ -820,7 +836,6 @@ mod tests {
             "prompt_cache_key must be set"
         );
 
-        let input = body["input"].as_array().expect("input array");
         assert!(
             input
                 .iter()
@@ -935,6 +950,10 @@ mod tests {
         let seen_headers: Arc<Mutex<SeenHeaders>> = Arc::new(Mutex::new(Vec::new()));
         let seen_clone = Arc::clone(&seen_headers);
 
+        let long_valid_token = format!("gAAAAAB{}", "A".repeat(773));
+        assert_eq!(long_valid_token.len(), 780);
+        let long_valid_hdr = format!("x-codex-turn-state: {long_valid_token}\r\n");
+        let oversized_hdr = format!("x-codex-turn-state: {}\r\n", "X".repeat(9_000));
         let srv = tokio::spawn(async move {
             let sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n";
             for step in 0..7 {
@@ -971,9 +990,9 @@ mod tests {
                     continue;
                 }
                 let sticky_out = match step {
-                    0 => "x-codex-turn-state: shard-token-1\r\n",
-                    // Control/space value must be ignored so the previous valid token stays intact.
-                    1 => "x-codex-turn-state: bad token with space\r\n",
+                    0 => long_valid_hdr.as_str(),
+                    // Oversized (> 8 KiB) header must be ignored so the previous valid token stays intact.
+                    1 => oversized_hdr.as_str(),
                     4 => "x-codex-turn-state: shard-token-2\r\n",
                     _ => "",
                 };
@@ -1065,8 +1084,8 @@ mod tests {
         assert_eq!(recorded[0].1, None, "step 0 has no prior sticky token");
         assert_eq!(
             recorded[1].1.as_deref(),
-            Some("shard-token-1"),
-            "step 1 in same turn echoes sticky token"
+            Some(long_valid_token.as_str()),
+            "step 1 in same turn echoes 780-byte Fernet sticky token"
         );
         assert_eq!(
             recorded[2].0, recorded[0].0,
@@ -1078,8 +1097,8 @@ mod tests {
         );
         assert_eq!(
             recorded[3].1.as_deref(),
-            Some("shard-token-1"),
-            "step 3 sends previous valid token (ignoring malformed step 1)"
+            Some(long_valid_token.as_str()),
+            "step 3 sends previous valid token (ignoring oversized step 1)"
         );
         assert_eq!(
             recorded[4].1, None,
