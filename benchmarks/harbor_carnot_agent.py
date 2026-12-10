@@ -278,7 +278,7 @@ class CarnotHarborAgent(BaseAgent):
         conn = self.model_connection
         resolved_url = conn.user_supplied_base_url or conn.resolved_base_url
         provider, _ = self._resolve_provider_and_model()
-        if conn.api_key:
+        if conn.api_key is not None:
             if provider == "anthropic":
                 if conn.api_key_source_name == "ANTHROPIC_AUTH_TOKEN":
                     env["ANTHROPIC_AUTH_TOKEN"] = conn.api_key
@@ -291,7 +291,7 @@ class CarnotHarborAgent(BaseAgent):
                 env.pop("GOOGLE_API_KEY", None)
             elif provider == "openai":
                 env["OPENAI_API_KEY"] = conn.api_key
-        if resolved_url:
+        if resolved_url is not None:
             if provider == "anthropic":
                 env["ANTHROPIC_BASE_URL"] = resolved_url
             elif provider in ("gemini", "google", "google-gemini"):
