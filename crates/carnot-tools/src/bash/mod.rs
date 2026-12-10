@@ -327,8 +327,10 @@ impl BashTool {
         let job_cancel = cancel.child_token();
         let (exit_tx, exit_rx) = watch::channel::<Option<i32>>(None);
         #[cfg(unix)]
+        let child_reaped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(unix)]
         if let Some(pid) = child_pid {
-            orphan_journal::spawn_orphan_tracker(pid, exit_rx.clone());
+            orphan_journal::spawn_orphan_tracker(pid, Arc::clone(&child_reaped), exit_rx.clone());
         }
         let job = Arc::new(BackgroundJob {
             command: command.to_string(),
@@ -363,11 +365,15 @@ impl BashTool {
 
         // Blocking child wait thread.
         let (wait_tx, wait_rx) = tokio::sync::oneshot::channel::<i32>();
+        #[cfg(unix)]
+        let child_reaped_wait = Arc::clone(&child_reaped);
         tokio::task::spawn_blocking(move || {
             let code = match child.wait() {
                 Ok(status) => pty_exit_status_to_code(&status),
                 Err(_) => -1,
             };
+            #[cfg(unix)]
+            child_reaped_wait.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = wait_tx.send(code);
         });
 
@@ -383,6 +389,8 @@ impl BashTool {
                         signal_process_group(pid, rustix::process::Signal::KILL);
                     }
                     let _ = killer.kill();
+                    #[cfg(unix)]
+                    child_reaped.store(true, std::sync::atomic::Ordering::SeqCst);
                     137
                 }
                 () = tokio::time::sleep(Duration::from_millis(hard_timeout_ms)) => {
@@ -393,6 +401,8 @@ impl BashTool {
                         signal_process_group(pid, rustix::process::Signal::KILL);
                     }
                     let _ = killer.kill();
+                    #[cfg(unix)]
+                    child_reaped.store(true, std::sync::atomic::Ordering::SeqCst);
                     124
                 }
                 res = wait_rx => {
@@ -435,8 +445,8 @@ impl BashTool {
             };
             if input.get("kill").and_then(Value::as_bool).unwrap_or(false) {
                 job.mark_consumed();
-                job.cancel.cancel();
                 self.jobs.remove(job_id);
+                job.cancel.cancel();
                 return Ok(ToolOutput::ok_text(format!(
                     "Killed {job_id} ({})",
                     job.command
@@ -480,6 +490,15 @@ impl BashTool {
             job.attach_progress(None);
 
             let exit = *rx.borrow();
+            // Claim sole ownership of a finished job BEFORE draining its output buffer so a
+            // concurrent reactive wake-up cannot emit a duplicate empty/partial completion.
+            if exit.is_some() {
+                if !job.claim_consumed() {
+                    self.jobs.remove(job_id);
+                    return Ok(ToolOutput::ok_text(format!("[{job_id} already collected]")));
+                }
+                self.jobs.remove(job_id);
+            }
             let delta = job
                 .output
                 .lock()
@@ -499,11 +518,7 @@ impl BashTool {
                     shaped.push_str(&note);
                 }
                 let combined_raw = job.take_combined_raw(&delta);
-                let followups =
-                    self.failure_followups(&job.command, &job.exec_dir, code, &combined_raw);
-                job.mark_consumed();
-                self.jobs.remove(job_id);
-                followups
+                self.failure_followups(&job.command, &job.exec_dir, code, &combined_raw)
             } else {
                 job.append_yielded_raw(&delta);
                 (None, None)
@@ -655,8 +670,14 @@ impl BashTool {
             let job_cancel = cancel.child_token();
             let (exit_tx, exit_rx) = watch::channel::<Option<i32>>(None);
             #[cfg(unix)]
+            let child_reaped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            #[cfg(unix)]
             if let Some(pid) = child_pid {
-                orphan_journal::spawn_orphan_tracker(pid, exit_rx.clone());
+                orphan_journal::spawn_orphan_tracker(
+                    pid,
+                    Arc::clone(&child_reaped),
+                    exit_rx.clone(),
+                );
             }
             let job = Arc::new(BackgroundJob {
                 command: command.to_string(),
@@ -720,6 +741,8 @@ impl BashTool {
                         res.map_or(-1, status_to_exit_code)
                     }
                 };
+                #[cfg(unix)]
+                child_reaped.store(true, std::sync::atomic::Ordering::SeqCst);
 
                 // Drain stdout/stderr up to `drain_grace_ms` so backgrounded grandchildren never hang Bash.
                 let out_abort = out_task.abort_handle();

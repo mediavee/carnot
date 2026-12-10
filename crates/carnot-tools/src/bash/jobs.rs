@@ -374,6 +374,11 @@ impl BackgroundJob {
         self.consumed.store(true, Ordering::Release);
     }
 
+    /// Atomically claims sole delivery of this job's final result (`true` on first claim only).
+    pub(super) fn claim_consumed(&self) -> bool {
+        !self.consumed.swap(true, Ordering::AcqRel)
+    }
+
     pub(super) fn is_consumed(&self) -> bool {
         self.consumed.load(Ordering::Acquire)
     }

@@ -193,6 +193,123 @@ impl Drop for FileLock {
     }
 }
 
+/// Opens (or creates) a private (`0o600`) regular file `file_name` inside `parent_dir` (and
+/// optional private `0o700` subdirectory `sub_dir`) without following symlinks on `sub_dir` or
+/// `file_name`, verifying owner UID, regular file type, and non-shared write permissions on Unix.
+pub fn open_private_nofollow(
+    parent_dir: &Path,
+    sub_dir: Option<&str>,
+    file_name: &str,
+) -> io::Result<File> {
+    if file_name.is_empty()
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name == "."
+        || file_name == ".."
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid lock file name",
+        ));
+    }
+    if let Some(sub) = sub_dir
+        && (sub.is_empty() || sub.contains('/') || sub.contains('\\') || sub == "." || sub == "..")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid lock subdirectory name",
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{CWD, Mode, OFlags, fstat, mkdirat, openat};
+        use std::os::unix::fs::MetadataExt as _;
+
+        let parent_fd = openat(
+            CWD,
+            parent_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+
+        let my_uid = rustix::process::getuid().as_raw();
+        let dir_fd = if let Some(sub) = sub_dir {
+            match mkdirat(&parent_fd, sub, Mode::RWXU) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(e) => return Err(io::Error::from(e)),
+            }
+            let fd = openat(
+                &parent_fd,
+                sub,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?;
+            let st = fstat(&fd).map_err(io::Error::from)?;
+            if st.st_uid != my_uid || (st.st_mode & 0o022) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("private directory `{sub}` has unsafe ownership or permissions"),
+                ));
+            }
+            fd
+        } else {
+            parent_fd
+        };
+
+        let file_fd = openat(
+            &dir_fd,
+            file_name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(io::Error::from)?;
+        let file = File::from(file_fd);
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("`{file_name}` is not a regular file"),
+            ));
+        }
+        if meta.uid() != my_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("`{file_name}` is not owned by current user"),
+            ));
+        }
+        Ok(file)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let dir = match sub_dir {
+            Some(sub) => {
+                let d = parent_dir.join(sub);
+                fs::create_dir_all(&d)?;
+                d
+            }
+            None => parent_dir.to_path_buf(),
+        };
+        let path = dir.join(file_name);
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_file()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("`{file_name}` is not a regular file"),
+            ));
+        }
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

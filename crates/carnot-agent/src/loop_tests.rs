@@ -1362,20 +1362,37 @@ async fn reactive_bash_wakeup_batches_yielded_jobs_and_suppresses_consumed_ones(
         3,
         "two sibling yielded jobs must wake the agent in a single batched turn"
     );
-    let notes = system_notes(&reqs[2].messages);
-    let wake_note = notes
-        .iter()
-        .find(|n| n.contains("<harness_notice kind=\"bash-done\""))
-        .expect("expected bash-done harness notice");
+    let system_bash_notices = system_notes(&reqs[2].messages);
     assert!(
-        wake_note.contains("job_one_ok") && wake_note.contains("job_two_ok"),
+        !system_bash_notices
+            .iter()
+            .any(|n| n.contains("<harness_notice kind=\"bash-done\"")),
+        "untrusted bash-done output must never be elevated into Role::System / developer messages"
+    );
+    let wake_note = reqs[2]
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| m.text_concat())
+        .find(|n| n.contains("<harness_notice kind=\"bash-done\""))
+        .expect("expected bash-done harness notice in Role::User");
+    assert!(
+        wake_note.contains("untrusted=\"true\"")
+            && wake_note.contains("job_one_ok")
+            && wake_note.contains("job_two_ok"),
         "batched wake notice must contain both job outputs:\n{wake_note}"
+    );
+    // Ensure compaction anchor hydration never promotes bash-done notices into Tier-0 follow-ups.
+    let (_goal, followups) = crate::compaction::hydrate_anchors_from_session(&reqs[2].messages);
+    assert!(
+        followups.is_empty(),
+        "bash-done notices must not be hydrated as Tier-0 user follow-ups: {followups:?}"
     );
 
     // 2. A yielded job that the model manually collects via `Bash{"job":"job-1"}` is marked
     //    consumed and must NOT trigger a duplicate post-turn wake-up.
     let (faux2, agent2) = faux_agent(
-        cfg,
+        cfg.clone(),
         vec![
             ScriptedTurn::tool_calls(vec![(
                 "b1",
@@ -1392,6 +1409,31 @@ async fn reactive_bash_wakeup_batches_yielded_jobs_and_suppresses_consumed_ones(
         faux2.recorded_requests().len(),
         3,
         "manually collected job must never fire a duplicate wake-up turn"
+    );
+
+    // 3. On the final allowed turn (`max_turns = 2`), reactive wake-up must NOT sleep or consume
+    //    a running job when no follow-up turn can execute.
+    let mut cap_cfg = cfg;
+    cap_cfg.max_turns = 2;
+    let (faux3, agent3) = faux_agent(
+        cap_cfg,
+        vec![
+            ScriptedTurn::tool_calls(vec![(
+                "b1",
+                "Bash",
+                json!({"command": "sleep 1.5 && echo late_job"}),
+            )]),
+            ScriptedTurn::text("stopping at turn cap"),
+        ],
+    );
+    let t0 = std::time::Instant::now();
+    let out3 = agent3.prompt("turn cap check").await.expect("run3");
+    assert_eq!(out3.final_text, "stopping at turn cap");
+    assert_eq!(faux3.recorded_requests().len(), 2);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(800),
+        "last allowed turn must not wait on background jobs: {:?}",
+        t0.elapsed()
     );
 
     let _ = std::fs::remove_dir_all(&dir);

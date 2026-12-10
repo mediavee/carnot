@@ -1214,15 +1214,16 @@ impl Agent {
 
             // Reactive post-turn wake-up for yielded background `Bash` jobs: when the model
             // stops calling tools while yielded non-detached jobs are still running (or already
-            // finished without being collected), wait reactively with `KeepWarmGuard` and deliver
-            // a single batched `<harness_notice kind="bash-done">` before firing boundary/gate
-            // checks so builds/tests complete naturally without polling turns.
+            // finished without being collected) and another turn remains in budget, wait
+            // reactively with `KeepWarmGuard` and deliver a single batched untrusted user-role
+            // `<harness_notice kind="bash-done">` before firing boundary/gate checks.
             let spent_before_wake = self.metrics.lock().await.total_usage.cost_usd;
             let budget_exhausted = self
                 .cost_limit_usd()
                 .is_some_and(|limit| spent_before_wake >= limit);
             if !should_halt
                 && !budget_exhausted
+                && step + 1 < self.config.max_turns
                 && !had_tools
                 && !is_empty_reply_retry
                 && stop_reason != StopReason::PauseTurn
@@ -1234,14 +1235,31 @@ impl Agent {
                 let wake_notices = self.wait_and_drain_bash_wakeups(&eff_cfg, &cancel).await?;
                 if !wake_notices.is_empty() {
                     let combined = wake_notices.join("\n\n");
+                    // Deliver as `Role::User` (never `Role::System` / OpenAI `developer`) so
+                    // untrusted command stdout/stderr never gains system/developer authority.
+                    // `is_harness_text` still excludes `<harness_notice ...>` from Tier-0 anchors.
                     self.session
                         .lock()
                         .await
-                        .push_message(Message::system_note(combined.clone()))?;
+                        .push_message(Message::user_text(combined.clone()))?;
                     self.events.push(AgentEvent::ModuleAdvisory {
                         signal: "bash_done".into(),
                         message: combined,
                     });
+                    let spent_after_wake = self.metrics.lock().await.total_usage.cost_usd;
+                    if let Some(limit) = self.cost_limit_usd()
+                        && spent_after_wake >= limit
+                    {
+                        let kind = if self.config.subagent_depth > 0 {
+                            "subagent"
+                        } else {
+                            "session"
+                        };
+                        halted_reason = Some(format!(
+                            "{kind} cost budget reached (${spent_after_wake:.4} >= ${limit:.2})"
+                        ));
+                        break;
+                    }
                     idle_turn_streak = 0;
                     continue;
                 }
@@ -1622,7 +1640,7 @@ impl Agent {
             let formatted = self.tools.format_completed_bash_job(&done)?;
             let safe = neutralize_harness_markers(&formatted);
             notices.push(format!(
-                "<harness_notice kind=\"bash-done\" job=\"{}\" exit=\"{}\" duration_s=\"{:.2}\">\n{safe}\n</harness_notice>",
+                "<harness_notice kind=\"bash-done\" untrusted=\"true\" job=\"{}\" exit=\"{}\" duration_s=\"{:.2}\">\n{safe}\n</harness_notice>",
                 done.job_id, done.exit_code, done.elapsed_s
             ));
         }

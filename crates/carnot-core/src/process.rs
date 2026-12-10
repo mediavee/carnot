@@ -28,28 +28,40 @@ pub fn is_process_alive(pid: u32) -> bool {
     pid > 0 && pid == std::process::id()
 }
 
+/// Parses `(ppid, starttime)` (fields 4 and 22) from a Linux `/proc/<pid>/stat` line.
+/// Handles process names containing spaces or nested parentheses by anchoring at the last `')'`.
+pub fn parse_linux_proc_stat_ppid_and_starttime(stat_line: &str) -> Option<(u32, &str)> {
+    let close_paren = stat_line.rfind(')')?;
+    let after_comm = stat_line.get(close_paren + 1..)?.trim_start();
+    // After `comm`: index 0 = state (field 3), index 1 = ppid (field 4), index 19 = starttime (field 22).
+    let mut iter = after_comm.split_whitespace();
+    let _state = iter.next()?;
+    let ppid_tok = iter.next()?;
+    let ppid: u32 = ppid_tok.parse().ok()?;
+    let start_tok = iter.nth(17)?;
+    (!start_tok.is_empty() && start_tok.bytes().all(|b| b.is_ascii_digit()))
+        .then_some((ppid, start_tok))
+}
+
 /// Parses field 22 (`starttime` in clock ticks since boot) from a Linux `/proc/<pid>/stat` line.
 /// Handles process names containing spaces or nested parentheses by anchoring at the last `')'`.
 pub fn parse_linux_proc_stat_starttime(stat_line: &str) -> Option<&str> {
-    let close_paren = stat_line.rfind(')')?;
-    let after_comm = stat_line.get(close_paren + 1..)?.trim_start();
-    // After `comm`, field 3 (`state`) is index 0, so field 22 (`starttime`) is index 19.
-    let token = after_comm.split_whitespace().nth(19)?;
-    (!token.is_empty() && token.bytes().all(|b| b.is_ascii_digit())).then_some(token)
+    parse_linux_proc_stat_ppid_and_starttime(stat_line).map(|(_, start)| start)
 }
 
-/// Returns a stable per-process start-time identifier for `pid` to defeat PID recycling.
+/// Returns `(ppid, start_id)` for `pid` in a single OS query so callers can verify both direct
+/// parentage and process start identity atomically.
 #[cfg(target_os = "linux")]
-pub fn process_start_id(pid: u32) -> Option<String> {
+pub fn process_ppid_and_start_id(pid: u32) -> Option<(u32, String)> {
     let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let ticks = parse_linux_proc_stat_starttime(&raw)?;
-    Some(format!("proc:{ticks}"))
+    let (ppid, ticks) = parse_linux_proc_stat_ppid_and_starttime(&raw)?;
+    Some((ppid, format!("proc:{ticks}")))
 }
 
 #[cfg(target_vendor = "apple")]
-pub fn process_start_id(pid: u32) -> Option<String> {
+pub fn process_ppid_and_start_id(pid: u32) -> Option<(u32, String)> {
     let out = std::process::Command::new("/bin/ps")
-        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .args(["-p", &pid.to_string(), "-o", "ppid=,lstart="])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -59,12 +71,20 @@ pub fn process_start_id(pid: u32) -> Option<String> {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| format!("ps:{trimmed}"))
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let ppid: u32 = parts.next()?.trim().parse().ok()?;
+    let lstart = parts.next()?.trim();
+    (!lstart.is_empty()).then(|| (ppid, format!("ps:{lstart}")))
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-pub fn process_start_id(_pid: u32) -> Option<String> {
+pub fn process_ppid_and_start_id(_pid: u32) -> Option<(u32, String)> {
     None
+}
+
+/// Returns a stable per-process start-time identifier for `pid` to defeat PID recycling.
+pub fn process_start_id(pid: u32) -> Option<String> {
+    process_ppid_and_start_id(pid).map(|(_, start)| start)
 }
 
 /// Cached start-time identifier for the current process.
