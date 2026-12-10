@@ -1,0 +1,323 @@
+//! `ReadTracker`-backed behaviour across `Read`, `Edit`, `Write`, `Grep` and `Bash`.
+
+use crate::ToolRegistry;
+use carnot_cas::CasStore;
+use carnot_core::{CarnotConfig, ToolOutput};
+use serde_json::{Value, json};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+fn workspace(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("carnot-{tag}-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::canonicalize(&dir).expect("canon")
+}
+
+fn registry(dir: &Path, deny: &[&str]) -> ToolRegistry {
+    let mut cfg = CarnotConfig::new(dir.to_path_buf());
+    cfg.modules.sandbox = false;
+    cfg.deny_workspace_paths = deny.iter().map(|s| (*s).to_string()).collect();
+    let cas = Arc::new(CasStore::open(dir).expect("cas"));
+    ToolRegistry::with_canonical_lid_tools(&cfg, cas)
+}
+
+fn source(n: usize) -> String {
+    (1..=n).fold(String::new(), |mut acc, i| {
+        let _ = writeln!(acc, "pub fn item_{i}() -> usize {{ {i} }}");
+        acc
+    })
+}
+
+async fn call(reg: &ToolRegistry, tool: &str, input: Value) -> ToolOutput {
+    reg.get(tool)
+        .expect("tool")
+        .execute(input, CancellationToken::new())
+        .await
+        .expect("execute")
+}
+
+async fn line_edit(reg: &ToolRegistry, file: &str, line: usize, text: &str) -> ToolOutput {
+    call(
+        reg,
+        "Edit",
+        json!({"file_path": file, "start_line": line, "end_line": line, "new_string": text}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn read_returns_whole_files_up_to_400_lines_and_outlines_longer_ones() {
+    let dir = workspace("read-400");
+    fs::write(dir.join("short.rs"), source(400)).expect("write");
+    fs::write(dir.join("long.rs"), source(401)).expect("write");
+    let reg = registry(&dir, &[]);
+
+    let short = call(&reg, "Read", json!({"file_path": "short.rs"})).await;
+    assert_eq!(short.details["mode"], "full");
+    assert_eq!(short.details["lines"], json!([1, 400]));
+    let long = call(&reg, "Read", json!({"file_path": "long.rs"})).await;
+    assert_eq!(long.details["mode"], "outline", "{}", long.text_only());
+    let explicit = call(
+        &reg,
+        "Read",
+        json!({"file_path": "long.rs", "offset": 1, "limit": 2000}),
+    )
+    .await;
+    assert_eq!(explicit.details["lines"], json!([1, 401]));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn read_stubs_viewed_subranges_once_then_returns_full_text_and_fresh_bypasses() {
+    let dir = workspace("read-stub");
+    fs::write(dir.join("a.rs"), source(50)).expect("write");
+    let reg = registry(&dir, &[]);
+    let sub = json!({"file_path": "a.rs", "offset": 10, "limit": 5});
+
+    assert_eq!(
+        call(&reg, "Read", json!({"file_path": "a.rs"}))
+            .await
+            .details["mode"],
+        "full"
+    );
+    let first = call(&reg, "Read", sub.clone()).await;
+    assert_eq!(first.details["mode"], "stub", "{}", first.text_only());
+    assert!(first.text_only().contains("lines 10-14"));
+    let second = call(&reg, "Read", sub.clone()).await;
+    assert_eq!(
+        second.details["mode"], "full",
+        "second identical call escapes the stub"
+    );
+    assert!(second.text_only().contains("10\tpub fn item_10()"));
+    let mut fresh = sub.clone();
+    fresh["fresh"] = json!(true);
+    let third = call(&reg, "Read", sub).await;
+    assert_eq!(third.details["mode"], "stub");
+    assert_eq!(call(&reg, "Read", fresh).await.details["mode"], "full");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn edit_and_write_report_post_hash_and_failed_edits_seed_the_shown_window() {
+    let dir = workspace("edit-seed");
+    fs::write(dir.join("a.rs"), source(30)).expect("write");
+    let reg = registry(&dir, &[]);
+
+    let written = call(
+        &reg,
+        "Write",
+        json!({"file_path": "new.rs", "content": "fn x() {}\n"}),
+    )
+    .await;
+    assert_eq!(
+        written.details["post_hash"],
+        blake3::hash(b"fn x() {}\n").to_hex().as_str()
+    );
+
+    // Never read: the miss diagnostic shows the closest region and seeds it.
+    let miss = call(
+        &reg,
+        "Edit",
+        json!({"file_path": "a.rs", "old_string": "pub fn item_12() -> usize { 99 }", "new_string": "x"}),
+    )
+    .await;
+    assert!(miss.is_error);
+    assert!(
+        miss.text_only().contains("12\tpub fn item_12()"),
+        "{}",
+        miss.text_only()
+    );
+    let retry = line_edit(&reg, "a.rs", 12, "pub fn item_12() -> usize { 120 }").await;
+    assert!(!retry.is_error, "retry without Read: {}", retry.text_only());
+    let after = fs::read(dir.join("a.rs")).expect("read");
+    assert_eq!(
+        retry.details["post_hash"],
+        blake3::hash(&after).to_hex().as_str()
+    );
+
+    // Stale line range: an external change to a viewed line makes it unrelocatable; the
+    // rejection shows the current window, which is seeded so the retry needs no Read.
+    let text = String::from_utf8(after).expect("utf8");
+    fs::write(
+        dir.join("a.rs"),
+        text.replace("item_14() -> usize { 14 }", "item_14() -> usize { 1400 }"),
+    )
+    .expect("external edit");
+    let stale = line_edit(&reg, "a.rs", 14, "x").await;
+    assert!(stale.is_error, "{}", stale.text_only());
+    assert!(
+        stale.text_only().contains("Current lines around"),
+        "{}",
+        stale.text_only()
+    );
+    let retry = line_edit(&reg, "a.rs", 14, "pub fn item_14() -> usize { 140 }").await;
+    assert!(!retry.is_error, "{}", retry.text_only());
+    assert!(
+        fs::read_to_string(dir.join("a.rs"))
+            .expect("read")
+            .contains("item_14() -> usize { 140 }")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grep_ranks_by_trajectory_groups_by_file_adds_context_and_seeds_views() {
+    let dir = workspace("grep-rank");
+    for sub in ["src", "tests", "docs"] {
+        fs::create_dir_all(dir.join(sub)).expect("mkdir");
+    }
+    fs::write(dir.join("docs/guide.md"), "call needle here\n").expect("w");
+    fs::write(dir.join("tests/use.rs"), "needle();\n").expect("w");
+    fs::write(
+        dir.join("src/def.rs"),
+        "// intro\nfn needle() {}\n// outro\n",
+    )
+    .expect("w");
+    fs::write(dir.join("src/read.rs"), "let a = needle();\n").expect("w");
+    fs::write(dir.join("src/zedit.rs"), "let b = 1;\nlet c = needle();\n").expect("w");
+    let reg = registry(&dir, &[]);
+    assert!(
+        !call(&reg, "Read", json!({"file_path": "src/read.rs"}))
+            .await
+            .is_error
+    );
+    let edited = call(
+        &reg,
+        "Edit",
+        json!({"file_path": "src/zedit.rs", "old_string": "let b = 1;", "new_string": "let b = 2;"}),
+    )
+    .await;
+    assert!(!edited.is_error);
+
+    let out = call(
+        &reg,
+        "Grep",
+        json!({"pattern": "needle", "limit": 3, "context": 1}),
+    )
+    .await;
+    let txt = out.text_only();
+    let pos = |needle: &str| txt.find(needle).unwrap_or(usize::MAX);
+    assert!(pos("src/zedit.rs:") < pos("src/read.rs:"), "{txt}");
+    assert!(pos("src/read.rs:") < pos("src/def.rs:"), "{txt}");
+    assert!(
+        !txt.contains("tests/use.rs") && !txt.contains("docs/guide.md"),
+        "{txt}"
+    );
+    assert!(
+        txt.contains("src/def.rs:\n  L1- // intro\n  L2: fn needle() {}\n  L3- // outro"),
+        "{txt}"
+    );
+    assert_eq!(out.details["matches"], 3);
+    assert_eq!(out.details["truncated"], true);
+
+    // Shown lines (match + context) are in view: a line-range Edit works without a Read.
+    let retry = line_edit(&reg, "src/def.rs", 3, "// changed outro").await;
+    assert!(!retry.is_error, "{}", retry.text_only());
+
+    let all = call(&reg, "Grep", json!({"pattern": "needle", "limit": 10})).await;
+    let txt = all.text_only();
+    assert!(
+        pos_of(&txt, "src/def.rs:") < pos_of(&txt, "tests/use.rs:"),
+        "{txt}"
+    );
+    assert!(pos_of(&txt, "tests/use.rs:") < usize::MAX, "{txt}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn pos_of(haystack: &str, needle: &str) -> usize {
+    haystack.find(needle).unwrap_or(usize::MAX)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failing_bash_prefetches_confined_error_sites_and_seeds_them() {
+    let dir = workspace("bash-diag");
+    fs::create_dir_all(dir.join("src")).expect("mkdir");
+    fs::write(dir.join("src/broken.rs"), source(30)).expect("w");
+    fs::write(dir.join("secrets.yml"), "a: 1\nb: 2\nsecret: hunter2\n").expect("w");
+    let outside = workspace("bash-diag-outside");
+    fs::write(outside.join("leak.rs"), "OUTSIDE_SECRET\nline2\n").expect("w");
+    std::os::unix::fs::symlink(outside.join("leak.rs"), dir.join("src/link.rs")).expect("symlink");
+    let reg = registry(&dir, &["secrets.yml"]);
+
+    let cmd = "printf 'src/link.rs:2: error: leak\\nsecrets.yml:3: error: env\\nerror[E0308]: mismatched types\\n --> src/broken.rs:12:5\\n'; exit 1";
+    let out = call(&reg, "Bash", json!({"command": cmd})).await;
+    let txt = out.text_only();
+    assert!(out.is_error);
+    assert!(
+        txt.contains("[carnot:diagnostic-context]\nsrc/broken.rs:12\n6\tpub fn item_6()"),
+        "{txt}"
+    );
+    assert!(
+        txt.contains("18\tpub fn item_18()") && !txt.contains("19\tpub fn item_19()"),
+        "{txt}"
+    );
+    assert!(
+        !txt.contains("hunter2") && !txt.contains("OUTSIDE_SECRET"),
+        "{txt}"
+    );
+    assert_eq!(out.details["diagnostic_context"], true);
+
+    let fixed = line_edit(&reg, "src/broken.rs", 12, "pub fn item_12() -> usize { 0 }").await;
+    assert!(!fixed.is_error, "edit without Read: {}", fixed.text_only());
+
+    // Sites already in view are not shown again.
+    assert!(
+        !call(&reg, "Read", json!({"file_path": "src/broken.rs"}))
+            .await
+            .is_error
+    );
+    let again = call(&reg, "Bash", json!({"command": cmd})).await;
+    assert!(
+        !again.text_only().contains("[carnot:diagnostic-context]"),
+        "{}",
+        again.text_only()
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_reruns_report_failure_delta_against_the_previous_run() {
+    let dir = workspace("bash-delta");
+    let reg = registry(&dir, &[]);
+    let errors = dir.join("errors.txt");
+    let cmd = "cat errors.txt; test ! -s errors.txt";
+
+    fs::write(&errors, "error[E0001]: alpha\nerror[E0002]: beta\n").expect("w");
+    let first = call(&reg, "Bash", json!({"command": cmd})).await;
+    assert!(first.is_error);
+    assert!(
+        !first.text_only().contains("[carnot:delta"),
+        "{}",
+        first.text_only()
+    );
+
+    fs::write(&errors, "error[E0002]: beta\nerror[E0003]: gamma\n").expect("w");
+    let second = call(&reg, "Bash", json!({"command": format!("  {cmd}")})).await;
+    assert!(
+        second
+            .text_only()
+            .starts_with("[carnot:delta fixed 1 · new 1 · still 1]"),
+        "{}",
+        second.text_only()
+    );
+
+    fs::write(&errors, "").expect("w");
+    let third = call(&reg, "Bash", json!({"command": cmd})).await;
+    assert!(!third.is_error);
+    assert!(
+        third
+            .text_only()
+            .starts_with("[carnot:delta all 2 previous failures fixed]"),
+        "{}",
+        third.text_only()
+    );
+    let fourth = call(&reg, "Bash", json!({"command": cmd})).await;
+    assert!(!fourth.text_only().contains("[carnot:delta"));
+    let _ = fs::remove_dir_all(&dir);
+}

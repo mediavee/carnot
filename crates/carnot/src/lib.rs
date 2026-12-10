@@ -127,6 +127,9 @@ pub use carnot_tools::{Tool, ToolRegistry, ToolWrapper};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Built-in file tools removed by [`CarnotBuilder::shell_only`].
+pub const SHELL_ONLY_EXCLUDED_TOOLS: &[&str] = &["Read", "Edit", "Write", "Grep"];
+
 /// Fluent builder assembling a Carnot `Agent` with custom providers, MCP 2026-07-28 / 2025-11-25 /
 /// Legacy SSE 2024-11-05 servers, Agent Skills, modules (`Subagent`, `WebFetch`, `LspDiagnostics`,
 /// `PolicyGuard`), extensions, and session resume.
@@ -144,6 +147,7 @@ pub struct CarnotBuilder {
     extra_tools: Vec<Arc<dyn Tool>>,
     extra_mcp_servers: std::collections::BTreeMap<String, McpServerConfig>,
     disable_mcp: bool,
+    shell_only: bool,
     persist_session: bool,
     resume_session: Option<PathBuf>,
     fork_session: bool,
@@ -185,6 +189,7 @@ impl CarnotBuilder {
             extra_tools: Vec::new(),
             extra_mcp_servers: std::collections::BTreeMap::new(),
             disable_mcp: false,
+            shell_only: false,
             persist_session: true,
             resume_session: None,
             fork_session: false,
@@ -575,6 +580,14 @@ impl CarnotBuilder {
         self
     }
 
+    /// Keeps `Bash` as the only built-in workspace tool by excluding `Read`, `Edit`, `Write` and
+    /// `Grep` (sandbox, CAS spilling and compaction are unchanged). Combines with
+    /// [`Self::exclude_tools`].
+    pub fn shell_only(mut self, enabled: bool) -> Self {
+        self.shell_only = enabled;
+        self
+    }
+
     /// Controls whether Turn-1 micro-skills auto-load `AGENTS.md`/`CLAUDE.md` (default `true`).
     pub fn load_context_files(mut self, enabled: bool) -> Self {
         self.config.load_context_files = enabled;
@@ -698,6 +711,18 @@ impl CarnotBuilder {
     }
 
     fn build_with_mcp(mut self, cas: &Arc<CasStore>, mcp: &McpManager) -> Result<Arc<Agent>> {
+        if self.shell_only {
+            for name in SHELL_ONLY_EXCLUDED_TOOLS {
+                if !self
+                    .config
+                    .excluded_tools
+                    .iter()
+                    .any(|t| t.trim().eq_ignore_ascii_case(name))
+                {
+                    self.config.excluded_tools.push((*name).to_string());
+                }
+            }
+        }
         // Fail closed upfront on invalid workspace deny globs before constructing tools or sandbox.
         WorkspaceDenyPolicy::try_from_patterns(&self.config.deny_workspace_paths)
             .map_err(CarnotError::Sandbox)?;

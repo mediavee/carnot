@@ -117,6 +117,12 @@ impl Agent {
         let (hydrated_goal, hydrated_followups) =
             hydrate_anchors_from_session(loaded.active_messages());
         let loaded_date = last_date_tag_in_messages(loaded.active_messages());
+        self.tools.reset_read_tracker();
+        self.tools.rehydrate_read_tracker(
+            &self.config.workspace_root,
+            &self.config.deny_workspace_paths,
+            loaded.active_messages(),
+        );
         *self.session.lock().await = loaded;
         *self.turn1_injected.lock().await = has_msgs;
         *self.raw_user_goal.lock().await = hydrated_goal;
@@ -125,7 +131,6 @@ impl Agent {
         *self.last_prompt_context_tokens.lock().await = None;
         *self.active_segment.lock().await = SegmentTracker::default();
         *self.last_emitted_date.lock().await = loaded_date;
-        self.tools.reset_read_tracker();
         Ok(sid)
     }
 

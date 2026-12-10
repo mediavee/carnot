@@ -7,6 +7,8 @@ pub mod files;
 pub mod grep;
 pub mod syntax;
 pub mod tracker;
+#[cfg(test)]
+mod tracking_tests;
 
 use carnot_cas::CasStore;
 use carnot_core::{CarnotConfig, Result, ToolEffects, ToolOutput, ToolSpec};
@@ -153,7 +155,8 @@ impl ToolRegistry {
                 config.extra_env.clone(),
             )
             .with_redact_cas_secrets(config.redact_cas_secrets)
-            .with_seen_cas_hashes(seen_cas_hashes),
+            .with_seen_cas_hashes(seen_cas_hashes)
+            .with_read_tracker(Arc::clone(&read_tracker)),
         ));
 
         // Allow read-only access to configured `--skills-dir` and global `~/.carnot/skills`
@@ -210,7 +213,8 @@ impl ToolRegistry {
 
         reg.register(Arc::new(
             grep::GrepTool::new(config.workspace_root.clone(), extra_read_roots)
-                .with_deny_policy(deny_policy),
+                .with_deny_policy(deny_policy)
+                .with_read_tracker(Arc::clone(&reg.read_tracker)),
         ));
 
         reg
@@ -357,6 +361,30 @@ impl ToolRegistry {
         }
     }
 
+    /// Forgets the model's line views (keeping each file's `disk_hash` for `Edit`/`Write` conflict
+    /// detection) and the seen CAS dedup hashes, after compaction or cold-pruning removed the
+    /// content from the context.
+    pub fn forget_read_views(&self) {
+        if let Ok(mut guard) = self.read_tracker.lock() {
+            guard.clear_views_keep_disk_hashes();
+        }
+        if let Ok(mut seen) = self.seen_cas_hashes.lock() {
+            seen.clear();
+        }
+    }
+
+    /// Re-seeds read views from the `Read` results still present in `messages`.
+    pub fn rehydrate_read_tracker(
+        &self,
+        workspace_root: &std::path::Path,
+        deny_patterns: &[String],
+        messages: &[Arc<carnot_core::Message>],
+    ) {
+        if let Ok(mut guard) = self.read_tracker.lock() {
+            guard.rehydrate_from_messages(workspace_root, deny_patterns, messages);
+        }
+    }
+
     /// Invalidates a single tracked path (called when a speculative eager `Read` is discarded).
     pub fn invalidate_read_path(&self, path: &std::path::Path) {
         if let Ok(mut guard) = self.read_tracker.lock() {
@@ -403,7 +431,7 @@ fn build_canonical_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "Read".into(),
-            description: "Read file (`N\\ttext`), image, or dir outline (`symbol`, `outline`). Unchanged re-reads stub; modified return a diff.".into(),
+            description: "Read file (`N\\ttext`), image, or dir outline (`symbol`, `outline`). Unchanged re-reads stub; modified return a diff; `fresh` returns the full text.".into(),
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -413,7 +441,8 @@ fn build_canonical_tool_specs() -> Vec<ToolSpec> {
                     "offset": { "type": "integer", "description": "1-based start line" },
                     "limit": { "type": "integer" },
                     "symbol": { "type": "string" },
-                    "outline": { "type": "boolean" }
+                    "outline": { "type": "boolean" },
+                    "fresh": { "type": "boolean" }
                 }
             }),
             defer_loading: false,
@@ -467,7 +496,7 @@ fn build_canonical_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "Grep".into(),
-            description: "Regex search across workspace (skips .git/target/node_modules/binaries).".into(),
+            description: "Regex search across workspace (skips .git/target/node_modules/binaries); matches grouped by file, `context` adds up to 3 lines around each.".into(),
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -478,6 +507,7 @@ fn build_canonical_tool_specs() -> Vec<ToolSpec> {
                     "ext": { "type": "string" },
                     "glob": { "type": "string" },
                     "case_insensitive": { "type": "boolean" },
+                    "context": { "type": "integer", "description": "Lines around each match (0-3)" },
                     "limit": { "type": "integer" }
                 }
             }),

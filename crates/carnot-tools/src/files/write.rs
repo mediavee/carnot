@@ -187,9 +187,11 @@ impl Tool for WriteTool {
                 let kind = match undo_hash.clone() {
                     Some(prev_hash) => UndoKind::Restored {
                         prev_hash,
-                        post_hash,
+                        post_hash: post_hash.clone(),
                     },
-                    None => UndoKind::Created { post_hash },
+                    None => UndoKind::Created {
+                        post_hash: post_hash.clone(),
+                    },
                 };
                 if let Ok(mut st) = undo_stack.lock() {
                     st.push(UndoEntry {
@@ -210,6 +212,7 @@ impl Tool for WriteTool {
                     "file_path": raw_path,
                     "bytes": content.len(),
                     "undo_cas_hash": undo_hash,
+                    "post_hash": post_hash,
                 })))
             })
             .await

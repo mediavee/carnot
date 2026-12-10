@@ -4339,3 +4339,53 @@ async fn e2e_fork_with_another_model_is_rejected_before_a_cold_rewrite() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn e2e_shell_only_keeps_bash_and_drops_file_tools() {
+    let dir = std::env::temp_dir().join(format!("carnot-shell-only-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    let faux = Arc::new(FauxProvider::new(vec![
+        ScriptedTurn::tool_calls(vec![(
+            "b1",
+            "Bash",
+            json!({"command": "printf 'from-bash' > out.txt"}),
+        )]),
+        ScriptedTurn::text("done"),
+    ]));
+    let mut cfg = CarnotConfig::new(dir.clone());
+    cfg.modules.sandbox = false;
+    let agent = CarnotBuilder::new(dir.clone())
+        .shell_only(true)
+        .config(cfg)
+        .profile(Profile::Minimal)
+        .exclude_tools(vec!["write".into()])
+        .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
+        .persist_session(false)
+        .build()
+        .expect("build");
+
+    let (eager, _) = agent.tool_names();
+    assert!(eager.iter().any(|t| t == "Bash"), "{eager:?}");
+    for gone in carnot::SHELL_ONLY_EXCLUDED_TOOLS {
+        assert!(
+            !eager.iter().any(|t| t == gone),
+            "{gone} still present: {eager:?}"
+        );
+    }
+    assert_eq!(
+        agent
+            .config
+            .excluded_tools
+            .iter()
+            .filter(|t| t.eq_ignore_ascii_case("write"))
+            .count(),
+        1,
+        "no duplicate exclusion"
+    );
+    agent.prompt("write the file").await.expect("run");
+    assert_eq!(
+        fs::read_to_string(dir.join("out.txt")).expect("out"),
+        "from-bash"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

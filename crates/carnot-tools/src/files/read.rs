@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
-const AUTO_OUTLINE_MIN_LINES: usize = 800;
+/// A bare `Read` of a source file longer than this returns its outline instead of the text.
+pub(crate) const AUTO_OUTLINE_MIN_LINES: usize = 400;
 const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_READ_LINES: usize = 2_000;
@@ -101,6 +102,7 @@ impl Tool for ReadTool {
                 .get("outline")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let fresh = input.get("fresh").and_then(Value::as_bool).unwrap_or(false);
             let suppress_tracking = is_read_tracking_suppressed();
 
             tokio::task::spawn_blocking(move || -> Result<ToolOutput> {
@@ -310,10 +312,14 @@ impl Tool for ReadTool {
                 // Check disk-coherent ReadTracker on raw unnumbered lines (skipped when called
                 // internally by CodeMode so scripts always get real text and never poison model view).
                 if !suppress_tracking {
-                    let delta = tracker
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .check_reread(&path, content.as_bytes(), &raw_slice, (start, end), is_full_file);
+                    let delta = if fresh {
+                        ReadDelta::FullNeeded
+                    } else {
+                        tracker
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .check_reread(&path, content.as_bytes(), &raw_slice, (start, end), is_full_file)
+                    };
                     match delta {
                         ReadDelta::UnchangedStub(stub) => {
                             return Ok(ToolOutput::ok_text(stub)

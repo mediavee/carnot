@@ -3,10 +3,13 @@
 //!
 //! Runs concurrently with `Read` during streaming (`ToolEffects::global_read()`), honors
 //! `.gitignore` + nested `.gitignore` + `.git/info/exclude` + `!` negations, skips binary files
-//! and build artifacts, stops walking immediately once `limit` matches are found, and enforces
-//! strict symlink confinement.
+//! and build artifacts, and enforces strict symlink confinement. It collects up to `4 * limit`
+//! candidates, ranks them toward the model's working set (recently edited, then read files, then
+//! definitions, then source over test/doc trees), keeps `limit`, groups them by file, and seeds the
+//! shown lines into the [`ReadTracker`] so a follow-up `Edit` needs no extra `Read`.
 
 use crate::files::{reject_denied_workspace_path, resolve_confined_path};
+use crate::tracker::{ReadTracker, is_read_tracking_suppressed};
 use crate::{BoxFuture, Tool};
 use carnot_core::{Result, ToolEffects, ToolOutput, ToolSpec};
 use carnot_sandbox::WorkspaceDenyPolicy;
@@ -14,14 +17,18 @@ use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_MATCH_LIMIT: usize = 60;
+const MAX_CONTEXT_LINES: usize = 3;
+/// Candidates collected per shown match, so ranking can pick the best `limit` of them.
+const CANDIDATE_FACTOR: usize = 4;
 const MAX_MATCH_LIMIT: usize = 200;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FILES_VISITED: usize = 25_000;
@@ -46,6 +53,7 @@ pub struct GrepTool {
     workspace_root: PathBuf,
     extra_roots: Vec<PathBuf>,
     deny_policy: Arc<WorkspaceDenyPolicy>,
+    tracker: Option<Arc<Mutex<ReadTracker>>>,
 }
 
 impl GrepTool {
@@ -54,12 +62,20 @@ impl GrepTool {
             workspace_root,
             extra_roots,
             deny_policy: Arc::new(WorkspaceDenyPolicy::default()),
+            tracker: None,
         }
     }
 
     #[must_use]
     pub fn with_deny_policy(mut self, deny_policy: Arc<WorkspaceDenyPolicy>) -> Self {
         self.deny_policy = deny_policy;
+        self
+    }
+
+    /// Ranks results by the model's recent activity and seeds shown lines into `tracker`.
+    #[must_use]
+    pub fn with_read_tracker(mut self, tracker: Arc<Mutex<ReadTracker>>) -> Self {
+        self.tracker = Some(tracker);
         self
     }
 }
@@ -81,8 +97,10 @@ impl Tool for GrepTool {
         let ws = self.workspace_root.clone();
         let extra = self.extra_roots.clone();
         let deny = Arc::clone(&self.deny_policy);
+        let tracker = self.tracker.clone();
 
         Box::pin(async move {
+            let suppress_tracking = is_read_tracking_suppressed();
             let Some(pattern) = input
                 .get("pattern")
                 .and_then(Value::as_str)
@@ -122,6 +140,11 @@ impl Tool for GrepTool {
                 .map_or(DEFAULT_MATCH_LIMIT, |v| {
                     (v as usize).clamp(1, MAX_MATCH_LIMIT)
                 });
+            let context = input
+                .get("context")
+                .and_then(Value::as_u64)
+                .map_or(0, |v| usize::try_from(v).unwrap_or(MAX_CONTEXT_LINES))
+                .min(MAX_CONTEXT_LINES);
 
             tokio::task::spawn_blocking(move || -> Result<ToolOutput> {
                 let re = match RegexBuilder::new(&pattern)
@@ -168,10 +191,12 @@ impl Tool for GrepTool {
                     buf: Vec::new(),
                     ext_filter: ext_filter.as_deref(),
                     glob_filter: glob_filter.as_ref().map(|(m, h)| (m, *h)),
-                    limit,
+                    cap: limit.saturating_mul(CANDIDATE_FACTOR),
+                    context,
                     visited_files: 0,
                     files_scanned: 0,
-                    matches: Vec::new(),
+                    candidates: Vec::new(),
+                    files: Vec::new(),
                     truncated: false,
                 };
 
@@ -272,13 +297,13 @@ impl Tool for GrepTool {
                 }
 
                 let scan_capped = state.visited_files >= MAX_FILES_VISITED && !state.truncated;
-                if state.matches.is_empty() {
+                let scan_warning = format!(
+                    "\n[warning: file scan capped at {MAX_FILES_VISITED} files — narrow `path` or `ext`]"
+                );
+                if state.candidates.is_empty() {
                     let mut msg = format!("[no matches for `{pattern}` in {raw_path}]");
                     if scan_capped {
-                        let _ = write!(
-                            msg,
-                            "\n[warning: file scan capped at {MAX_FILES_VISITED} files — narrow `path` or `ext`]"
-                        );
+                        msg.push_str(&scan_warning);
                     }
                     return Ok(ToolOutput::ok_text(msg).with_details(json!({
                         "matches": 0,
@@ -287,22 +312,25 @@ impl Tool for GrepTool {
                     })));
                 }
 
-                let mut out = state.matches.join("\n");
-                if state.truncated {
+                let found = state.candidates.len();
+                let truncated = state.truncated || found > limit;
+                let tracker = tracker.as_deref().filter(|_| !suppress_tracking);
+                let shown = rank_and_trim(&state.files, state.candidates, limit, tracker);
+                let mut out = render_and_seed(&state.files, &shown, tracker);
+                if truncated {
+                    let more = if state.truncated { "+" } else { "" };
                     let _ = write!(
                         out,
-                        "\n[truncated at {limit} matches — narrow `path`/`ext` or increase `limit`]"
+                        "\n[showing {} of {found}{more} matches, ranked by relevance — narrow `path`/`ext` or increase `limit`]",
+                        shown.len()
                     );
                 }
                 if scan_capped {
-                    let _ = write!(
-                        out,
-                        "\n[warning: file scan capped at {MAX_FILES_VISITED} files — narrow `path` or `ext`]"
-                    );
+                    out.push_str(&scan_warning);
                 }
                 Ok(ToolOutput::ok_text(out).with_details(json!({
-                    "matches": state.matches.len(),
-                    "truncated": state.truncated,
+                    "matches": shown.len(),
+                    "truncated": truncated,
                     "files_scanned": state.files_scanned,
                     "scan_capped": scan_capped,
                 })))
@@ -314,6 +342,174 @@ impl Tool for GrepTool {
             })?
         })
     }
+}
+
+/// Ranks candidates (recently edited files, recently read files, definition lines, source trees
+/// before test/doc trees, then path and line) and keeps the best `limit`.
+fn rank_and_trim(
+    files: &[HitFile],
+    mut candidates: Vec<Candidate>,
+    limit: usize,
+    tracker: Option<&Mutex<ReadTracker>>,
+) -> Vec<Candidate> {
+    let file_rank: Vec<(u8, u8)> = {
+        let guard = tracker.map(|t| t.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        files
+            .iter()
+            .map(|f| {
+                let activity = guard
+                    .as_ref()
+                    .map(|g| g.activity(&f.path))
+                    .unwrap_or_default();
+                let recency = if activity.edited {
+                    0
+                } else if activity.viewed {
+                    1
+                } else {
+                    2
+                };
+                (recency, tree_rank(&f.rel))
+            })
+            .collect()
+    };
+    candidates.sort_by(|a, b| {
+        let (ra, ta) = file_rank[a.file];
+        let (rb, tb) = file_rank[b.file];
+        ra.cmp(&rb)
+            .then_with(|| is_definition(&b.text).cmp(&is_definition(&a.text)))
+            .then_with(|| ta.cmp(&tb))
+            .then_with(|| files[a.file].rel.cmp(&files[b.file].rel))
+            .then_with(|| a.line_no.cmp(&b.line_no))
+    });
+    candidates.truncate(limit);
+    candidates
+}
+
+/// Source trees first, then other paths, then test/doc/benchmark trees.
+fn tree_rank(rel: &str) -> u8 {
+    let mut parts = rel.split('/');
+    parts.next_back();
+    let dirs: Vec<&str> = parts.collect();
+    let low = [
+        "tests",
+        "test",
+        "docs",
+        "doc",
+        "benchmarks",
+        "benches",
+        "examples",
+    ];
+    if dirs.iter().any(|d| low.contains(d)) {
+        2
+    } else {
+        u8::from(!dirs.iter().any(|d| matches!(*d, "src" | "crates" | "lib")))
+    }
+}
+
+/// Whether `line` looks like a definition (`fn`, `struct`, `class`, `def`, ...).
+fn is_definition(line: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "fn ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "impl ",
+        "class ",
+        "def ",
+        "func ",
+        "type ",
+        "interface ",
+        "export ",
+    ];
+    let mut t = line.trim_start();
+    loop {
+        let rest = if let Some(r) = t.strip_prefix("pub(") {
+            r.split_once(") ").map_or(t, |(_, r)| r)
+        } else {
+            ["pub ", "async ", "const ", "unsafe "]
+                .iter()
+                .find_map(|p| t.strip_prefix(p))
+                .unwrap_or(t)
+        };
+        if rest.len() == t.len() {
+            break;
+        }
+        t = rest;
+    }
+    KEYWORDS.iter().any(|k| t.starts_with(k))
+}
+
+fn clip_line(line: &str) -> (std::borrow::Cow<'_, str>, bool) {
+    if line.chars().count() > MAX_LINE_CHARS {
+        let s: String = line.chars().take(MAX_LINE_CHARS).collect();
+        (format!("{s}...").into(), true)
+    } else {
+        (line.into(), false)
+    }
+}
+
+/// Formats `shown` grouped by file (`path:` then `  L12: text`, context as `  L11- text`) and
+/// records every unclipped shown line into the tracker.
+fn render_and_seed(
+    files: &[HitFile],
+    shown: &[Candidate],
+    tracker: Option<&Mutex<ReadTracker>>,
+) -> String {
+    let mut order: Vec<usize> = Vec::new();
+    let mut per_file: HashMap<usize, Vec<usize>> = HashMap::new();
+    for c in shown {
+        let lines = per_file.entry(c.file).or_insert_with(|| {
+            order.push(c.file);
+            Vec::new()
+        });
+        lines.push(c.line_no);
+    }
+    let match_text: HashMap<(usize, usize), &str> = shown
+        .iter()
+        .map(|c| ((c.file, c.line_no), c.text.as_str()))
+        .collect();
+
+    let mut out = String::new();
+    let mut guard = tracker.map(|t| t.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    for file_idx in order {
+        let file = &files[file_idx];
+        let mut matches = per_file.remove(&file_idx).unwrap_or_default();
+        matches.sort_unstable();
+        // line -> (text, is_match), in line order.
+        let mut lines: BTreeMap<usize, (&str, bool)> = BTreeMap::new();
+        for &ln in &matches {
+            for ctx in ln.saturating_sub(file.context_lines)..=ln + file.context_lines {
+                if let Some(text) = file.context.get(&ctx) {
+                    lines.entry(ctx).or_insert((text.as_str(), false));
+                }
+            }
+            if let Some(&text) = match_text.get(&(file_idx, ln)) {
+                lines.insert(ln, (text, true));
+            }
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let _ = write!(out, "{}:", file.rel);
+        let mut prev: Option<usize> = None;
+        let mut seed: Vec<(usize, &str)> = Vec::with_capacity(lines.len());
+        for (&ln, &(text, is_match)) in &lines {
+            if prev.is_some_and(|p| ln > p + 1) {
+                out.push_str("\n  --");
+            }
+            prev = Some(ln);
+            let (clipped, was_clipped) = clip_line(text);
+            let sep = if is_match { ':' } else { '-' };
+            let _ = write!(out, "\n  L{ln}{sep} {clipped}");
+            if !was_clipped {
+                seed.push((ln, text));
+            }
+        }
+        if let Some(g) = guard.as_mut() {
+            g.record_viewed_lines(&file.path, file.hash, &seed);
+        }
+    }
+    out
 }
 
 /// Deny check against an already-canonical workspace root (skips `check_path`'s per-call
@@ -370,11 +566,35 @@ struct SearchState<'a> {
     buf: Vec<u8>,
     ext_filter: Option<&'a str>,
     glob_filter: Option<(&'a GlobMatcher, bool)>,
-    limit: usize,
+    /// Maximum candidates collected before the walk stops.
+    cap: usize,
+    /// Context lines kept around each match.
+    context: usize,
     visited_files: usize,
     files_scanned: usize,
-    matches: Vec<String>,
+    candidates: Vec<Candidate>,
+    files: Vec<HitFile>,
     truncated: bool,
+}
+
+/// One matching line (raw text) of `files[file]`.
+#[derive(Debug)]
+struct Candidate {
+    file: usize,
+    line_no: usize,
+    text: String,
+}
+
+/// A file with at least one candidate.
+#[derive(Debug)]
+struct HitFile {
+    rel: String,
+    /// Path opened for the search (the tracker key).
+    path: PathBuf,
+    hash: [u8; 32],
+    context_lines: usize,
+    /// Context lines around this file's candidates.
+    context: BTreeMap<usize, String>,
 }
 
 impl SearchState<'_> {
@@ -453,22 +673,48 @@ impl SearchState<'_> {
             && let Ok(text) = std::str::from_utf8(&bytes)
         {
             self.files_scanned += 1;
+            let first = self.candidates.len();
             // With `\r` in the file, `str::lines` strips `\r\n` while a multi-line `$` would not
             // match before the `\r`, and treating a bare `\r` as a terminator would be wrong too.
             match self.buffer_re {
                 Some(buffer_re) if memchr::memchr(b'\r', &bytes).is_none() => {
-                    self.search_buffer(buffer_re, text, display_path);
+                    self.search_buffer(buffer_re, text);
                 }
-                _ => self.search_lines(text, display_path),
+                _ => self.search_lines(text),
+            }
+            if self.candidates.len() > first {
+                self.record_hit_file(&effective_open, display_path, text, first);
             }
         }
         self.buf = bytes;
     }
 
-    fn search_lines(&mut self, text: &str, display_path: &Path) {
-        let mut rel: Option<String> = None;
+    fn record_hit_file(&mut self, open_path: &Path, display_path: &Path, text: &str, first: usize) {
+        let mut context = BTreeMap::new();
+        if self.context > 0 {
+            let lines: Vec<&str> = text.lines().collect();
+            for c in &self.candidates[first..] {
+                let lo = c.line_no.saturating_sub(self.context).max(1);
+                let hi = (c.line_no + self.context).min(lines.len());
+                for ln in lo..=hi {
+                    context
+                        .entry(ln)
+                        .or_insert_with(|| lines[ln - 1].to_string());
+                }
+            }
+        }
+        self.files.push(HitFile {
+            rel: self.rel_path(display_path),
+            path: open_path.to_path_buf(),
+            hash: *blake3::hash(text.as_bytes()).as_bytes(),
+            context_lines: self.context,
+            context,
+        });
+    }
+
+    fn search_lines(&mut self, text: &str) {
         for (idx, line) in text.lines().enumerate() {
-            if self.re.is_match(line) && !self.push_match(&mut rel, display_path, idx + 1, line) {
+            if self.re.is_match(line) && !self.push_match(idx + 1, line) {
                 break;
             }
         }
@@ -477,9 +723,8 @@ impl SearchState<'_> {
     /// Finds candidates with one regex pass over the whole file (literal/SIMD prefilters apply),
     /// then confirms each candidate line on its own, which reproduces a per-line search: a match
     /// spanning a newline only counts if its line matches by itself. `text` holds no `\r`.
-    fn search_buffer(&mut self, buffer_re: &Regex, text: &str, display_path: &Path) {
+    fn search_buffer(&mut self, buffer_re: &Regex, text: &str) {
         let bytes = text.as_bytes();
-        let mut rel: Option<String> = None;
         let mut pos = 0usize;
         let mut line_no = 1usize;
         let mut counted_to = 0usize;
@@ -497,35 +742,24 @@ impl SearchState<'_> {
             line_no += memchr::memchr_iter(b'\n', &bytes[counted_to..line_start]).count();
             counted_to = line_start;
             let line = &text[line_start..line_end];
-            if (m.end() <= line_end || self.re.is_match(line))
-                && !self.push_match(&mut rel, display_path, line_no, line)
-            {
+            if (m.end() <= line_end || self.re.is_match(line)) && !self.push_match(line_no, line) {
                 break;
             }
             pos = line_end + 1;
         }
     }
 
-    /// Records one matching line; returns `false` once `limit` is exceeded.
-    fn push_match(
-        &mut self,
-        rel: &mut Option<String>,
-        display_path: &Path,
-        line_no: usize,
-        line: &str,
-    ) -> bool {
-        if self.matches.len() >= self.limit {
+    /// Records one matching line; returns `false` once `cap` is exceeded.
+    fn push_match(&mut self, line_no: usize, line: &str) -> bool {
+        if self.candidates.len() >= self.cap {
             self.truncated = true;
             return false;
         }
-        let rel = rel.get_or_insert_with(|| self.rel_path(display_path));
-        let clipped: String = if line.chars().count() > MAX_LINE_CHARS {
-            let s: String = line.chars().take(MAX_LINE_CHARS).collect();
-            format!("{s}...")
-        } else {
-            line.to_string()
-        };
-        self.matches.push(format!("{rel}:{line_no}: {clipped}"));
+        self.candidates.push(Candidate {
+            file: self.files.len(),
+            line_no,
+            text: line.to_string(),
+        });
         true
     }
 }
@@ -608,15 +842,22 @@ mod tests {
                     buf: Vec::new(),
                     ext_filter: None,
                     glob_filter: None,
-                    limit: 1000,
+                    cap: 1000,
+                    context: 0,
                     visited_files: 0,
                     files_scanned: 0,
-                    matches: Vec::new(),
+                    candidates: Vec::new(),
+                    files: Vec::new(),
                     truncated: false,
                 };
                 state.search_file(&file, &file);
+                let found: Vec<String> = state
+                    .candidates
+                    .iter()
+                    .map(|c| format!("{}:{}: {}", state.files[c.file].rel, c.line_no, c.text))
+                    .collect();
                 assert_eq!(
-                    state.matches,
+                    found,
                     reference_search(pattern, text),
                     "pattern {pattern:?} on {:?}",
                     String::from_utf8_lossy(text)
@@ -654,7 +895,10 @@ mod tests {
             .expect("exec");
         assert!(!out.is_error, "grep error: {}", out.text_only());
         let txt = out.text_only();
-        assert!(txt.contains("src/main.rs:1: fn alpha() {}"), "got: {txt}");
+        assert!(
+            txt.contains("src/main.rs:\n  L1: fn alpha() {}"),
+            "got: {txt}"
+        );
         assert!(!txt.contains(".git/HEAD"), "got: {txt}");
 
         let _ = fs::remove_dir_all(&dir);
@@ -689,9 +933,9 @@ mod tests {
             .expect("exec");
         assert!(!out.is_error, "grep error: {}", out.text_only());
         let txt = out.text_only();
-        assert!(txt.contains("src/app.rs:1:"), "got: {txt}");
+        assert!(txt.contains("src/app.rs:\n  L1:"), "got: {txt}");
         assert!(
-            txt.contains("important.log:1:"),
+            txt.contains("important.log:\n  L1:"),
             "negated rule must match: {txt}"
         );
         assert!(
@@ -729,7 +973,7 @@ mod tests {
             .expect("exec");
         assert!(!out.is_error, "grep error: {}", out.text_only());
         let txt = out.text_only();
-        assert!(txt.contains("public.txt:1:"), "got: {txt}");
+        assert!(txt.contains("public.txt:\n  L1:"), "got: {txt}");
         assert!(
             !txt.contains("secret_notes.txt"),
             ".git/info/exclude must be honored: {txt}"
@@ -756,8 +1000,8 @@ mod tests {
         assert_eq!(out.details["matches"], 3, "exact limit");
         assert_eq!(out.details["truncated"], true, "truncated flag");
         assert_eq!(
-            out.details["files_scanned"], 4,
-            "early stop right after confirming (limit + 1)-th match"
+            out.details["files_scanned"], 13,
+            "early stop right after confirming the (4 * limit + 1)-th candidate"
         );
 
         let _ = fs::remove_dir_all(&dir);

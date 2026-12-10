@@ -324,6 +324,10 @@ pub(crate) struct Cli {
     #[arg(long = "exclude-tools", value_delimiter = ',')]
     pub(crate) exclude_tools: Vec<String>,
 
+    /// Keep `Bash` as the only built-in workspace tool (excludes `Read`, `Edit`, `Write`, `Grep`)
+    #[arg(long = "shell-only")]
+    pub(crate) shell_only: bool,
+
     /// Disable automatic Turn-1 `AGENTS.md`/`CLAUDE.md` discovery
     #[arg(long = "no-context-files")]
     pub(crate) no_context_files: bool,
