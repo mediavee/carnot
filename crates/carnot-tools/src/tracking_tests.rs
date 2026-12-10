@@ -575,12 +575,35 @@ async fn read_truncating_long_lines_blocks_line_range_edit_but_allows_untruncate
         "unseen tail of long line must remain intact"
     );
 
-    // Substring Edit on truncated L2 must NOT promote L2 into `ReadTracker`'s viewed view.
+    // Substring Edit on truncated L2 must NOT promote L2 into `ReadTracker`'s viewed view,
+    // even in a multi-hunk batch that rearranges neighboring lines (`Delete` + `Insert`).
     let blocked_after_sub = line_edit(&reg, "minified.txt", 2, "clobbered_after_sub").await;
     assert!(
         blocked_after_sub.is_error && blocked_after_sub.text_only().contains("exceeds 2000 chars"),
         "line-range edit on truncated line must remain blocked after old_string edit: {}",
         blocked_after_sub.text_only()
+    );
+    let batch_rearrange = call(
+        &reg,
+        "Edit",
+        json!({
+            "file_path": "minified.txt",
+            "edits": [
+                {"old_string": "short_header = 2\n", "new_string": "short_header = 2\ninserted_line = 0\n"},
+                {"old_string": "updated_prefix", "new_string": "rearranged_prefix"},
+            ],
+        }),
+    )
+    .await;
+    assert!(!batch_rearrange.is_error, "{}", batch_rearrange.text_only());
+    let blocked_after_rearrange = line_edit(&reg, "minified.txt", 3, "clobbered_rearrange").await;
+    assert!(
+        blocked_after_rearrange.is_error
+            && blocked_after_rearrange
+                .text_only()
+                .contains("exceeds 2000 chars"),
+        "rearranged batch edit must not mark truncated line viewed: {}",
+        blocked_after_rearrange.text_only()
     );
     assert!(
         fs::read_to_string(dir.join("minified.txt"))
@@ -588,24 +611,37 @@ async fn read_truncating_long_lines_blocks_line_range_edit_but_allows_untruncate
             .contains("suffix_token")
     );
 
-    // Out-of-bounds huge end_line on an unread short file fails cleanly without spinning.
+    // Huge end_line (up to usize::MAX) on an ALREADY-tracked file must fail fast without overflow.
     fs::write(dir.join("tiny.txt"), "only_one\n").expect("write tiny");
+    assert!(
+        !call(&reg, "Read", json!({"file_path": "tiny.txt"}))
+            .await
+            .is_error
+    );
     let huge_range = call(
         &reg,
         "Edit",
         json!({
             "file_path": "tiny.txt",
             "start_line": 1,
-            "end_line": 1_000_000_000usize,
+            "end_line": usize::MAX,
             "new_string": "x",
         }),
     )
     .await;
     assert!(
         huge_range.is_error && huge_range.text_only().contains("not previously read"),
-        "huge unread range must fail fast: {}",
+        "huge end_line on tracked file must fail fast without panic: {}",
         huge_range.text_only()
     );
+
+    // `parse_numbered_lines` keeps literal JSON containing `[... line truncated;` while skipping
+    // actual Read truncation renderings.
+    let parsed: Vec<(usize, &str)> = crate::tracker::parse_numbered_lines(
+        "1\t[\"x [... line truncated; note\"]\n2\tabc [... line truncated; 2500 total chars]\n3\tdef [... line truncated; 2500 total chars; use Bash or Edit(old_string) past col 2000]",
+    )
+    .collect();
+    assert_eq!(parsed, vec![(1, "[\"x [... line truncated; note\"]")]);
 
     // Resume rehydration ignores truncated renderings (both legacy and new suffix) so an earlier
     // full `Read(symbol=...)` anchor is never clobbered by a later truncated `Read`.

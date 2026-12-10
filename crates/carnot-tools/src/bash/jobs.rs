@@ -81,20 +81,19 @@ impl BoundedOutput {
         s
     }
 
-    /// Drains complete newline-terminated lines for incremental running-job check-ins so partial
-    /// trailing lines (and any secret tokens on them) stay buffered until `\n` or job exit.
-    /// Falls back to draining the whole buffer if an unterminated line exceeds 4 KiB.
+    /// Drains complete newline-terminated lines for incremental running-job check-ins while
+    /// holding back both unterminated trailing lines and unclosed PEM private-key blocks so
+    /// secret redaction never runs on a split token or half-streamed key.
     pub(super) fn take_complete_lines_delta(&mut self) -> String {
         use std::fmt::Write as _;
-        const UNTERMINATED_FLUSH_BYTES: usize = 4 * 1024;
-        let last_nl = self.pending_bytes.iter().rposition(|&b| b == b'\n');
-        let drain_len = match last_nl {
-            Some(idx) => idx + 1,
-            None if self.pending_bytes.len() >= UNTERMINATED_FLUSH_BYTES => {
-                self.pending_bytes.len()
-            }
-            None => 0,
+        let Some(last_nl) = self.pending_bytes.iter().rposition(|&b| b == b'\n') else {
+            return String::new();
         };
+        let mut drain_len = last_nl + 1;
+        let prefix: Vec<u8> = self.pending_bytes.iter().take(drain_len).copied().collect();
+        if let Some(unclosed_pem_start) = find_unclosed_pem_private_key_start(&prefix) {
+            drain_len = unclosed_pem_start;
+        }
         let mut s = String::new();
         if self.omitted_bytes > 0 {
             let _ = writeln!(
@@ -114,6 +113,50 @@ impl BoundedOutput {
     pub(super) fn take_all(&mut self) -> String {
         self.take_delta()
     }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn find_pem_private_key_marker(line: &[u8], prefix: &[u8]) -> Option<usize> {
+    let mut start = 0;
+    while let Some(rel) = find_subslice(&line[start..], prefix) {
+        let pos = start + rel;
+        let tail = &line[pos + prefix.len()..];
+        if let Some(end_rel) = find_subslice(tail, b"PRIVATE KEY-----")
+            && tail[..end_rel]
+                .iter()
+                .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
+        {
+            return Some(pos);
+        }
+        start = pos + 1;
+    }
+    None
+}
+
+/// Returns the byte offset of the line starting an unclosed `-----BEGIN ...PRIVATE KEY-----`
+/// block inside `buf`, or `None` when every PEM private-key header has a matching `-----END`.
+fn find_unclosed_pem_private_key_start(buf: &[u8]) -> Option<usize> {
+    let mut open_start: Option<usize> = None;
+    let mut offset = 0usize;
+    for line in buf.split_inclusive(|&b| b == b'\n') {
+        if open_start.is_none() {
+            if let Some(begin_pos) = find_pem_private_key_marker(line, b"-----BEGIN ")
+                && find_pem_private_key_marker(&line[begin_pos..], b"-----END ").is_none()
+            {
+                open_start = Some(offset);
+            }
+        } else if find_pem_private_key_marker(line, b"-----END ").is_some() {
+            open_start = None;
+        }
+        offset += line.len();
+    }
+    open_start
 }
 
 /// Strips ANSI CSI/OSC escape sequences and carriage returns, optionally redacts secrets across
@@ -797,4 +840,36 @@ pub(super) async fn kill_process_group(child: &mut tokio::process::Child) {
     }
     let _ = child.kill().await;
     let _ = child.wait().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn complete_lines_delta_holds_unterminated_tokens_and_unclosed_pem_blocks() {
+        let mut out = BoundedOutput::default();
+        // Split API token without newline stays buffered until line completes.
+        out.push_bytes(b"ok line\nsk-ant-api03-partial");
+        assert_eq!(out.take_complete_lines_delta(), "ok line\n");
+        assert_eq!(out.take_complete_lines_delta(), "");
+        out.push_bytes(b"1234567890abcdefghij\n");
+        let done_tok = out.take_complete_lines_delta();
+        assert_eq!(done_tok, "sk-ant-api03-partial1234567890abcdefghij\n");
+        assert_eq!(
+            carnot_cas::redact_secrets(&done_tok),
+            "[REDACTED:ANTHROPIC_KEY]\n"
+        );
+
+        // Multi-line PEM private key stays buffered from `-----BEGIN` until `-----END`.
+        out.push_bytes(b"before pem\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpart1\n");
+        assert_eq!(out.take_complete_lines_delta(), "before pem\n");
+        assert_eq!(out.take_complete_lines_delta(), "");
+        out.push_bytes(b"MIIEpart2\n-----END RSA PRIVATE KEY-----\nafter pem\n");
+        let done_pem = out.take_complete_lines_delta();
+        assert_eq!(
+            carnot_cas::redact_secrets(&done_pem),
+            "[REDACTED:PRIVATE_KEY]\nafter pem\n"
+        );
+    }
 }

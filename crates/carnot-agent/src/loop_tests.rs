@@ -1552,6 +1552,37 @@ async fn reactive_bash_wakeup_reserves_final_turn_for_completion() {
         "final turn must receive bash-done completion: {final_user_texts:?}"
     );
 
+    // Silent running job honors `idle_turn_circuit_breaker`: once idle streak hits the cap,
+    // stops firing silent `bash-running` heartbeats and waits for `bash-done`.
+    let (dir2, mut cfg2) = workspace("bash-wake-silent-idle");
+    cfg2.bash_yield_ms = 40;
+    cfg2.bash_wake_wait_ms = 50;
+    cfg2.bash_wake_batch_ms = 20;
+    cfg2.idle_turn_circuit_breaker = 2;
+    cfg2.max_turns = 8;
+
+    let (faux2, agent2) = faux_agent(
+        cfg2,
+        vec![
+            ScriptedTurn::tool_calls(vec![(
+                "b1",
+                "Bash",
+                json!({"command": "sleep 0.35 && echo silent_done"}),
+            )]),
+            ScriptedTurn::text("waiting 1"),
+            ScriptedTurn::text("waiting 2"),
+            ScriptedTurn::text("finished after silent wait"),
+        ],
+    );
+    let out2 = agent2.prompt("run silent job").await.expect("run2");
+    assert_eq!(out2.final_text, "finished after silent wait");
+    assert_eq!(
+        faux2.recorded_requests().len(),
+        4,
+        "silent job must emit at most idle_turn_circuit_breaker-1 check-in then wait for bash-done"
+    );
+    let _ = std::fs::remove_dir_all(&dir2);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

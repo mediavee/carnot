@@ -1260,9 +1260,12 @@ impl Agent {
                 && !self.has_pending_steers().await
                 && self.tools.job_registry.has_wakeable_jobs()
             {
-                // Reserve the final remaining turn for `bash-done` so periodic `bash-running`
-                // heartbeats can never exhaust `max_turns` before a long job finishes.
-                let allow_running_checkin = step + 2 < self.config.max_turns;
+                // Reserve the final remaining turn for `bash-done` and honor
+                // `idle_turn_circuit_breaker` on silent runs so periodic `bash-running` heartbeats
+                // can never exhaust `max_turns` or spin past the idle cap before a job exits.
+                let within_idle_budget = self.config.idle_turn_circuit_breaker == 0
+                    || idle_turn_streak < self.config.idle_turn_circuit_breaker;
+                let allow_running_checkin = step + 2 < self.config.max_turns && within_idle_budget;
                 let (wake_signal, has_progress, wake_notices) = self
                     .wait_and_drain_bash_wakeups(&eff_cfg, &cancel, allow_running_checkin)
                     .await?;
