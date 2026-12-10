@@ -668,6 +668,54 @@ fn is_route_prefix_match(model: &str, prefix: &str) -> bool {
     )
 }
 
+fn normalized_url_origin(raw: &str) -> Option<(String, String, Option<u16>)> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    Some((
+        url.scheme().to_ascii_lowercase(),
+        host,
+        url.port_or_known_default(),
+    ))
+}
+
+fn urls_share_origin(a: &str, b: &str) -> bool {
+    let a = a.trim().trim_end_matches('/');
+    let b = b.trim().trim_end_matches('/');
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    match (normalized_url_origin(a), normalized_url_origin(b)) {
+        (Some(oa), Some(ob)) => oa == ob,
+        _ => a.eq_ignore_ascii_case(b),
+    }
+}
+
+/// True when `target_url` targets one of the embedded catalog's canonical upstream origins for
+/// `provider_id` (main `base_url`, `fallback_base_urls`, or any embedded `model_routes[].base_url`).
+fn is_canonical_upstream_url(provider_id: &str, target_url: &str) -> bool {
+    let Ok(embedded) = ProviderCatalog::embedded_arc() else {
+        return false;
+    };
+    let Some((_, entry)) = embedded.find_provider(provider_id) else {
+        return false;
+    };
+    if urls_share_origin(&entry.base_url, target_url) {
+        return true;
+    }
+    if entry
+        .fallback_base_urls
+        .iter()
+        .any(|u| urls_share_origin(u, target_url))
+    {
+        return true;
+    }
+    entry
+        .model_routes
+        .iter()
+        .filter_map(|r| r.base_url.as_deref())
+        .any(|u| urls_share_origin(u, target_url))
+}
+
 impl ResolvedProviderSpec {
     /// Bare spec for direct embedding: an explicit endpoint and credential, the embedded model
     /// table, and no provider-entry data.
@@ -715,25 +763,11 @@ impl ResolvedProviderSpec {
         if let Ok(catalog) = ProviderCatalog::embedded_arc()
             && let Some((_, entry)) = catalog.find_provider(&spec.provider_id)
         {
-            let is_custom_base = !spec.base_url.is_empty()
-                && !entry.base_url.is_empty()
-                && spec.base_url.trim_end_matches('/') != entry.base_url.trim_end_matches('/');
             spec.headers.clone_from(&entry.headers);
             spec.query_params.clone_from(&entry.query_params);
             spec.compat.clone_from(&entry.compat);
-            let mut base_compat = entry.compat.clone();
-            let mut routes = entry.model_routes.clone();
-            if !is_custom_base {
-                spec.compat.gateway_session_id_header = None;
-                base_compat.gateway_session_id_header = None;
-                for r in &mut routes {
-                    if let Some(ref mut rc) = r.compat {
-                        rc.gateway_session_id_header = None;
-                    }
-                }
-            }
-            spec.base_compat = Some(base_compat);
-            spec.model_routes = routes;
+            spec.base_compat = Some(entry.compat.clone());
+            spec.model_routes.clone_from(&entry.model_routes);
             spec.usage_map.clone_from(&entry.usage_map);
             spec.body_patch.clone_from(&entry.body_patch);
         }
@@ -752,6 +786,13 @@ impl ResolvedProviderSpec {
     }
 
     pub fn effective_compat(&self, model: &str) -> CompatFlags {
+        self.effective_compat_for_url(model, &self.base_url)
+    }
+
+    /// Computes effective compatibility flags for `model` against a specific `target_url`,
+    /// stripping `gateway_session_id_header` after all merges whenever `target_url` resolves to
+    /// an embedded canonical upstream origin for this provider.
+    pub fn effective_compat_for_url(&self, model: &str, target_url: &str) -> CompatFlags {
         let routed = if self.model_routes.is_empty() {
             self.compat.clone()
         } else {
@@ -761,13 +802,20 @@ impl ResolvedProviderSpec {
                 None => base.clone(),
             }
         };
-        match self
+        let mut merged = match self
             .model_entry(model)
             .and_then(|m| m.compat_override.as_ref())
         {
             Some(ov) => routed.merge_override(ov),
             None => routed,
+        };
+        if merged.gateway_session_id_header.is_some()
+            && (target_url.trim().is_empty()
+                || is_canonical_upstream_url(&self.provider_id, target_url))
+        {
+            merged.gateway_session_id_header = None;
         }
+        merged
     }
 
     pub fn effective_pricing(&self, model: &str) -> ModelPricing {
@@ -1107,12 +1155,11 @@ impl ProviderCatalog {
             .or(entry.default_model.as_deref());
         let route = effective_model.and_then(|m| entry.match_model_route(m));
 
-        let default_base_url = route
+        let mut base_url = route
             .and_then(|r| r.base_url.as_ref())
             .filter(|u| !u.is_empty())
             .cloned()
             .unwrap_or_else(|| entry.base_url.clone());
-        let mut base_url = default_base_url.clone();
         for env_name in &entry.base_url_envs {
             if let Ok(val) = std::env::var(env_name)
                 && !val.trim().is_empty()
@@ -1121,9 +1168,6 @@ impl ProviderCatalog {
                 break;
             }
         }
-        let is_custom_base = !base_url.is_empty()
-            && !default_base_url.is_empty()
-            && base_url.trim_end_matches('/') != default_base_url.trim_end_matches('/');
 
         let project_id = entry.project_env.as_deref().and_then(|env_name| {
             std::env::var(env_name)
@@ -1164,21 +1208,10 @@ impl ProviderCatalog {
             .and_then(|r| r.betas.clone())
             .unwrap_or_else(|| entry.betas.clone());
 
-        let mut compat = match route.and_then(|r| r.compat.as_ref()) {
+        let compat = match route.and_then(|r| r.compat.as_ref()) {
             Some(rc) => entry.compat.merge_override(rc),
             None => entry.compat.clone(),
         };
-        let mut base_compat = entry.compat.clone();
-        let mut model_routes = entry.model_routes.clone();
-        if !is_custom_base {
-            compat.gateway_session_id_header = None;
-            base_compat.gateway_session_id_header = None;
-            for r in &mut model_routes {
-                if let Some(ref mut rc) = r.compat {
-                    rc.gateway_session_id_header = None;
-                }
-            }
-        }
 
         let usage_map = route
             .and_then(|r| r.usage_map.clone())
@@ -1212,8 +1245,8 @@ impl ProviderCatalog {
             cache_diagnosis_beta: entry.cache_diagnosis_beta.clone(),
             native_tool_search,
             compat,
-            base_compat: Some(base_compat),
-            model_routes,
+            base_compat: Some(entry.compat.clone()),
+            model_routes: entry.model_routes.clone(),
             usage_map,
             body_patch,
             subprocess: entry.subprocess.clone(),
@@ -1628,6 +1661,86 @@ mod tests {
                 .gateway_session_id_header
                 .as_deref(),
             Some("x-session-affinity")
+        );
+
+        // Regression 1: a model-level compat_override cannot re-enable gateway affinity on an
+        // official upstream URL.
+        let mut direct_with_override = direct;
+        if let Some(m) = direct_with_override
+            .catalog_models
+            .get_mut("claude-opus-5-5")
+        {
+            let mut ov = m.compat_override.clone().unwrap_or_default();
+            ov.gateway_session_id_header = Some("x-session-affinity".into());
+            m.compat_override = Some(ov);
+        }
+        assert_eq!(
+            direct_with_override
+                .effective_compat("claude-opus-5-5")
+                .gateway_session_id_header,
+            None
+        );
+
+        // Regression 2: a providers.json overlay that replaces base_url with a custom gateway
+        // must keep gateway_session_id_header because canonical reference comes from embedded data.
+        let mut overlay_cat = ProviderCatalog::embedded().expect("embedded");
+        overlay_cat
+            .merge_json(
+                r#"{
+                  "providers": {
+                    "anthropic": {
+                      "api": "anthropic-messages",
+                      "base_url": "https://overlay-gateway.example.internal",
+                      "base_url_envs": ["CARNOT_TEST_UNSET_GATEWAY_ENV"],
+                      "auth_chain": [{ "scheme": "none" }]
+                    }
+                  }
+                }"#,
+            )
+            .expect("merge overlay");
+        let overlay_spec = overlay_cat
+            .resolve_spec("anthropic", Some("claude-opus-5-5"))
+            .expect("resolve overlay");
+        assert_eq!(
+            overlay_spec
+                .effective_compat("claude-opus-5-5")
+                .gateway_session_id_header
+                .as_deref(),
+            Some("x-session-affinity")
+        );
+
+        // Regression 3: per-URL filtering strips gateway affinity when a custom gateway spec
+        // falls back to an official upstream URL.
+        let gemini_proxy = ResolvedProviderSpec::from_catalog(
+            "gemini",
+            "google-generative",
+            "https://gateway.example.internal",
+            ResolvedAuth::None,
+        );
+        assert_eq!(
+            gemini_proxy
+                .effective_compat_for_url(
+                    "gemini-4-carbon",
+                    "https://gateway.example.internal/v1beta/models/gemini-4-carbon:streamGenerateContent"
+                )
+                .gateway_session_id_header
+                .as_deref(),
+            Some("x-session-affinity")
+        );
+        let official_gemini = cat
+            .find_provider("gemini")
+            .expect("gemini")
+            .1
+            .base_url
+            .clone();
+        assert_eq!(
+            gemini_proxy
+                .effective_compat_for_url(
+                    "gemini-4-carbon",
+                    &format!("{official_gemini}/models/gemini-4-carbon:streamGenerateContent")
+                )
+                .gateway_session_id_header,
+            None
         );
     }
 }

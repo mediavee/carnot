@@ -47,8 +47,6 @@ FORWARD_ENV_KEYS = (
     "GROK_API_KEY",
     "MUSE_BASE_URL",
     "MUSE_API_KEY",
-    "GOOGLE_GEMINI_BASE_URL",
-    "GEMINI_BASE_URL",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "OPENROUTER_API_KEY",
@@ -158,7 +156,12 @@ class CarnotHarborAgent(BaseAgent):
             ],
         ),
         api_key_destination_names={"default": "ANTHROPIC_API_KEY"},
-        base_url_destination_names={"default": "ANTHROPIC_BASE_URL"},
+        base_url_destination_names={
+            "default": "ANTHROPIC_BASE_URL",
+            "openai": "OPENAI_BASE_URL",
+            "gemini": "GOOGLE_GEMINI_BASE_URL",
+            "google": "GOOGLE_GEMINI_BASE_URL",
+        },
         supported_api_formats=[
             ModelApiFormat.ANTHROPIC_MESSAGES,
             ModelApiFormat.OPENAI_CHAT_COMPLETIONS,
@@ -229,6 +232,11 @@ class CarnotHarborAgent(BaseAgent):
             val = self._get_env(key)
             if val is not None and val != "":
                 env[key] = val
+        # Resolve Gemini base URL through Harbor's highest-precedence lookup so a trial-level
+        # GEMINI_BASE_URL overrides an ambient host GOOGLE_GEMINI_BASE_URL deterministically.
+        gemini_base = self._get_env("GOOGLE_GEMINI_BASE_URL", "GEMINI_BASE_URL")
+        if gemini_base:
+            env["GOOGLE_GEMINI_BASE_URL"] = gemini_base
         # Respect explicit --base-url override if supplied to Harbor
         if self._base_url:
             provider, _ = self._resolve_provider_and_model()
@@ -236,6 +244,7 @@ class CarnotHarborAgent(BaseAgent):
                 env["ANTHROPIC_BASE_URL"] = self._base_url
             elif provider in ("gemini", "google", "google-gemini"):
                 env["GOOGLE_GEMINI_BASE_URL"] = self._base_url
+                env.pop("GEMINI_BASE_URL", None)
             else:
                 env["OPENAI_BASE_URL"] = self._base_url
         return env

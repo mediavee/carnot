@@ -473,17 +473,19 @@ impl Provider for GoogleProvider {
             let mut resp_opt: Option<reqwest::Response> = None;
             let mut last_err: Option<CarnotError> = None;
 
-            let compat = self.spec.effective_compat(&request.model);
-            let mut extra_headers: Vec<(String, String)> = Vec::new();
             let cache_key = session_cache_key(&request.prefix_hash, &request.session_id);
-            append_session_affinity_headers(
-                &compat,
-                &self.spec.headers,
-                &cache_key,
-                &mut extra_headers,
-            );
 
             for (idx, raw_url) in urls.iter().enumerate() {
+                // Re-evaluate per target URL so falling back from a custom gateway to an official
+                // upstream fallback_base_url never forwards gateway-only session-affinity headers.
+                let url_compat = self.spec.effective_compat_for_url(&request.model, raw_url);
+                let mut extra_headers: Vec<(String, String)> = Vec::new();
+                append_session_affinity_headers(
+                    &url_compat,
+                    &self.spec.headers,
+                    &cache_key,
+                    &mut extra_headers,
+                );
                 let send_res = match crate::send_authorized_json_post(
                     &self.client,
                     &self.spec,
