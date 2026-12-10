@@ -158,11 +158,15 @@ impl LegacySseActor {
                     () = cancel_bg.cancelled() => None,
                     c = stream.next() => c,
                 };
-                let Some(Ok(chunk)) = next_chunk else {
-                    if let Some(event) = decoder.finish() {
-                        handle_event(event);
+                let chunk = match next_chunk {
+                    Some(Ok(chunk)) => chunk,
+                    None if !cancel_bg.is_cancelled() => {
+                        if let Some(event) = decoder.finish() {
+                            handle_event(event);
+                        }
+                        break;
                     }
-                    break;
+                    _ => break,
                 };
                 if decoder.pending_len().saturating_add(chunk.len()) > MAX_WIRE_MESSAGE_BYTES {
                     tracing::warn!(

@@ -56,19 +56,19 @@ mod peer {
     use serde_json::Value;
     use std::collections::HashMap;
     use std::future::Future;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
     use tokio::io::{
         AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
     };
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::{Notify, mpsc, oneshot};
 
     /// Largest message a peer reads before it treats the stream as broken.
     pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
     const WRITE_QUEUE: usize = 256;
-    const REPLY_QUEUE: usize = 256;
+    const REPLY_QUEUE: usize = 64;
 
     /// How messages are delimited on the wire.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,27 +237,45 @@ mod peer {
             let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(REPLY_QUEUE);
             let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
             let read_closed = Arc::new(AtomicBool::new(false));
+            let reader_stopped = Arc::new(Notify::new());
+            let reply_bytes = Arc::new(AtomicUsize::new(0));
+            let max_reply_bytes = max_message_bytes;
 
-            // Dropping `write_rx` when the sink fails marks the write side closed. Server-request
-            // replies travel on their own bounded channel and take priority over client traffic so
-            // a saturated outgoing queue never stalls the reader or spawns unbounded tasks.
+            // Dropping `write_rx` when the sink fails or reader closes marks the write side closed
+            // and frees queued frames immediately. Server-request replies travel on their own
+            // count- and byte-bounded channel and take priority over client traffic.
+            let stop_w = Arc::clone(&reader_stopped);
+            let closed_w = Arc::clone(&read_closed);
+            let reply_bytes_w = Arc::clone(&reply_bytes);
             tokio::spawn(async move {
                 loop {
-                    let bytes = tokio::select! {
+                    if closed_w.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let (bytes, is_reply) = tokio::select! {
                         biased;
+                        () = stop_w.notified() => break,
                         reply = reply_rx.recv() => match reply {
-                            Some(b) => b,
-                            None => match write_rx.recv().await {
-                                Some(b) => b,
-                                None => break,
-                            },
+                            Some(b) => (b, true),
+                            None => break,
                         },
                         req = write_rx.recv() => match req {
-                            Some(b) => b,
+                            Some(b) => (b, false),
                             None => break,
                         },
                     };
-                    if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
+                    if is_reply {
+                        reply_bytes_w.fetch_sub(bytes.len(), Ordering::AcqRel);
+                    }
+                    let wrote = tokio::select! {
+                        biased;
+                        () = stop_w.notified() => false,
+                        res = async {
+                            writer.write_all(&bytes).await?;
+                            writer.flush().await
+                        } => res.is_ok(),
+                    };
+                    if !wrote {
                         break;
                     }
                 }
@@ -265,14 +283,23 @@ mod peer {
 
             let closed_r = Arc::clone(&read_closed);
             let pending_r = Arc::clone(&pending);
+            let stop_r = Arc::clone(&reader_stopped);
+            let reply_bytes_r = Arc::clone(&reply_bytes);
             tokio::spawn(async move {
                 let mut reader = BufReader::new(reader);
                 let mut buf = Vec::with_capacity(4096);
                 loop {
                     match read_message(&mut reader, framing, max_message_bytes, &mut buf).await {
                         Ok(Some(message)) => {
-                            if !dispatch(&message, framing, handler.as_ref(), &pending_r, &reply_tx)
-                            {
+                            if !dispatch(
+                                &message,
+                                framing,
+                                handler.as_ref(),
+                                &pending_r,
+                                &reply_tx,
+                                &reply_bytes_r,
+                                max_reply_bytes,
+                            ) {
                                 break;
                             }
                         }
@@ -280,11 +307,12 @@ mod peer {
                         Err(()) => break,
                     }
                 }
-                // Flag first, drain second: a request registered after the drain sees the flag.
+                // Flag first, drain second, then stop the writer so queued frames drop immediately.
                 closed_r.store(true, Ordering::Release);
                 for (_, tx) in lock(&pending_r).drain() {
                     let _ = tx.send(Err(PeerError::ReadClosed));
                 }
+                stop_r.notify_one();
             });
 
             Self {
@@ -343,7 +371,7 @@ mod peer {
             timeout: Duration,
             cancel: impl Future<Output = ()>,
         ) -> Reply {
-            let (tx, rx) = oneshot::channel();
+            let (tx, mut rx) = oneshot::channel();
             lock(&self.pending).insert(id, tx);
             let _guard = PendingGuard {
                 pending: &self.pending,
@@ -360,6 +388,10 @@ mod peer {
             let sent = tokio::select! {
                 () = &mut cancel => return Err(PeerError::Cancelled),
                 () = &mut sleep => return Err(PeerError::Timeout),
+                waited = &mut rx => return match waited {
+                    Ok(reply) => reply,
+                    Err(_) => Err(PeerError::ReadClosed),
+                },
                 res = self.write_tx.send(frame) => res,
             };
             if sent.is_err() {
@@ -368,7 +400,7 @@ mod peer {
             tokio::select! {
                 () = &mut cancel => Err(PeerError::Cancelled),
                 () = &mut sleep => Err(PeerError::Timeout),
-                waited = rx => match waited {
+                waited = &mut rx => match waited {
                     Ok(reply) => reply,
                     Err(_) => Err(PeerError::ReadClosed),
                 },
@@ -376,14 +408,17 @@ mod peer {
         }
     }
 
-    /// Returns `false` if the dedicated reply queue is completely saturated (peer flooded unread
-    /// server-initiated requests without draining stdin), closing the reader instead of blocking it.
+    /// Returns `false` if the dedicated reply queue exceeds its slot or byte cap (peer flooded
+    /// unread server-initiated requests without draining stdin), closing the reader instead of
+    /// blocking it.
     fn dispatch(
         message: &Value,
         framing: Framing,
         handler: &dyn PeerHandler,
         pending: &Pending,
         reply_tx: &mpsc::Sender<Vec<u8>>,
+        reply_bytes: &AtomicUsize,
+        max_reply_bytes: usize,
     ) -> bool {
         let params = message.get("params").unwrap_or(&Value::Null);
         match (
@@ -396,12 +431,23 @@ mod peer {
                     Err((code, text)) => rpc_err(id.clone(), code, text),
                 };
                 let frame = encode(framing, &reply);
-                // Non-blocking enqueue on the dedicated reply queue: never spawns unbounded tasks
-                // and never blocks the reader from delivering incoming client responses.
-                !matches!(
-                    reply_tx.try_send(frame),
-                    Err(mpsc::error::TrySendError::Full(_))
-                )
+                let frame_len = frame.len();
+                let prev = reply_bytes.fetch_add(frame_len, Ordering::AcqRel);
+                if prev.saturating_add(frame_len) > max_reply_bytes {
+                    reply_bytes.fetch_sub(frame_len, Ordering::AcqRel);
+                    return false;
+                }
+                match reply_tx.try_send(frame) {
+                    Ok(()) => true,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        reply_bytes.fetch_sub(frame_len, Ordering::AcqRel);
+                        false
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        reply_bytes.fetch_sub(frame_len, Ordering::AcqRel);
+                        true
+                    }
+                }
             }
             (Some(method), None) => {
                 handler.on_notification(method, params);
