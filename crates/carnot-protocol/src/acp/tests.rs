@@ -12,9 +12,20 @@ fn resolve_confined_session_path_blocks_traversal() {
     std::fs::write(&valid, "{}\n").expect("write");
 
     assert!(resolve_confined_session_path(&dir, "sess-123").is_ok());
-    assert!(resolve_confined_session_path(&dir, "../etc/passwd").is_err());
-    assert!(resolve_confined_session_path(&dir, "/etc/passwd").is_err());
-    assert!(resolve_confined_session_path(&dir, "sub/sess-123").is_err());
+    for path in [
+        "../etc/passwd",
+        "/etc/passwd",
+        "sub/sess-123",
+        "..",
+        "a/../b",
+        "",
+        "nul\0byte",
+    ] {
+        assert!(
+            resolve_confined_session_path(&dir, path).is_err(),
+            "accepted {path:?}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -52,26 +63,6 @@ fn config_options_advertises_model_and_thought_level_in_t3_format() {
         models_state["availableModels"].as_array().expect("m").len(),
         2
     );
-}
-
-#[test]
-fn extracts_multimodal_images_text_and_embedded_resources() {
-    let params = json!({
-        "prompt": [
-            { "type": "text", "text": "Inspect this screenshot" },
-            { "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo=" },
-            { "type": "resource", "resource": { "uri": "file:///a.rs", "text": "fn main() {}" } }
-        ]
-    });
-    let blocks = extract_acp_prompt_blocks(&params);
-    assert_eq!(blocks.len(), 3);
-    assert!(matches!(blocks[0], ContentBlock::Text { .. }));
-    assert!(matches!(
-        &blocks[1],
-        ContentBlock::Image { media_type, data_base64 }
-            if media_type == "image/png" && data_base64 == "iVBORw0KGgo="
-    ));
-    assert!(matches!(blocks[2], ContentBlock::Text { .. }));
 }
 
 #[test]
@@ -222,14 +213,15 @@ fn extract_acp_prompt_blocks_handles_text_images_and_ignores_malformed_entries()
             { "type": "text", "text": "Inspect this screenshot" },
             { "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo=" },
             { "type": "image", "mimeType": "image/png", "data": "" },
-            { "type": "unknown_kind", "foo": "bar" }
+            { "type": "unknown_kind", "foo": "bar" },
+            { "type": "resource", "resource": { "uri": "file:///a.rs", "text": "fn main() {}" } }
         ]
     });
     let blocks = extract_acp_prompt_blocks(&params);
     assert_eq!(
         blocks.len(),
-        2,
-        "valid text + non-empty image should be extracted while ignoring empty/unknown blocks"
+        3,
+        "text, non-empty image and resource should be extracted while ignoring empty/unknown blocks"
     );
     assert!(
         matches!(&blocks[0], ContentBlock::Text { text } if text == "Inspect this screenshot"),
@@ -243,6 +235,7 @@ fn extract_acp_prompt_blocks_handles_text_images_and_ignores_malformed_entries()
         ),
         "second block should be image"
     );
+    assert!(matches!(&blocks[2], ContentBlock::Text { text } if text.contains("fn main() {}")));
 }
 
 #[test]
@@ -268,23 +261,4 @@ fn map_acp_stop_reason_covers_all_terminal_reasons() {
         "max_turn_requests",
         "cost budget -> max_turn_requests"
     );
-}
-
-#[test]
-fn resolve_confined_session_path_blocks_null_bytes_and_dot_segments() {
-    let dir = std::env::temp_dir().join(format!("carnot-acp-sec-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    assert!(
-        resolve_confined_session_path(&dir, "..").is_err(),
-        "dotdot must be rejected"
-    );
-    assert!(
-        resolve_confined_session_path(&dir, "a/../b").is_err(),
-        "nested traversal must be rejected"
-    );
-    assert!(
-        resolve_confined_session_path(&dir, "").is_err(),
-        "empty session path must be rejected"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -118,7 +118,7 @@ mod tests {
                 tool_use_id: "tu_1".into(),
                 content: vec![ToolResultBlock::Image {
                     media_type: "image/png".into(),
-                    data_base64: png(390, 3200),
+                    data_base64: png(4, MAX_IMAGE_EDGE * 2),
                 }],
                 is_error: false,
             }],
@@ -135,14 +135,12 @@ mod tests {
             unreachable!("image kept");
         };
         assert_eq!(media_type, "image/png", "a PNG stays a PNG");
-        let (w, h) = dimensions(data_base64);
-        assert_eq!(h, MAX_IMAGE_EDGE, "long edge capped");
-        assert!(w < 390, "aspect ratio kept, got {w}x{h}");
+        assert_eq!(dimensions(data_base64), (2, MAX_IMAGE_EDGE));
     }
 
     #[test]
     fn image_within_the_limit_is_untouched() {
-        let original = png(1200, 800);
+        let original = png(64, 48);
         let mut message = Message {
             role: Role::User,
             content: vec![ContentBlock::Image {

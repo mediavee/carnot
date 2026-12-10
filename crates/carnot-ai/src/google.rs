@@ -893,61 +893,20 @@ mod tests {
 
     #[tokio::test]
     async fn stream_parses_thoughts_function_calls_thought_signature_and_safety_refusal() {
-        use carnot_core::NativeWebConfig;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+        use crate::test_support::{collect_stream, mock_sse, stream_request};
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
         let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"reasoning...\"},{\"text\":\"Done.\"},{\"functionCall\":{\"name\":\"Read\",\"args\":{\"path\":\"a.rs\"}},\"thoughtSignature\":\"sig_xyz\"}]},\"finishReason\":\"SAFETY\"}],\"usageMetadata\":{\"promptTokenCount\":500,\"cachedContentTokenCount\":300,\"candidatesTokenCount\":25,\"thoughtsTokenCount\":10}}\n\n";
-        let http_resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
-            sse.len()
-        );
-        let srv = tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = [0u8; 4096];
-                let _ = sock.read(&mut buf).await;
-                let _ = sock.write_all(http_resp.as_bytes()).await;
-            }
-        });
+        let base = mock_sse(sse).await;
+        let provider = GoogleProvider::from_spec(make_spec(&format!("{base}/v1beta")), false);
+        let req = stream_request("gemini-3-pro", "ph");
 
-        let provider =
-            GoogleProvider::from_spec(make_spec(&format!("http://{addr}/v1beta")), false);
-        let req = ProviderRequest {
-            model: "gemini-3-pro".into(),
-            static_system_prompt: "SYS".into(),
-            tools: vec![],
-            prefix_hash: "ph".into(),
-            session_id: "s".into(),
-            messages: vec![Arc::new(Message::user_text("hi"))],
-            checkpoint_index: None,
-            max_output_tokens: 1024,
-            effort: ReasoningEffort::Medium,
-            cache_ttl: CacheTtl::Short,
-            skip_tail_cache_write: false,
-            native_web: NativeWebConfig::default(),
-            ephemeral_tail_notes: vec![],
-            diagnosis_session_id: None,
-        };
-
-        let mut rx = provider
+        let rx = provider
             .stream(req, CancellationToken::new())
             .await
             .expect("stream");
-        let mut done_ev = None;
-        while let Some(ev) = rx.recv().await {
-            if let StreamEvent::Done {
-                message,
-                usage,
-                stop_reason,
-                ..
-            } = ev
-            {
-                done_ev = Some((message, usage, stop_reason));
-            }
-        }
-        let (msg, usage, stop_reason) = done_ev.expect("must emit Done event");
+        let stream = collect_stream(rx).await;
+        let (msg, usage, stop_reason) = (stream.message, stream.usage, stream.stop_reason);
+
         assert_eq!(
             stop_reason,
             StopReason::Refusal,
@@ -967,6 +926,5 @@ mod tests {
             )),
             "functionCall thoughtSignature must be captured in provider_meta"
         );
-        let _ = srv.await;
     }
 }

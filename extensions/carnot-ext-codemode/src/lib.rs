@@ -387,11 +387,15 @@ mod tests {
     #[derive(Debug)]
     struct MockHost {
         specs: Vec<ToolSpec>,
+        fetches: tokio::sync::Barrier,
+        read_started: tokio::sync::Notify,
     }
 
     impl MockHost {
         fn new() -> Self {
             Self {
+                fetches: tokio::sync::Barrier::new(3),
+                read_started: tokio::sync::Notify::new(),
                 specs: vec![
                     ToolSpec {
                         name: "Read".into(),
@@ -437,6 +441,7 @@ mod tests {
             Box::pin(async move {
                 match name.as_str() {
                     "Read" => {
+                        self.read_started.notify_one();
                         let p = args.get("file_path").and_then(Value::as_str).unwrap_or("?");
                         Ok(ToolOutput::ok_text(format!("1\t{{\"file\":\"{p}\"}}")))
                     }
@@ -451,7 +456,7 @@ mod tests {
                         ))
                     }
                     "mcp__slow__fetch" => {
-                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        self.fetches.wait().await;
                         let id = args.get("id").and_then(Value::as_i64).unwrap_or(0);
                         Ok(ToolOutput::ok_text(
                             json!({"id": id, "ok": true}).to_string(),
@@ -465,10 +470,17 @@ mod tests {
     }
 
     fn make_tool(config: CodeModeConfig) -> (CodeModeTool, std::path::PathBuf) {
+        make_tool_with_host(config, Arc::new(MockHost::new()))
+    }
+
+    fn make_tool_with_host(
+        config: CodeModeConfig,
+        host: Arc<MockHost>,
+    ) -> (CodeModeTool, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("carnot-cm-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let cas = Arc::new(CasStore::open(&dir).expect("cas"));
-        let tool = CodeModeTool::with_host(Arc::new(MockHost::new()), cas, true, true, config);
+        let tool = CodeModeTool::with_host(host, cas, true, true, config);
         (tool, dir)
     }
 
@@ -476,10 +488,10 @@ mod tests {
     async fn parallel_promise_all_sanitized_mcp_names_and_discovery_work() {
         let (tool, dir) = make_tool(CodeModeConfig::default());
 
-        let t0 = Instant::now();
         let out = tool
             .execute(
                 json!({
+                    "timeout_ms": 5000,
                     "code": r#"
                         const found = searchTools("radius");
                         const desc = describeTool("mcp__dev_radius__search");
@@ -505,13 +517,10 @@ mod tests {
             )
             .await
             .expect("exec");
-        let elapsed = t0.elapsed();
-
-        assert!(!out.is_error, "expected ok, got: {}", out.text_only());
-        // 3 x 80ms in parallel must complete well under 3 x 80ms = 240ms.
         assert!(
-            elapsed < Duration::from_millis(210),
-            "Promise.all should execute tools concurrently, elapsed={elapsed:?}"
+            !out.is_error,
+            "all three fetches must reach the barrier: {}",
+            out.text_only()
         );
         let txt = out.text_only();
         assert!(
@@ -680,57 +689,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    async fn assert_prompt_failure(
+        tool: &CodeModeTool,
+        input: Value,
+        cancel: CancellationToken,
+        expected: &str,
+    ) {
+        let out = tokio::time::timeout(Duration::from_secs(2), tool.execute(input, cancel))
+            .await
+            .expect("hanging promise must terminate promptly")
+            .expect("execution result");
+        assert!(
+            out.is_error && out.text_only().contains(expected),
+            "expected {expected}, got: {}",
+            out.text_only()
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unresolved_promise_cancels_on_timeout_and_external_cancel_and_try_catch_cannot_swallow_exit()
      {
-        let (tool, dir) = make_tool(CodeModeConfig::default());
+        let host = Arc::new(MockHost::new());
+        let (tool, dir) = make_tool_with_host(CodeModeConfig::default(), Arc::clone(&host));
+        assert_prompt_failure(
+            &tool,
+            json!({"code": "await new Promise(() => {});", "timeout_ms": 150}),
+            CancellationToken::new(),
+            "timed out",
+        )
+        .await;
 
-        // 1. Unresolved `await new Promise(() => {})` MUST terminate promptly on timeout_ms!
-        let t0 = Instant::now();
-        let hang = tool
-            .execute(
-                json!({"code": "await new Promise(() => {});", "timeout_ms": 150}),
-                CancellationToken::new(),
-            )
-            .await
-            .expect("hang timeout");
-        assert!(hang.is_error, "hanging promise must fail on timeout");
-        assert!(
-            hang.text_only().contains("timed out"),
-            "expected timeout error, got: {}",
-            hang.text_only()
-        );
-        assert!(
-            t0.elapsed() < Duration::from_secs(2),
-            "hanging promise must terminate promptly, elapsed={:?}",
-            t0.elapsed()
-        );
-
-        // 2. External CancellationToken cancels unresolved promise immediately!
         let cancel = CancellationToken::new();
-        let cancel_trigger = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            cancel_trigger.cancel();
-        });
-        let t1 = Instant::now();
-        let cancelled = tool
-            .execute(
-                json!({"code": "await new Promise(() => {});", "timeout_ms": 60000}),
-                cancel,
-            )
-            .await
-            .expect("hang cancel");
-        assert!(cancelled.is_error, "cancelled promise must fail");
-        assert!(
-            cancelled.text_only().contains("cancelled"),
-            "expected cancelled error, got: {}",
-            cancelled.text_only()
-        );
-        assert!(
-            t1.elapsed() < Duration::from_secs(2),
-            "cancel must wake hanging promise promptly, elapsed={:?}",
-            t1.elapsed()
+        tokio::join!(
+            assert_prompt_failure(
+                &tool,
+                json!({"code": "await new Promise(() => { void tools.Read({ file_path: 'started' }); });", "timeout_ms": 60000}),
+                cancel.clone(),
+                "cancelled",
+            ),
+            async {
+                tokio::time::timeout(Duration::from_secs(2), host.read_started.notified())
+                    .await
+                    .expect("unresolved promise executor called Read");
+                cancel.cancel();
+            }
         );
 
         // 3. `exit()` inside `try/catch` cannot be swallowed and commits `store`.

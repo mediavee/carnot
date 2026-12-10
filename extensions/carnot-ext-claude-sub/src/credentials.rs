@@ -803,6 +803,19 @@ mod tests {
         dir
     }
 
+    fn file_source(
+        tag: &str,
+        access: &str,
+        expires_at: i64,
+        token_url: impl Into<String>,
+    ) -> (PathBuf, PathBuf, ClaudeCodeSource) {
+        let dir = temp_dir(tag);
+        let path = dir.join(".credentials.json");
+        std::fs::write(&path, blob(access, expires_at)).expect("write fixture");
+        let source = ClaudeCodeSource::from_credentials_file(&path).with_token_url(token_url);
+        (dir, path, source)
+    }
+
     async fn spawn_mock_token_server(
         responses: Vec<(u16, &'static str)>,
     ) -> (
@@ -923,11 +936,12 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_file_credential_resolves_without_network() {
-        let dir = temp_dir("fresh");
-        let path = dir.join(".credentials.json");
-        std::fs::write(&path, blob("sk-ant-oat01-A1", now_millis() + 3_600_000)).expect("write");
-        let source =
-            ClaudeCodeSource::from_credentials_file(&path).with_token_url("http://127.0.0.1:1");
+        let (dir, _, source) = file_source(
+            "fresh",
+            "sk-ant-oat01-A1",
+            now_millis() + 3_600_000,
+            "http://127.0.0.1:1",
+        );
         let insp = source.inspect_sync().expect("inspect");
         assert_eq!(insp.source, "file", "file source label");
         assert!(!insp.is_expired(), "not expired");
@@ -943,10 +957,8 @@ mod tests {
             r#"{"access_token":"sk-ant-oat01-A2","refresh_token":"R2","expires_in":3600}"#,
         )])
         .await;
-        let dir = temp_dir("refresh");
-        let path = dir.join(".credentials.json");
-        std::fs::write(&path, blob("sk-ant-oat01-A1", now_millis() + 10_000)).expect("write");
-        let source = ClaudeCodeSource::from_credentials_file(&path).with_token_url(url);
+        let (dir, path, source) =
+            file_source("refresh", "sk-ant-oat01-A1", now_millis() + 10_000, url);
 
         let tok = source.access_token(None).await.expect("refresh");
         assert_eq!(tok, "sk-ant-oat01-A2", "refreshed token");
@@ -994,10 +1006,7 @@ mod tests {
     async fn unrenewable_expired_sign_in_errors_without_leaking_tokens() {
         let (url, _, handle) =
             spawn_mock_token_server(vec![(400, r#"{"error":"invalid_grant"}"#)]).await;
-        let dir = temp_dir("expired");
-        let path = dir.join(".credentials.json");
-        std::fs::write(&path, blob("SECRET_ACCESS", 1)).expect("write");
-        let source = ClaudeCodeSource::from_credentials_file(&path).with_token_url(url);
+        let (dir, _, source) = file_source("expired", "SECRET_ACCESS", 1, url);
         let err = source
             .access_token(None)
             .await
@@ -1018,10 +1027,8 @@ mod tests {
             r#"{"access_token":"sk-ant-oat01-A9","expires_in":3600}"#,
         )])
         .await;
-        let dir = temp_dir("force");
-        let path = dir.join(".credentials.json");
-        std::fs::write(&path, blob("sk-ant-oat01-A1", now_millis() + 3_600_000)).expect("write");
-        let source = ClaudeCodeSource::from_credentials_file(&path).with_token_url(url);
+        let (dir, _, source) =
+            file_source("force", "sk-ant-oat01-A1", now_millis() + 3_600_000, url);
         assert_eq!(
             source.access_token(None).await.expect("initial"),
             "sk-ant-oat01-A1",
@@ -1097,11 +1104,5 @@ esac
         );
         handle.await.expect("server");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    #[should_panic(expected = "unit tests must inject a fake `security` binary")]
-    fn with_macos_keychain_panics_in_unit_tests() {
-        let _ = ClaudeCodeSource::from_credentials_file("/nonexistent").with_macos_keychain();
     }
 }

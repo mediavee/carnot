@@ -833,91 +833,66 @@ mod tests {
     }
 
     #[test]
-    fn openrouter_injects_4_monotonic_cache_control_breakpoints_for_claude() {
-        let p = openrouter_provider();
-        let body = p.build_body(&make_req(
-            "anthropic/claude-sonnet-4.5",
-            vec![
-                Message::user_text("Turn 1 AGENTS.md + goal"),
-                Message::assistant_text("Working on it"),
-                Message::user_text("Checkpoint turn"),
-                Message::assistant_text("Done step"),
-                Message::user_text("Latest user turn"),
-            ],
-            Some(2),
-            false,
-        ));
-        let serialized = body.to_string();
-        assert_eq!(serialized.matches("\"cache_control\"").count(), 4);
-        assert_eq!(
-            body.pointer("/messages/0/content/0/cache_control/ttl"),
-            Some(&json!("1h"))
-        );
-        assert_eq!(
-            body.pointer("/messages/1/content/0/cache_control/ttl"),
-            Some(&json!("1h"))
-        );
-        assert_eq!(
-            body.pointer("/messages/3/content/0/cache_control"),
-            Some(&json!({"type": "ephemeral"}))
-        );
-        assert_eq!(
-            body.pointer("/messages/5/content/0/cache_control"),
-            Some(&json!({"type": "ephemeral"}))
-        );
-    }
-
-    #[test]
-    fn openrouter_uses_plain_ephemeral_for_gemini_and_skips_openai_models() {
-        let p = openrouter_provider();
-        let gemini_body = p.build_body(&make_req(
-            "google/gemini-2.5-pro",
-            vec![
-                Message::user_text("Turn 1"),
-                Message::assistant_text("ok"),
-                Message::user_text("Turn 2"),
-            ],
-            None,
-            false,
-        ));
-        assert_eq!(
-            gemini_body.pointer("/messages/0/content/0/cache_control"),
-            Some(&json!({"type": "ephemeral"}))
-        );
-        assert!(
-            gemini_body
-                .pointer("/messages/0/content/0/cache_control/ttl")
-                .is_none()
-        );
-
-        let gpt_body = p.build_body(&make_req(
-            "openai/gpt-5.4",
-            vec![Message::user_text("Turn 1")],
-            None,
-            false,
-        ));
-        assert!(!gpt_body.to_string().contains("cache_control"));
-    }
-
-    #[test]
-    fn openrouter_skip_tail_cache_write_omits_bp4_during_compaction() {
-        let p = openrouter_provider();
-        let body = p.build_body(&make_req(
-            "anthropic/claude-sonnet-4.5",
-            vec![
-                Message::user_text("Turn 1"),
-                Message::assistant_text("Step 1"),
-                Message::user_text("Compaction prompt"),
-            ],
-            Some(1),
-            true,
-        ));
-        let serialized = body.to_string();
-        assert_eq!(serialized.matches("\"cache_control\"").count(), 3);
-        assert!(
-            body.pointer("/messages/3/content")
-                .and_then(Value::as_str)
-                .is_some()
-        );
+    fn openrouter_cache_breakpoints_by_model_and_compaction_mode() {
+        let provider = openrouter_provider();
+        let seed = [
+            Message::user_text("Turn 1 AGENTS.md + goal"),
+            Message::assistant_text("Working on it"),
+            Message::user_text("Checkpoint turn"),
+            Message::assistant_text("Done step"),
+            Message::user_text("Latest user turn"),
+        ];
+        let long = json!({"type": "ephemeral", "ttl": "1h"});
+        let short = json!({"type": "ephemeral"});
+        for (model, count, checkpoint, compact, expected) in [
+            (
+                "anthropic/claude-sonnet-4.5",
+                5,
+                Some(2),
+                false,
+                vec![(0, &long), (1, &long), (3, &short), (5, &short)],
+            ),
+            (
+                "anthropic/claude-sonnet-4.5",
+                3,
+                Some(1),
+                true,
+                vec![(0, &long), (1, &long), (2, &short)],
+            ),
+            (
+                "google/gemini-2.5-pro",
+                3,
+                None,
+                false,
+                vec![(0, &short), (1, &short), (3, &short)],
+            ),
+            ("openai/gpt-5.4", 1, None, false, vec![]),
+        ] {
+            let body = provider.build_body(&make_req(
+                model,
+                seed[..count].to_vec(),
+                checkpoint,
+                compact,
+            ));
+            assert_eq!(
+                body.to_string().matches("\"cache_control\"").count(),
+                expected.len(),
+                "{model}, compact={compact}: {body}"
+            );
+            for (index, cache_control) in expected {
+                assert_eq!(
+                    body.pointer(&format!("/messages/{index}/content/0/cache_control")),
+                    Some(cache_control),
+                    "{model}, compact={compact}, message {index}"
+                );
+            }
+            if compact {
+                assert!(
+                    body.pointer("/messages/3/content")
+                        .and_then(Value::as_str)
+                        .is_some()
+                );
+            }
+        }
     }
 }

@@ -20,6 +20,111 @@ use std::fs;
 use std::sync::Arc;
 use std::time::Instant;
 
+fn workspace(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("carnot-{name}-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("create workspace");
+    dir
+}
+
+fn offline_config(dir: &std::path::Path) -> CarnotConfig {
+    let mut cfg = CarnotConfig::new(dir.to_path_buf());
+    cfg.modules.sandbox = false;
+    cfg
+}
+
+fn offline_agent(dir: &std::path::Path) -> CarnotBuilder {
+    CarnotBuilder::new(dir.to_path_buf())
+        .sandbox(false)
+        .persist_session(false)
+}
+
+#[cfg(feature = "ext-subagent")]
+fn git_fixture(root: &std::path::Path) {
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.name", "test"],
+        &["config", "user.email", "test@local"],
+        &["config", "commit.gpgsign", "false"],
+        &["add", "."],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(feature = "ext-subagent")]
+#[derive(Debug)]
+struct RoutedFaux {
+    parent: Arc<FauxProvider>,
+    workers: Vec<WorkerRoute>,
+}
+
+#[cfg(feature = "ext-subagent")]
+#[derive(Debug)]
+struct WorkerRoute {
+    prompt: &'static str,
+    provider: Arc<FauxProvider>,
+    gate: Option<Arc<tokio::sync::Notify>>,
+    delay: Option<std::time::Duration>,
+}
+
+#[cfg(feature = "ext-subagent")]
+impl WorkerRoute {
+    fn new(prompt: &'static str, provider: Arc<FauxProvider>) -> Self {
+        Self {
+            prompt,
+            provider,
+            gate: None,
+            delay: None,
+        }
+    }
+}
+
+#[cfg(feature = "ext-subagent")]
+impl carnot::Provider for RoutedFaux {
+    fn name(&self) -> &'static str {
+        "faux"
+    }
+
+    fn stream(
+        &self,
+        req: carnot_ai::ProviderRequest,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> carnot_ai::BoxFuture<'_, Result<tokio::sync::mpsc::Receiver<carnot_ai::StreamEvent>>> {
+        let user = req
+            .messages
+            .first()
+            .map(|message| message.text_concat())
+            .unwrap_or_default();
+        let route = self.workers.iter().find(|r| user.contains(r.prompt));
+        Box::pin(async move {
+            if let Some(route) = route {
+                if let Some(gate) = &route.gate {
+                    tokio::select! {
+                        () = gate.notified() => {}
+                        () = cancel.cancelled() => {}
+                    }
+                }
+                if let Some(delay) = route.delay {
+                    tokio::time::sleep(delay).await;
+                }
+                route.provider.stream(req, cancel).await
+            } else {
+                self.parent.stream(req, cancel).await
+            }
+        })
+    }
+}
+
 fn msgs_json(msgs: &[Arc<carnot::Message>]) -> String {
     let refs: Vec<&carnot::Message> = msgs.iter().map(Arc::as_ref).collect();
     serde_json::to_string(&refs).unwrap_or_default()
@@ -60,8 +165,7 @@ impl Module for DenyRmRfAndRewriteReadModule {
 
 #[tokio::test]
 async fn e2e_read_edit_cas_spill_prefix_monotonicity_and_permission_gate() {
-    let dir = std::env::temp_dir().join(format!("carnot-e2e-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("e2e");
     fs::write(
         dir.join("lib.rs"),
         "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
@@ -182,13 +286,11 @@ async fn e2e_read_edit_cas_spill_prefix_monotonicity_and_permission_gate() {
 
 #[tokio::test]
 async fn e2e_multimodal_prompt_blocks_forwards_images_verbatim() {
-    let dir = std::env::temp_dir().join(format!("carnot-mm-e2e-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("mm-e2e");
     let faux = Arc::new(FauxProvider::new(vec![ScriptedTurn::text(
         "I see the attached PNG image.",
     )]));
-    let mut cfg = CarnotConfig::new(dir.clone());
-    cfg.modules.sandbox = false;
+    let cfg = offline_config(&dir);
     let agent = CarnotBuilder::new(dir.clone())
         .config(cfg)
         .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
@@ -228,8 +330,7 @@ async fn e2e_multimodal_prompt_blocks_forwards_images_verbatim() {
 
 #[tokio::test]
 async fn e2e_path_confinement_crlf_and_permissions() {
-    let dir = std::env::temp_dir().join(format!("carnot-s2-e2e-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("s2-e2e");
 
     // Create a CRLF file and an executable 0755 script inside workspace
     fs::write(dir.join("win.txt"), "hello\r\nworld\r\n").expect("write crlf");
@@ -266,8 +367,7 @@ async fn e2e_path_confinement_crlf_and_permissions() {
         ScriptedTurn::text("Done."),
     ]));
 
-    let mut cfg = CarnotConfig::new(dir.clone());
-    cfg.modules.sandbox = false;
+    let cfg = offline_config(&dir);
     let agent = CarnotBuilder::new(dir.clone())
         .config(cfg)
         .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
@@ -312,8 +412,7 @@ async fn e2e_path_confinement_crlf_and_permissions() {
 
 #[tokio::test]
 async fn e2e_parallel_disjoint_edits_and_invalid_json_guard() {
-    let dir = std::env::temp_dir().join(format!("carnot-i2-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("i2");
     fs::write(dir.join("a.rs"), "pub const A: i32 = 1;\n").expect("write a");
     fs::write(dir.join("b.rs"), "pub const B: i32 = 2;\n").expect("write b");
 
@@ -360,8 +459,7 @@ async fn e2e_parallel_disjoint_edits_and_invalid_json_guard() {
         ScriptedTurn::text("Parallel edits applied."),
     ]));
 
-    let mut cfg = CarnotConfig::new(dir.clone());
-    cfg.modules.sandbox = false;
+    let cfg = offline_config(&dir);
     let agent = CarnotBuilder::new(dir.clone())
         .config(cfg)
         .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
@@ -395,8 +493,7 @@ async fn e2e_parallel_disjoint_edits_and_invalid_json_guard() {
 
 #[tokio::test]
 async fn e2e_adaptive_bash_yield_live_partial_and_bg_grandchild_no_hang() {
-    let dir = std::env::temp_dir().join(format!("carnot-yield-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("yield");
 
     let faux = Arc::new(FauxProvider::new(vec![
         // 1) Backgrounded grandchild holding stdout open must not hang Bash for 5s.
@@ -416,8 +513,7 @@ async fn e2e_adaptive_bash_yield_live_partial_and_bg_grandchild_no_hang() {
         ScriptedTurn::text("Background job completed."),
     ]));
 
-    let mut cfg = CarnotConfig::new(dir.clone());
-    cfg.modules.sandbox = false;
+    let mut cfg = offline_config(&dir);
     cfg.bash_yield_ms = 120;
 
     let agent = CarnotBuilder::new(dir.clone())
@@ -452,102 +548,66 @@ async fn e2e_adaptive_bash_yield_live_partial_and_bg_grandchild_no_hang() {
 }
 
 #[tokio::test]
-async fn e2e_max_tokens_pairs_truncated_tool_use_so_session_stays_usable() {
-    let dir = std::env::temp_dir().join(format!("carnot-n2-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+async fn e2e_max_tokens_pairs_truncated_tool_use_and_recovers() {
+    for auto_continue in [false, true] {
+        let dir = workspace("max-tokens");
+        let faux = Arc::new(FauxProvider::new(vec![
+            ScriptedTurn {
+                blocks: vec![ContentBlock::ToolUse {
+                    id: "trunc-1".into(),
+                    name: "Write".into(),
+                    input: json!({"file_path": "should_not_exist.txt", "content": "partial"}),
+                    invalid_json: None,
+                    provider_meta: None,
+                    origin: None,
+                }],
+                stop_reason: StopReason::MaxTokens,
+                output_tokens: 32_768,
+            },
+            ScriptedTurn::text("Recovered cleanly after MaxTokens."),
+        ]));
+        let mut cfg = offline_config(&dir);
+        if !auto_continue {
+            cfg.max_tokens_continuations = 0;
+        }
+        let agent = CarnotBuilder::new(dir.clone())
+            .config(cfg)
+            .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
+            .persist_session(false)
+            .build()
+            .expect("build");
 
-    let faux = Arc::new(FauxProvider::new(vec![
-        // Prompt 1: model hits MaxTokens while emitting a ToolUse -> must NOT execute it AND must pair is_error ToolResult!
-        ScriptedTurn {
-            blocks: vec![ContentBlock::ToolUse {
-                id: "trunc-1".into(),
-                name: "Write".into(),
-                input: json!({"file_path": "should_not_exist.txt", "content": "nope"}),
-                invalid_json: None,
-                provider_meta: None,
-                origin: None,
-            }],
-            stop_reason: StopReason::MaxTokens,
-            output_tokens: 32_768,
-        },
-        // Prompt 2: follow-up turn MUST see paired ToolResult for `trunc-1`!
-        ScriptedTurn::text("Recovered cleanly after MaxTokens."),
-    ]));
+        let first = agent.prompt("Write output").await.expect("first run");
+        assert!(!dir.join("should_not_exist.txt").exists());
+        let recovered = if auto_continue {
+            assert!(first.halted_reason.is_none());
+            first
+        } else {
+            assert!(
+                first
+                    .halted_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("MaxTokens"))
+            );
+            agent.prompt("Continue").await.expect("follow-up run")
+        };
+        assert!(recovered.final_text.contains("Recovered cleanly"));
 
-    let mut cfg = CarnotConfig::new(dir.clone());
-    cfg.modules.sandbox = false;
-    cfg.max_tokens_continuations = 0;
-    let agent = CarnotBuilder::new(dir.clone())
-        .config(cfg)
-        .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
-        .persist_session(false)
-        .build()
-        .expect("build");
-
-    let r1 = agent.prompt("First prompt").await.expect("run 1");
-    assert!(
-        r1.halted_reason
-            .as_deref()
-            .unwrap_or("")
-            .contains("MaxTokens")
-    );
-    assert!(!dir.join("should_not_exist.txt").exists());
-
-    let r2 = agent.prompt("Continue").await.expect("run 2");
-    assert!(r2.final_text.contains("Recovered cleanly"));
-
-    let reqs = faux.recorded_requests();
-    assert_eq!(reqs.len(), 2);
-    let req2_txt = msgs_json(&reqs[1].messages);
-    assert!(req2_txt.contains("\"tool_use_id\":\"trunc-1\""));
-    assert!(req2_txt.contains("\"is_error\":true"));
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn e2e_max_tokens_auto_continues_and_recovers() {
-    let dir = std::env::temp_dir().join(format!("carnot-maxtok-auto-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
-
-    let faux = Arc::new(FauxProvider::new(vec![
-        ScriptedTurn {
-            blocks: vec![ContentBlock::ToolUse {
-                id: "trunc-auto-1".into(),
-                name: "Write".into(),
-                input: json!({"file_path": "should_not_exist.txt", "content": "partial"}),
-                invalid_json: None,
-                provider_meta: None,
-                origin: None,
-            }],
-            stop_reason: StopReason::MaxTokens,
-            output_tokens: 32_768,
-        },
-        ScriptedTurn::text("Completed cleanly after continuation."),
-    ]));
-
-    let mut cfg = CarnotConfig::new(dir.clone());
-    cfg.modules.sandbox = false;
-    let agent = CarnotBuilder::new(dir.clone())
-        .config(cfg)
-        .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
-        .persist_session(false)
-        .build()
-        .expect("build");
-
-    let res = agent.prompt("Write output").await.expect("run");
-    assert!(res.halted_reason.is_none());
-    assert!(res.final_text.contains("Completed cleanly"));
-    assert!(!dir.join("should_not_exist.txt").exists());
-    assert_eq!(faux.recorded_requests().len(), 2);
-
-    let _ = fs::remove_dir_all(&dir);
+        let reqs = faux.recorded_requests();
+        assert_eq!(reqs.len(), 2);
+        let history = msgs_json(&reqs[1].messages);
+        assert!(
+            history.contains("\"tool_use_id\":\"trunc-1\"")
+                && history.contains("\"is_error\":true"),
+            "{history}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[tokio::test]
 async fn e2e_multimodal_read_agents_md_and_policy_redaction() {
-    let dir = std::env::temp_dir().join(format!("carnot-mm-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("mm");
     fs::write(dir.join("AGENTS.md"), "Always prefer zero-copy slices.").expect("agents md");
     fs::write(dir.join(".env"), "TOP_SECRET=1").expect("env");
     fs::write(
@@ -571,8 +631,7 @@ async fn e2e_multimodal_read_agents_md_and_policy_redaction() {
         ScriptedTurn::text("Inspected image and notes safely."),
     ]));
 
-    let mut cfg = CarnotConfig::new(dir.clone());
-    cfg.modules.sandbox = false;
+    let cfg = offline_config(&dir);
     let agent = CarnotBuilder::new(dir.clone())
         .config(cfg)
         .policy_guard(true)
@@ -608,8 +667,7 @@ async fn e2e_multimodal_read_agents_md_and_policy_redaction() {
 #[cfg(feature = "ext-subagent")]
 #[tokio::test]
 async fn e2e_subagent_shares_parent_prefix_cache_and_isolates_context() {
-    let dir = std::env::temp_dir().join(format!("carnot-sub-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("sub");
     fs::write(dir.join("data.txt"), "magic_answer=42\n").expect("write");
 
     // Shared FauxProvider serves turns in order:
@@ -628,8 +686,7 @@ async fn e2e_subagent_shares_parent_prefix_cache_and_isolates_context() {
         ScriptedTurn::text("Subagent confirmed: 42."),
     ]));
 
-    let mut cfg = CarnotConfig::new(dir.clone());
-    cfg.modules.sandbox = false;
+    let mut cfg = offline_config(&dir);
     cfg.modules.subagent = true;
     let agent = CarnotBuilder::new(dir.clone())
         .config(cfg)
@@ -837,8 +894,7 @@ async fn e2e_resumed_session_anchors_user_prompt_not_harness_text() {
 #[cfg(feature = "ext-subagent")]
 #[tokio::test]
 async fn e2e_subagent_inherits_policy_guard_and_cannot_bypass() {
-    let dir = std::env::temp_dir().join(format!("carnot-subpol-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("subpol");
     fs::write(dir.join(".env"), "SECRET_KEY=top-secret-value\n").expect("write");
 
     let faux = Arc::new(FauxProvider::new(vec![
@@ -856,8 +912,7 @@ async fn e2e_subagent_inherits_policy_guard_and_cannot_bypass() {
         ScriptedTurn::text("Subagent was blocked by PolicyGuard."),
     ]));
 
-    let mut cfg = CarnotConfig::new(dir.clone());
-    cfg.modules.sandbox = false;
+    let mut cfg = offline_config(&dir);
     cfg.modules.subagent = true;
     let agent = CarnotBuilder::new(dir.clone())
         .config(cfg)
@@ -890,8 +945,7 @@ async fn e2e_subagent_inherits_policy_guard_and_cannot_bypass() {
 
 #[tokio::test]
 async fn e2e_root_max_cost_usd_halts_cleanly() {
-    let dir = std::env::temp_dir().join(format!("carnot-costcap-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("costcap");
     fs::write(dir.join("note.txt"), "hello\n").expect("write");
 
     let faux = Arc::new(FauxProvider::new(vec![
@@ -958,9 +1012,7 @@ async fn e2e_cache_warm_semantic_compaction_preserves_full_goal_and_bash_cwd() {
         ScriptedTurn::text("Continued seamlessly with all constraints intact."),
     ]));
 
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&dir)
         .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
         .build()
         .expect("build");
@@ -1065,8 +1117,7 @@ async fn e2e_background_subagent_spawn_list_collect_and_cost_rollup() {
         }
     }
 
-    let dir = std::env::temp_dir().join(format!("carnot-bgsub-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("bgsub");
     fs::write(dir.join("work.txt"), "parent_file=ok\n").expect("write");
 
     let parent_faux = Arc::new(FauxProvider::new(vec![
@@ -1108,8 +1159,7 @@ async fn e2e_background_subagent_spawn_list_collect_and_cost_rollup() {
         child: Arc::clone(&child_faux),
     });
 
-    let mut cfg = CarnotConfig::new(dir.clone());
-    cfg.modules.sandbox = false;
+    let mut cfg = offline_config(&dir);
     cfg.modules.subagent = true;
     let agent = CarnotBuilder::new(dir.clone())
         .config(cfg)
@@ -1183,8 +1233,7 @@ async fn e2e_before_compact_module_hook_adds_focus_and_can_cancel() {
         }
     }
 
-    let dir = std::env::temp_dir().join(format!("carnot-cmphook-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("cmphook");
     let cancel_flag = Arc::new(AtomicBool::new(true));
 
     let faux = Arc::new(FauxProvider::new(vec![
@@ -1195,8 +1244,7 @@ async fn e2e_before_compact_module_hook_adds_focus_and_can_cancel() {
         ),
     ]));
 
-    let mut cfg = CarnotConfig::new(dir.clone());
-    cfg.modules.sandbox = false;
+    let mut cfg = offline_config(&dir);
     cfg.modules.compaction = true;
     let agent = CarnotBuilder::new(dir.clone())
         .config(cfg)
@@ -1258,8 +1306,7 @@ async fn e2e_deferred_directory_turn1_and_select_tool_search() {
         }
     }
 
-    let dir = std::env::temp_dir().join(format!("carnot-defdir-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("defdir");
 
     let faux = Arc::new(FauxProvider::new(vec![
         ScriptedTurn::tool_calls(vec![(
@@ -1275,9 +1322,7 @@ async fn e2e_deferred_directory_turn1_and_select_tool_search() {
         ScriptedTurn::text("Preview checked."),
     ]));
 
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&dir)
         .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
         .with_tool(Arc::new(DeferredPingTool))
         .build()
@@ -1316,22 +1361,17 @@ async fn e2e_deferred_directory_turn1_and_select_tool_search() {
 #[cfg(all(feature = "ext-web", feature = "ext-lsp"))]
 #[tokio::test]
 async fn e2e_official_rust_extensions_preserve_static_prefix_invariance() {
-    let dir = std::env::temp_dir().join(format!("carnot-ext-inv-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("ext-inv");
 
     let base_faux = Arc::new(FauxProvider::new(vec![ScriptedTurn::text("ok")]));
-    let base_agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let base_agent = offline_agent(&dir)
         .provider(Arc::clone(&base_faux) as Arc<dyn carnot::Provider>)
         .build()
         .expect("build base");
     base_agent.prompt("ping").await.expect("base prompt");
 
     let ext_faux = Arc::new(FauxProvider::new(vec![ScriptedTurn::text("ok")]));
-    let ext_agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let ext_agent = offline_agent(&dir)
         .web_fetch(true)
         .lsp_diagnostics(true)
         .provider(Arc::clone(&ext_faux) as Arc<dyn carnot::Provider>)
@@ -1418,9 +1458,7 @@ async fn e2e_official_rust_extensions_preserve_static_prefix_invariance() {
         }),
     );
 
-    let native_agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let native_agent = offline_agent(&dir)
         .web_mode(carnot::WebMode::Auto)
         .provider(Arc::clone(&native_faux) as Arc<dyn carnot::Provider>)
         .build()
@@ -1510,9 +1548,7 @@ async fn e2e_memory_and_claude_plugin_preserve_static_prefix_and_enforce_hooks()
         ScriptedTurn::text("Saved memory and respected plugin hook."),
     ]));
 
-    let agent1 = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent1 = offline_agent(&dir)
         .memory_config(carnot::MemoryConfig {
             root_dir: mem_root.clone(),
             max_turn1_chars: 1800,
@@ -1539,9 +1575,7 @@ async fn e2e_memory_and_claude_plugin_preserve_static_prefix_and_enforce_hooks()
     // Session 2: Fresh agent in same repo -> receives persisted memory + CC plugin skill in Turn-1 ONLY,
     //            while static_system_prompt stays 100% byte-identical to Session 1!
     let faux2 = Arc::new(FauxProvider::new(vec![ScriptedTurn::text("Got it.")]));
-    let agent2 = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent2 = offline_agent(&dir)
         .memory_config(carnot::MemoryConfig {
             root_dir: mem_root.clone(),
             max_turn1_chars: 1800,
@@ -1574,8 +1608,7 @@ async fn e2e_memory_and_claude_plugin_preserve_static_prefix_and_enforce_hooks()
 
 #[tokio::test]
 async fn e2e_ask_user_channel_broker_and_allow_always_permission_flow() {
-    let dir = std::env::temp_dir().join(format!("carnot-askperm-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("askperm");
 
     let faux = Arc::new(FauxProvider::new(vec![
         // Turn 1: Ask the user a clarifying question via deferred `AskUser`
@@ -1596,9 +1629,7 @@ async fn e2e_ask_user_channel_broker_and_allow_always_permission_flow() {
         ScriptedTurn::text("All done with user answers and permissions."),
     ]));
 
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&dir)
         .ask_user(true)
         .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
         .build()
@@ -1671,8 +1702,7 @@ async fn e2e_ask_user_channel_broker_and_allow_always_permission_flow() {
 
 #[tokio::test]
 async fn e2e_mid_tool_abort_persists_paired_tool_result_and_keeps_session_usable() {
-    let dir = std::env::temp_dir().join(format!("carnot-abort-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("abort");
 
     let faux = Arc::new(FauxProvider::new(vec![
         // Prompt 1: starts a slow Bash command that will be aborted mid-flight
@@ -1681,9 +1711,7 @@ async fn e2e_mid_tool_abort_persists_paired_tool_result_and_keeps_session_usable
         ScriptedTurn::text("Recovered cleanly after mid-tool abort."),
     ]));
 
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&dir)
         .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
         .build()
         .expect("build");
@@ -1820,8 +1848,7 @@ async fn e2e_session_fork_and_resume_fork_preserve_original_and_prefix_hash() {
 #[cfg(feature = "ext-subagent")]
 #[tokio::test]
 async fn e2e_subagent_fork_vs_fresh_and_cross_provider_registry_routing() {
-    let dir = std::env::temp_dir().join(format!("carnot-subfork-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("subfork");
 
     // Custom provider catalog testing engine-driven `ProviderRegistry` cross-provider routing
     // (zero hardcoded model names!)
@@ -1900,9 +1927,7 @@ async fn e2e_subagent_fork_vs_fresh_and_cross_provider_registry_routing() {
         ScriptedTurn::text("All subagent modes verified."),
     ]));
 
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&dir)
         .subagent(true)
         .provider_config(custom_cat_path.clone())
         .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
@@ -1969,30 +1994,11 @@ async fn e2e_subagent_fork_vs_fresh_and_cross_provider_registry_routing() {
 #[cfg(feature = "ext-subagent")]
 #[tokio::test]
 async fn e2e_orchestration_dirty_parent_with_untracked_file_lands_worker_diff_cleanly() {
-    let dir = std::env::temp_dir().join(format!("carnot-orch-land-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("orch-land");
 
     // Initialize a real git repo with committed file + dirty tracked edit + untracked file!
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .current_dir(&dir)
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    git(&["init", "-q"]);
-    git(&["config", "user.name", "test"]);
-    git(&["config", "user.email", "test@local"]);
-    git(&["config", "commit.gpgsign", "false"]);
     fs::write(dir.join("base.txt"), "line1\nline2\nline3\n").expect("write base");
-    git(&["add", "base.txt"]);
-    git(&["commit", "-q", "-m", "init"]);
+    git_fixture(&dir);
 
     // Parent dirty state: modify base.txt (uncommitted) + add untracked parent_draft.txt
     fs::write(dir.join("base.txt"), "line1-parent-dirty\nline2\nline3\n").expect("dirty base");
@@ -2052,9 +2058,7 @@ async fn e2e_orchestration_dirty_parent_with_untracked_file_lands_worker_diff_cl
         ScriptedTurn::text("Landed, followed up, and cleaned up."),
     ]));
 
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&dir)
         .subagent(true)
         .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
         .build()
@@ -2097,7 +2101,7 @@ async fn e2e_orchestration_dirty_parent_with_untracked_file_lands_worker_diff_cl
 #[cfg(feature = "ext-subagent")]
 #[tokio::test]
 async fn e2e_orchestration_headless_waits_for_running_worker_and_delegates_permissions() {
-    use carnot::{PermissionBroker, Provider, ToolGateDecision};
+    use carnot::{PermissionBroker, ToolGateDecision};
 
     #[derive(Debug)]
     struct TaggingBroker {
@@ -2132,49 +2136,7 @@ async fn e2e_orchestration_headless_waits_for_running_worker_and_delegates_permi
         }
     }
 
-    /// Deterministic race-free router separating parent turns from background worker turns.
-    #[derive(Debug)]
-    struct RoleRoutedProvider {
-        parent: Arc<FauxProvider>,
-        worker: Arc<FauxProvider>,
-    }
-
-    impl Provider for RoleRoutedProvider {
-        fn name(&self) -> &'static str {
-            "faux"
-        }
-
-        fn stream(
-            &self,
-            req: carnot_ai::ProviderRequest,
-            cancel: tokio_util::sync::CancellationToken,
-        ) -> carnot_ai::BoxFuture<
-            '_,
-            carnot::Result<tokio::sync::mpsc::Receiver<carnot_ai::StreamEvent>>,
-        > {
-            let is_worker = req.messages.first().is_some_and(|m| {
-                m.content.iter().any(|b| match b {
-                    ContentBlock::Text { text } => text.contains("Run security check"),
-                    _ => false,
-                })
-            });
-            let target = if is_worker {
-                Arc::clone(&self.worker)
-            } else {
-                Arc::clone(&self.parent)
-            };
-            Box::pin(async move {
-                if is_worker {
-                    // Slight delay ensures parent hits `on_turn_boundary` auto-wait while worker is live!
-                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-                }
-                target.stream(req, cancel).await
-            })
-        }
-    }
-
-    let dir = std::env::temp_dir().join(format!("carnot-orch-wait-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("orch-wait");
     fs::write(dir.join("notes.txt"), "READ_OK_77").expect("write");
 
     let parent_faux = Arc::new(FauxProvider::new(vec![
@@ -2215,16 +2177,17 @@ async fn e2e_orchestration_headless_waits_for_running_worker_and_delegates_permi
         ScriptedTurn::text("SEC_WORKER_DONE_42"),
     ]));
 
-    let routed = Arc::new(RoleRoutedProvider {
+    let routed = Arc::new(RoutedFaux {
         parent: Arc::clone(&parent_faux),
-        worker: Arc::clone(&worker_faux),
+        workers: vec![WorkerRoute {
+            delay: Some(std::time::Duration::from_millis(40)),
+            ..WorkerRoute::new("Run security check", Arc::clone(&worker_faux))
+        }],
     });
     let broker = Arc::new(TaggingBroker {
         seen_calls: std::sync::Mutex::new(Vec::new()),
     });
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&dir)
         .subagent(true)
         .provider(routed)
         .build()
@@ -2293,63 +2256,12 @@ async fn e2e_orchestration_headless_waits_for_running_worker_and_delegates_permi
 #[cfg(feature = "ext-subagent")]
 #[tokio::test]
 async fn e2e_orchestration_second_land_and_monorepo_subdir() {
-    use carnot::Provider;
-    use std::process::Command;
-
-    #[derive(Debug)]
-    struct MonorepoSplit {
-        parent: Arc<FauxProvider>,
-        worker: Arc<FauxProvider>,
-    }
-    impl Provider for MonorepoSplit {
-        fn name(&self) -> &'static str {
-            "faux"
-        }
-        fn stream(
-            &self,
-            req: carnot_ai::ProviderRequest,
-            cancel: tokio_util::sync::CancellationToken,
-        ) -> carnot_ai::BoxFuture<
-            '_,
-            carnot::Result<tokio::sync::mpsc::Receiver<carnot_ai::StreamEvent>>,
-        > {
-            let is_worker = req
-                .messages
-                .first()
-                .is_some_and(|m| m.text_concat().contains("MONOREPO_API_WORKER"));
-            let target = if is_worker {
-                Arc::clone(&self.worker)
-            } else {
-                Arc::clone(&self.parent)
-            };
-            Box::pin(async move { target.stream(req, cancel).await })
-        }
-    }
-
     let repo_dir = std::env::temp_dir().join(format!("carnot-monorepo-{}", uuid::Uuid::new_v4()));
     let pkg_dir = repo_dir.join("packages").join("api");
     fs::create_dir_all(&pkg_dir).expect("mkdir");
 
-    let run_git = |args: &[&str]| {
-        let out = Command::new("git")
-            .current_dir(&repo_dir)
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    run_git(&["init"]);
-    run_git(&["config", "user.name", "test"]);
-    run_git(&["config", "user.email", "test@local"]);
-    run_git(&["config", "commit.gpgsign", "false"]);
     fs::write(pkg_dir.join("base.txt"), "base-v1\n").expect("write");
-    run_git(&["add", "."]);
-    run_git(&["commit", "-m", "init"]);
+    git_fixture(&repo_dir);
 
     let parent_faux = Arc::new(FauxProvider::new(vec![
         // 0: Parent spawns `keep_alive` isolated worker `api`
@@ -2428,13 +2340,14 @@ async fn e2e_orchestration_second_land_and_monorepo_subdir() {
         ScriptedTurn::text("Wave 2 ready."),
     ]));
 
-    let agent = CarnotBuilder::new(pkg_dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&pkg_dir)
         .subagent(true)
-        .provider(Arc::new(MonorepoSplit {
+        .provider(Arc::new(RoutedFaux {
             parent: Arc::clone(&parent_faux),
-            worker: Arc::clone(&worker_faux),
+            workers: vec![WorkerRoute::new(
+                "MONOREPO_API_WORKER",
+                Arc::clone(&worker_faux),
+            )],
         }))
         .build()
         .expect("build");
@@ -2471,45 +2384,7 @@ async fn e2e_orchestration_second_land_and_monorepo_subdir() {
 #[cfg(feature = "ext-subagent")]
 #[tokio::test]
 async fn e2e_orchestration_worker_message_single_delivery_and_untrusted() {
-    use carnot::Provider;
-
-    #[derive(Debug)]
-    struct Split {
-        parent: Arc<FauxProvider>,
-        worker: Arc<FauxProvider>,
-    }
-    impl Provider for Split {
-        fn name(&self) -> &'static str {
-            "faux"
-        }
-        fn stream(
-            &self,
-            req: carnot_ai::ProviderRequest,
-            cancel: tokio_util::sync::CancellationToken,
-        ) -> carnot_ai::BoxFuture<
-            '_,
-            carnot::Result<tokio::sync::mpsc::Receiver<carnot_ai::StreamEvent>>,
-        > {
-            let is_worker = req
-                .messages
-                .first()
-                .is_some_and(|m| m.text_concat().contains("PING_COORDINATOR_TASK"));
-            let target = if is_worker {
-                Arc::clone(&self.worker)
-            } else {
-                Arc::clone(&self.parent)
-            };
-            Box::pin(async move {
-                if is_worker {
-                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                }
-                target.stream(req, cancel).await
-            })
-        }
-    }
-
-    let dir = std::env::temp_dir().join(format!("carnot-single-msg-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("single-msg");
 
     let parent_faux = Arc::new(FauxProvider::new(vec![
         ScriptedTurn::tool_calls(vec![(
@@ -2535,13 +2410,14 @@ async fn e2e_orchestration_worker_message_single_delivery_and_untrusted() {
         ScriptedTurn::text("Pinger finished."),
     ]));
 
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&dir)
         .subagent(true)
-        .provider(Arc::new(Split {
+        .provider(Arc::new(RoutedFaux {
             parent: Arc::clone(&parent_faux),
-            worker: Arc::clone(&worker_faux),
+            workers: vec![WorkerRoute {
+                delay: Some(std::time::Duration::from_millis(30)),
+                ..WorkerRoute::new("PING_COORDINATOR_TASK", Arc::clone(&worker_faux))
+            }],
         }))
         .build()
         .expect("build");
@@ -2576,45 +2452,10 @@ async fn e2e_orchestration_worker_message_single_delivery_and_untrusted() {
 #[tokio::test]
 async fn e2e_orchestration_fleet_drop_acyclic_and_cleans_worktree() {
     use carnot_ext_subagent::SubagentModule;
-    use std::process::Command;
 
-    let repo_dir = std::env::temp_dir().join(format!("carnot-acyclic-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&repo_dir).expect("mkdir");
-    for args in [
-        &["init"][..],
-        &["config", "user.name", "test"],
-        &["config", "user.email", "test@local"],
-        &["config", "commit.gpgsign", "false"],
-    ] {
-        assert!(
-            Command::new("git")
-                .current_dir(&repo_dir)
-                .args(args)
-                .output()
-                .expect("git")
-                .status
-                .success()
-        );
-    }
+    let repo_dir = workspace("acyclic");
     fs::write(repo_dir.join("seed.txt"), "seed\n").expect("write");
-    assert!(
-        Command::new("git")
-            .current_dir(&repo_dir)
-            .args(["add", "."])
-            .output()
-            .expect("git")
-            .status
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .current_dir(&repo_dir)
-            .args(["commit", "-m", "init"])
-            .output()
-            .expect("git")
-            .status
-            .success()
-    );
+    git_fixture(&repo_dir);
 
     let faux = Arc::new(FauxProvider::new(vec![
         ScriptedTurn::tool_calls(vec![(
@@ -2631,8 +2472,7 @@ async fn e2e_orchestration_fleet_drop_acyclic_and_cleans_worktree() {
         ScriptedTurn::text("Parent done leaving keeper alive."),
     ]));
 
-    let mut cfg = CarnotConfig::new(repo_dir.clone());
-    cfg.modules.sandbox = false;
+    let cfg = offline_config(&repo_dir);
     let sub_mod = Arc::new(SubagentModule::new(
         cfg.clone(),
         Arc::clone(&faux) as Arc<dyn carnot::Provider>,
@@ -2750,8 +2590,7 @@ async fn e2e_orchestration_unified_fleet_budget_parent_plus_worker_and_sync_erro
     let mut w_turn0 = ScriptedTurn::text("Worker spent $0.025");
     w_turn0.output_tokens = 2_000; // ~$0.025 -> combined ~$0.065 >= $0.05!
 
-    let mut cfg = CarnotConfig::new(dir_a.clone());
-    cfg.modules.sandbox = false;
+    let mut cfg = offline_config(&dir_a);
     cfg.modules.subagent = true;
     cfg.max_cost_usd = Some(0.05);
 
@@ -2797,8 +2636,7 @@ async fn e2e_orchestration_unified_fleet_budget_parent_plus_worker_and_sync_erro
     let mut w_sync0 = ScriptedTurn::tool_calls(vec![("r1", "Read", json!({"file_path": "f.txt"}))]);
     w_sync0.output_tokens = 2_400; // ~$0.030 spent BEFORE failing on turn 2!
 
-    let mut cfg_b = CarnotConfig::new(dir_b.clone());
-    cfg_b.modules.sandbox = false;
+    let mut cfg_b = offline_config(&dir_b);
     cfg_b.modules.subagent = true;
     let agent_b = CarnotBuilder::new(dir_b.clone())
         .config(cfg_b)
@@ -2827,50 +2665,7 @@ async fn e2e_orchestration_unified_fleet_budget_parent_plus_worker_and_sync_erro
 #[cfg(feature = "ext-subagent")]
 #[tokio::test]
 async fn e2e_orchestration_wait_any_blocks_with_idle_keep_alive_worker() {
-    use carnot::Provider;
-    use std::time::Instant;
-
-    #[derive(Debug)]
-    struct DelayedSlowWorker {
-        parent: Arc<FauxProvider>,
-        w1: Arc<FauxProvider>,
-        w2: Arc<FauxProvider>,
-    }
-    impl Provider for DelayedSlowWorker {
-        fn name(&self) -> &'static str {
-            "faux"
-        }
-        fn stream(
-            &self,
-            req: carnot_ai::ProviderRequest,
-            cancel: tokio_util::sync::CancellationToken,
-        ) -> carnot_ai::BoxFuture<
-            '_,
-            carnot::Result<tokio::sync::mpsc::Receiver<carnot_ai::StreamEvent>>,
-        > {
-            let first = req
-                .messages
-                .first()
-                .map(|m| m.text_concat())
-                .unwrap_or_default();
-            if first.contains("FAST_W1") {
-                let target = Arc::clone(&self.w1);
-                return Box::pin(async move { target.stream(req, cancel).await });
-            }
-            if first.contains("SLOW_W2") {
-                let target = Arc::clone(&self.w2);
-                return Box::pin(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
-                    target.stream(req, cancel).await
-                });
-            }
-            let target = Arc::clone(&self.parent);
-            Box::pin(async move { target.stream(req, cancel).await })
-        }
-    }
-
-    let dir = std::env::temp_dir().join(format!("carnot-wait-any-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("wait-any");
 
     let parent_faux = Arc::new(FauxProvider::new(vec![
         // 0: Spawn fast keep_alive worker w1 synchronously so it finishes & sits Idle (report already read)
@@ -2896,36 +2691,60 @@ async fn e2e_orchestration_wait_any_blocks_with_idle_keep_alive_worker() {
         ScriptedTurn::text("Waited properly for w2."),
     ]));
 
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let slow = Arc::new(tokio::sync::Notify::new());
+    let agent = offline_agent(&dir)
         .subagent(true)
-        .provider(Arc::new(DelayedSlowWorker {
+        .provider(Arc::new(RoutedFaux {
             parent: Arc::clone(&parent_faux),
-            w1: Arc::new(FauxProvider::new(vec![ScriptedTurn::text("W1_DONE")])),
-            w2: Arc::new(FauxProvider::new(vec![ScriptedTurn::text(
-                "W2_SLOW_DONE_88",
-            )])),
+            workers: vec![
+                WorkerRoute::new(
+                    "FAST_W1",
+                    Arc::new(FauxProvider::new(vec![ScriptedTurn::text("W1_DONE")])),
+                ),
+                WorkerRoute {
+                    gate: Some(Arc::clone(&slow)),
+                    ..WorkerRoute::new(
+                        "SLOW_W2",
+                        Arc::new(FauxProvider::new(vec![ScriptedTurn::text(
+                            "W2_SLOW_DONE_88",
+                        )])),
+                    )
+                },
+            ],
         }))
         .build()
         .expect("build");
-
-    let t0 = Instant::now();
-    let out = agent
-        .prompt("Test wait(any) with idle w1")
-        .await
-        .expect("run");
-    let elapsed = t0.elapsed();
-
+    let mut events = agent.subscribe();
+    let run = agent.prompt("Test wait(any) with idle w1");
+    tokio::pin!(run);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut run => panic!("coordinator finished before wait(any): {result:?}"),
+                envelope = events.next() => match envelope.event {
+                    carnot::AgentEvent::ToolStart { call_id, .. } if call_id == "wa" => break,
+                    _ => {}
+                },
+            }
+        }
+    })
+    .await
+    .expect("wait(any) started");
+    slow.notify_one();
+    let out = run.await.expect("run");
     assert_eq!(out.final_text, "Waited properly for w2.");
-    assert!(
-        elapsed >= std::time::Duration::from_millis(130),
-        "wait(any) returned too fast ({elapsed:?}) — spun on already-idle w1!"
-    );
     let preqs = parent_faux.recorded_requests();
     assert!(
-        msgs_json(&preqs[3].messages).contains("W2_SLOW_DONE_88"),
-        "wait(any) must collect slow w2's report"
+        preqs[3].messages.iter().flat_map(|message| &message.content).any(|block| {
+            let ContentBlock::ToolResult { tool_use_id, content, .. } = block else {
+                return false;
+            };
+            tool_use_id == "wa" && content.iter().any(|part| {
+                matches!(part, carnot_core::ToolResultBlock::Text { text } if text.contains("W2_SLOW_DONE_88"))
+            })
+        }),
+        "wait(any) must collect slow w2's report in its own tool result"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -2997,50 +2816,7 @@ async fn e2e_resume_forked_does_not_mutate_original_truncated_session() {
 #[cfg(feature = "ext-subagent")]
 #[tokio::test]
 async fn e2e_orchestration_user_steer_wakes_wait_and_worker_halted_reason_surfaced() {
-    use carnot::Provider;
-    use std::time::Instant;
-
-    #[derive(Debug)]
-    struct MultiRouter {
-        parent: Arc<FauxProvider>,
-        slow_worker: Arc<FauxProvider>,
-        sync_worker: Arc<FauxProvider>,
-    }
-    impl Provider for MultiRouter {
-        fn name(&self) -> &'static str {
-            "faux"
-        }
-        fn stream(
-            &self,
-            req: carnot_ai::ProviderRequest,
-            cancel: tokio_util::sync::CancellationToken,
-        ) -> carnot_ai::BoxFuture<
-            '_,
-            carnot::Result<tokio::sync::mpsc::Receiver<carnot_ai::StreamEvent>>,
-        > {
-            let first = req
-                .messages
-                .first()
-                .map(|m| m.text_concat())
-                .unwrap_or_default();
-            if first.contains("SLOW_STEER_WORKER") {
-                let target = Arc::clone(&self.slow_worker);
-                return Box::pin(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-                    target.stream(req, cancel).await
-                });
-            }
-            if first.contains("SYNC_HALT_WORKER") {
-                let target = Arc::clone(&self.sync_worker);
-                return Box::pin(async move { target.stream(req, cancel).await });
-            }
-            let target = Arc::clone(&self.parent);
-            Box::pin(async move { target.stream(req, cancel).await })
-        }
-    }
-
-    let dir = std::env::temp_dir().join(format!("carnot-steer-wake-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("steer-wake");
     fs::write(dir.join("x.txt"), "hello").expect("write");
 
     let parent_faux = Arc::new(FauxProvider::new(vec![
@@ -3080,39 +2856,49 @@ async fn e2e_orchestration_user_steer_wakes_wait_and_worker_halted_reason_surfac
         json!({"file_path": "x.txt"}),
     )])]));
 
-    let agent = Arc::new(
-        CarnotBuilder::new(dir.clone())
-            .sandbox(false)
-            .persist_session(false)
-            .subagent(true)
-            .provider(Arc::new(MultiRouter {
-                parent: Arc::clone(&parent_faux),
-                slow_worker: Arc::new(FauxProvider::new(vec![ScriptedTurn::text("too late")])),
-                sync_worker: worker_faux,
-            }))
-            .build()
-            .expect("build"),
-    );
+    let agent = offline_agent(&dir)
+        .subagent(true)
+        .provider(Arc::new(RoutedFaux {
+            parent: Arc::clone(&parent_faux),
+            workers: vec![
+                WorkerRoute {
+                    // This worker can only leave its gate through cancellation.
+                    gate: Some(Arc::new(tokio::sync::Notify::new())),
+                    ..WorkerRoute::new(
+                        "SLOW_STEER_WORKER",
+                        Arc::new(FauxProvider::new(vec![ScriptedTurn::text("too late")])),
+                    )
+                },
+                WorkerRoute::new("SYNC_HALT_WORKER", worker_faux),
+            ],
+        }))
+        .build()
+        .expect("build");
 
-    // Send a human steer 40ms in while parent is blocked in `on_turn_boundary` waiting on 800ms worker!
-    let steer_agent = Arc::clone(&agent);
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        steer_agent.steer("Cancel slow worker now!").await;
-    });
-
-    let t0 = Instant::now();
-    let out = agent
-        .prompt("Test steer wakeup and halted_reason")
-        .await
-        .expect("run");
-    let elapsed = t0.elapsed();
-
-    assert_eq!(out.final_text, "Steer woke early and saw halted_reason.");
-    // Must wake WELL before the 800ms slow worker would have finished!
-    assert!(
-        elapsed < std::time::Duration::from_millis(450),
-        "human steer did not wake on_turn_boundary immediately (took {elapsed:?})"
+    let mut events = agent.subscribe();
+    let run = agent.prompt("Test steer wakeup and halted_reason");
+    tokio::pin!(run);
+    let (out, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(&mut run, async {
+            loop {
+                if matches!(
+                    events.next().await.event,
+                    carnot::AgentEvent::TurnEnd {
+                        stop_reason: StopReason::EndTurn,
+                        ..
+                    }
+                ) {
+                    break;
+                }
+            }
+            agent.steer("Cancel slow worker now!").await;
+        })
+    })
+    .await
+    .expect("steer wakes the coordinator while worker is still blocked");
+    assert_eq!(
+        out.expect("run").final_text,
+        "Steer woke early and saw halted_reason."
     );
     let preqs = parent_faux.recorded_requests();
     let all_parent = msgs_json(&preqs[4].messages);
@@ -3131,40 +2917,9 @@ async fn e2e_orchestration_user_steer_wakes_wait_and_worker_halted_reason_surfac
 #[cfg(all(feature = "ext-subagent", feature = "ext-hooks"))]
 #[tokio::test]
 async fn e2e_orchestration_pre_tool_use_hook_applies_inside_worker() {
-    use carnot::{HooksConfig, Provider};
+    use carnot::HooksConfig;
 
-    #[derive(Debug)]
-    struct HookSplit {
-        parent: Arc<FauxProvider>,
-        worker: Arc<FauxProvider>,
-    }
-    impl Provider for HookSplit {
-        fn name(&self) -> &'static str {
-            "faux"
-        }
-        fn stream(
-            &self,
-            req: carnot_ai::ProviderRequest,
-            cancel: tokio_util::sync::CancellationToken,
-        ) -> carnot_ai::BoxFuture<
-            '_,
-            carnot::Result<tokio::sync::mpsc::Receiver<carnot_ai::StreamEvent>>,
-        > {
-            let is_worker = req
-                .messages
-                .first()
-                .is_some_and(|m| m.text_concat().contains("HOOK_TEST_WORKER"));
-            let target = if is_worker {
-                Arc::clone(&self.worker)
-            } else {
-                Arc::clone(&self.parent)
-            };
-            Box::pin(async move { target.stream(req, cancel).await })
-        }
-    }
-
-    let dir = std::env::temp_dir().join(format!("carnot-worker-hook-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("worker-hook");
     let hooks_file = dir.join("hooks.json");
     let marker = dir.join("should_not_exist.txt");
     fs::write(
@@ -3201,9 +2956,7 @@ async fn e2e_orchestration_pre_tool_use_hook_applies_inside_worker() {
         ScriptedTurn::text("Bash was denied by hook."),
     ]));
 
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&dir)
         .subagent(true)
         .hooks_config(HooksConfig {
             files: vec![hooks_file],
@@ -3212,9 +2965,12 @@ async fn e2e_orchestration_pre_tool_use_hook_applies_inside_worker() {
             trust_workspace_hooks: false,
             fail_closed: true,
         })
-        .provider(Arc::new(HookSplit {
+        .provider(Arc::new(RoutedFaux {
             parent: parent_faux,
-            worker: Arc::clone(&worker_faux),
+            workers: vec![WorkerRoute::new(
+                "HOOK_TEST_WORKER",
+                Arc::clone(&worker_faux),
+            )],
         }))
         .build()
         .expect("build");
@@ -3236,15 +2992,12 @@ async fn e2e_orchestration_pre_tool_use_hook_applies_inside_worker() {
 
 #[tokio::test]
 async fn e2e_prompt_with_cancel_aborts_before_provider_call() {
-    let dir = std::env::temp_dir().join(format!("carnot-precancel-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("precancel");
 
     let faux = Arc::new(FauxProvider::new(vec![ScriptedTurn::text(
         "should never run",
     )]));
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&dir)
         .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
         .build()
         .expect("build");
@@ -3306,8 +3059,7 @@ async fn e2e_forked_worker_shares_exact_prefix_hash_and_cache_key_with_extension
         }
     }
 
-    let dir = std::env::temp_dir().join(format!("carnot-fork-ext-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("fork-ext");
 
     let parent_faux = Arc::new(FauxProvider::new(vec![
         ScriptedTurn::tool_calls(vec![(
@@ -3327,9 +3079,7 @@ async fn e2e_forked_worker_shares_exact_prefix_hash_and_cache_key_with_extension
         ScriptedTurn::text("Worker saw mirrored refusal and finished."),
     ]));
 
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&dir)
         .subagent(true)
         .memory_config(MemoryConfig::default())
         .web_config(WebConfig::default())
@@ -3381,40 +3131,7 @@ async fn e2e_forked_worker_shares_exact_prefix_hash_and_cache_key_with_extension
 #[cfg(feature = "ext-subagent")]
 #[tokio::test]
 async fn e2e_runtime_prefix_freeze_and_live_worker_updated_events() {
-    use carnot::Provider;
-
-    #[derive(Debug)]
-    struct EvSplit {
-        parent: Arc<FauxProvider>,
-        worker: Arc<FauxProvider>,
-    }
-    impl Provider for EvSplit {
-        fn name(&self) -> &'static str {
-            "faux"
-        }
-        fn stream(
-            &self,
-            req: carnot_ai::ProviderRequest,
-            cancel: tokio_util::sync::CancellationToken,
-        ) -> carnot_ai::BoxFuture<
-            '_,
-            carnot::Result<tokio::sync::mpsc::Receiver<carnot_ai::StreamEvent>>,
-        > {
-            let is_worker = req
-                .messages
-                .first()
-                .is_some_and(|m| m.text_concat().contains("LIVE_EVENT_WORKER"));
-            let target = if is_worker {
-                Arc::clone(&self.worker)
-            } else {
-                Arc::clone(&self.parent)
-            };
-            Box::pin(async move { target.stream(req, cancel).await })
-        }
-    }
-
-    let dir = std::env::temp_dir().join(format!("carnot-ev-live-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("ev-live");
 
     let parent_faux = Arc::new(FauxProvider::new(vec![
         ScriptedTurn::tool_calls(vec![(
@@ -3441,13 +3158,11 @@ async fn e2e_runtime_prefix_freeze_and_live_worker_updated_events() {
     ]));
     let worker_faux = Arc::new(FauxProvider::new(vec![ScriptedTurn::text("obs done")]));
 
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&dir)
         .subagent(true)
-        .provider(Arc::new(EvSplit {
+        .provider(Arc::new(RoutedFaux {
             parent: parent_faux,
-            worker: worker_faux,
+            workers: vec![WorkerRoute::new("LIVE_EVENT_WORKER", worker_faux)],
         }))
         .build()
         .expect("build");
@@ -3511,40 +3226,7 @@ async fn e2e_runtime_prefix_freeze_and_live_worker_updated_events() {
 #[cfg(feature = "ext-subagent")]
 #[tokio::test]
 async fn e2e_adversarial_strict_schema_empty_defaults_on_all_core_tools() {
-    use carnot::Provider;
-
-    #[derive(Debug)]
-    struct StrictSplit {
-        parent: Arc<FauxProvider>,
-        worker: Arc<FauxProvider>,
-    }
-    impl Provider for StrictSplit {
-        fn name(&self) -> &'static str {
-            "faux"
-        }
-        fn stream(
-            &self,
-            req: carnot_ai::ProviderRequest,
-            cancel: tokio_util::sync::CancellationToken,
-        ) -> carnot_ai::BoxFuture<
-            '_,
-            carnot::Result<tokio::sync::mpsc::Receiver<carnot_ai::StreamEvent>>,
-        > {
-            let is_worker = req
-                .messages
-                .first()
-                .is_some_and(|m| m.text_concat().contains("STRICT_SCHEMA_WORKER"));
-            let target = if is_worker {
-                Arc::clone(&self.worker)
-            } else {
-                Arc::clone(&self.parent)
-            };
-            Box::pin(async move { target.stream(req, cancel).await })
-        }
-    }
-
-    let dir = std::env::temp_dir().join(format!("carnot-strict-tools-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("strict-tools");
     fs::write(
         dir.join("app.rs"),
         "fn alpha() -> i32 { 1 }\nfn beta() -> i32 { 2 }\n",
@@ -3605,13 +3287,11 @@ async fn e2e_adversarial_strict_schema_empty_defaults_on_all_core_tools() {
         "STRICT_WORKER_OK",
     )]));
 
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&dir)
         .subagent(true)
-        .provider(Arc::new(StrictSplit {
+        .provider(Arc::new(RoutedFaux {
             parent: Arc::clone(&parent_faux),
-            worker: worker_faux,
+            workers: vec![WorkerRoute::new("STRICT_SCHEMA_WORKER", worker_faux)],
         }))
         .build()
         .expect("build");
@@ -3687,8 +3367,7 @@ async fn e2e_adversarial_nested_fork_of_fork_and_mid_tool_sanitization() {
         }
     }
 
-    let dir = std::env::temp_dir().join(format!("carnot-nested-fork-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("nested-fork");
 
     let parent_faux = Arc::new(FauxProvider::new(vec![
         // Session A turn 1
@@ -3709,9 +3388,7 @@ async fn e2e_adversarial_nested_fork_of_fork_and_mid_tool_sanitization() {
         "Worker C saw Session A answer with zero orphan tool_use.",
     )]));
 
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&dir)
         .subagent(true)
         .provider(Arc::new(NestedSplit {
             parent: Arc::clone(&parent_faux),
@@ -3892,8 +3569,7 @@ async fn e2e_codemode_batches_tools_enforces_policy_guard_and_preserves_prefix_i
         ScriptedTurn::text("Batched safely via CodeMode."),
     ]));
 
-    let mut cfg1 = CarnotConfig::new(dir1.clone());
-    cfg1.modules.sandbox = false;
+    let cfg1 = offline_config(&dir1);
     let agent1 = CarnotBuilder::new(dir1.clone())
         .config(cfg1)
         .provider(Arc::clone(&faux1) as Arc<dyn carnot::Provider>)
@@ -3939,8 +3615,7 @@ async fn e2e_codemode_batches_tools_enforces_policy_guard_and_preserves_prefix_i
     );
 
     // Cross-CWD prefix invariance with `codemode(true)` must hold byte-for-byte.
-    let mut cfg2 = CarnotConfig::new(dir2.clone());
-    cfg2.modules.sandbox = false;
+    let cfg2 = offline_config(&dir2);
     let agent2 = CarnotBuilder::new(dir2.clone())
         .config(cfg2)
         .provider(Arc::new(FauxProvider::new(vec![ScriptedTurn::text("ok")])))
@@ -4018,8 +3693,7 @@ async fn e2e_goal_deterministic_and_independent_verifier_loop_preserves_prefix_i
     };
     let handle = carnot::GoalHandle::new(goal_cfg);
 
-    let mut cfg1 = CarnotConfig::new(dir1.clone());
-    cfg1.modules.sandbox = false;
+    let cfg1 = offline_config(&dir1);
     let agent1 = CarnotBuilder::new(dir1.clone())
         .config(cfg1)
         .provider(Arc::clone(&worker_faux) as Arc<dyn carnot::Provider>)
@@ -4033,8 +3707,7 @@ async fn e2e_goal_deterministic_and_independent_verifier_loop_preserves_prefix_i
         .expect("build goal agent");
 
     // Baseline agent WITHOUT GoalModule in a different workspace to prove 0-byte static prefix overhead!
-    let mut cfg2 = CarnotConfig::new(dir2.clone());
-    cfg2.modules.sandbox = false;
+    let cfg2 = offline_config(&dir2);
     let agent_plain = CarnotBuilder::new(dir2.clone())
         .config(cfg2)
         .provider(Arc::new(FauxProvider::new(vec![ScriptedTurn::text("ok")])))
@@ -4104,15 +3777,29 @@ async fn e2e_goal_deterministic_and_independent_verifier_loop_preserves_prefix_i
     let _ = fs::remove_dir_all(&dir2);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn e2e_bash_streams_live_tool_update_events_and_pty_roundtrip() {
-    let dir = std::env::temp_dir().join(format!("carnot-bash-live-pty-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    use std::io::Write as _;
+    let dir = workspace("bash-live-pty");
+    let fifo = dir.join("release");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("create output gate")
+            .success()
+    );
+    let mut gate = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fifo)
+        .expect("open gate");
     let faux = Arc::new(FauxProvider::new(vec![
         ScriptedTurn::tool_calls(vec![(
             "call-stream",
             "Bash",
-            json!({"command": "echo alpha-stream; sleep 0.2; echo beta-stream"}),
+            json!({"command": "echo alpha-stream; read -r line < release && echo beta-stream", "timeout": 5}),
         )]),
         ScriptedTurn::tool_calls(vec![(
             "call-pty",
@@ -4130,32 +3817,40 @@ async fn e2e_bash_streams_live_tool_update_events_and_pty_roundtrip() {
         .expect("build");
 
     let mut events = agent.subscribe();
-    let seen_updates: Arc<std::sync::Mutex<Vec<(String, String)>>> =
-        Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen_bg = Arc::clone(&seen_updates);
-    let collector = tokio::spawn(async move {
-        loop {
-            let env = events.next().await;
-            if let carnot::AgentEvent::ToolUpdate { call_id, message } = env.event {
-                seen_bg.lock().expect("lock").push((call_id, message));
-            }
-        }
-    });
-
-    let outcome = agent
-        .prompt("Run streaming command then PTY check")
-        .await
-        .expect("prompt");
-    assert_eq!(outcome.final_text, "Streamed and PTY verified.");
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    collector.abort();
-
-    let updates = seen_updates.lock().expect("lock").clone();
-    assert!(
-        updates
-            .iter()
-            .any(|(cid, msg)| cid == "call-stream" && msg.contains("alpha-stream")),
-        "expected live ToolUpdate for call-stream, got: {updates:?}"
+    let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        tokio::join!(
+            agent.prompt("Run streaming command then PTY check"),
+            async {
+                let mut saw_live_update = false;
+                loop {
+                    match events.next().await.event {
+                        carnot::AgentEvent::ToolUpdate { call_id, message }
+                            if call_id == "call-stream"
+                                && message.contains("alpha-stream")
+                                && !saw_live_update =>
+                        {
+                            assert!(!message.contains("beta-stream"), "{message}");
+                            saw_live_update = true;
+                            writeln!(gate, "continue").expect("release shell");
+                        }
+                        carnot::AgentEvent::ToolEnd {
+                            call_id, is_error, ..
+                        } if call_id == "call-stream" => {
+                            assert!(saw_live_update, "ToolUpdate must precede ToolEnd");
+                            assert!(!is_error, "streaming command failed");
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            },
+        )
+    })
+    .await
+    .expect("streaming and PTY round trip");
+    assert_eq!(
+        outcome.expect("prompt").final_text,
+        "Streamed and PTY verified."
     );
     let reqs = faux.recorded_requests();
     assert!(
@@ -4172,11 +3867,19 @@ async fn e2e_cassette_record_offline_replay_and_fork_at_turn_2() {
     let ws_rec = base.join("ws_record");
     let ws_replay = base.join("ws_replay_empty");
     let ws_fork = base.join("ws_fork");
-    fs::create_dir_all(&ws_rec).expect("mkdir rec");
-    fs::create_dir_all(&ws_replay).expect("mkdir replay");
-    fs::create_dir_all(&ws_fork).expect("mkdir fork");
-    fs::write(ws_rec.join("app.txt"), "version = 1\n").expect("write rec");
-    fs::write(ws_fork.join("app.txt"), "version = 1\n").expect("write fork");
+    for ws in [&ws_rec, &ws_replay, &ws_fork] {
+        fs::create_dir_all(ws).expect("create workspace");
+    }
+    for ws in [&ws_rec, &ws_fork] {
+        fs::write(ws.join("app.txt"), "version = 1\n").expect("seed app");
+    }
+    let builder = |workspace| {
+        CarnotBuilder::new(workspace)
+            .profile(carnot::Profile::Minimal)
+            .sandbox(false)
+            .persist_session(false)
+    };
+    let prompt = "Read app.txt and create out.txt";
     let cassette_path = base.join("session.cassette.jsonl");
 
     // 1. Record a 3-turn agent run (Read -> Write -> final answer) into a portable cassette.
@@ -4189,18 +3892,12 @@ async fn e2e_cassette_record_offline_replay_and_fork_at_turn_2() {
         )]),
         ScriptedTurn::text("Recorded run completed."),
     ]));
-    let rec_agent = CarnotBuilder::new(ws_rec.clone())
-        .profile(carnot::Profile::Minimal)
-        .sandbox(false)
-        .persist_session(false)
+    let rec_agent = builder(ws_rec.clone())
         .provider(Arc::clone(&rec_faux) as Arc<dyn carnot::Provider>)
         .record_cassette(cassette_path.clone())
         .build()
         .expect("build record agent");
-    let rec_out = rec_agent
-        .prompt("Read app.txt and create out.txt")
-        .await
-        .expect("rec prompt");
+    let rec_out = rec_agent.prompt(prompt).await.expect("rec prompt");
     assert_eq!(rec_out.final_text, "Recorded run completed.");
     assert_eq!(
         fs::read_to_string(ws_rec.join("out.txt")).expect("read out"),
@@ -4219,17 +3916,11 @@ async fn e2e_cassette_record_offline_replay_and_fork_at_turn_2() {
             ..carnot::ReplayConfig::default()
         },
     );
-    let replay_agent = CarnotBuilder::new(ws_replay.clone())
-        .profile(carnot::Profile::Minimal)
-        .sandbox(false)
-        .persist_session(false)
+    let replay_agent = builder(ws_replay.clone())
         .replay_handle(replay_handle.clone())
         .build()
         .expect("build replay agent");
-    let rep_out = replay_agent
-        .prompt("Read app.txt and create out.txt")
-        .await
-        .expect("replay prompt");
+    let rep_out = replay_agent.prompt(prompt).await.expect("replay prompt");
     assert_eq!(rep_out.final_text, "Recorded run completed.");
     assert_eq!(rep_out.metrics.total_usage.cost_usd, 0.0);
     assert!(
@@ -4265,19 +3956,13 @@ async fn e2e_cassette_record_offline_replay_and_fork_at_turn_2() {
             freeze_tools_after_fork: false,
         },
     );
-    let fork_agent = CarnotBuilder::new(ws_fork.clone())
-        .profile(carnot::Profile::Minimal)
-        .sandbox(false)
-        .persist_session(false)
+    let fork_agent = builder(ws_fork.clone())
         .model("claude-opus-5-5")
         .provider(Arc::clone(&fork_faux) as Arc<dyn carnot::Provider>)
         .replay_handle(fork_handle.clone())
         .build()
         .expect("build fork agent");
-    let fork_out = fork_agent
-        .prompt("Read app.txt and create out.txt")
-        .await
-        .expect("fork prompt");
+    let fork_out = fork_agent.prompt(prompt).await.expect("fork prompt");
     assert_eq!(fork_out.final_text, "Forked branch completed.");
     assert!(
         !ws_fork.join("out.txt").exists(),
@@ -4313,8 +3998,7 @@ async fn e2e_cassette_record_offline_replay_and_fork_at_turn_2() {
 #[cfg(feature = "ext-subagent")]
 #[tokio::test]
 async fn e2e_fork_with_another_model_is_rejected_before_a_cold_rewrite() {
-    let dir = std::env::temp_dir().join(format!("carnot-fork-guard-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("fork-guard");
     let faux = Arc::new(FauxProvider::new(vec![
         ScriptedTurn::tool_calls(vec![(
             "fg1",
@@ -4323,9 +4007,7 @@ async fn e2e_fork_with_another_model_is_rejected_before_a_cold_rewrite() {
         )]),
         ScriptedTurn::text("parent done"),
     ]));
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&dir)
         .subagent(true)
         .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
         .build()
@@ -4348,8 +4030,7 @@ async fn e2e_fork_with_another_model_is_rejected_before_a_cold_rewrite() {
 #[tokio::test]
 async fn e2e_subagent_role_sets_fresh_effort_and_fork_rejects_an_effort_override() {
     use carnot::ReasoningEffort::{High, Low, Max};
-    let dir = std::env::temp_dir().join(format!("carnot-sub-role-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("sub-role");
     fs::write(dir.join("AGENTS.md"), "Project rule: keep answers short.\n").expect("agents");
     let faux = Arc::new(FauxProvider::new(vec![
         // 1. Fork asking for another effort: refused before any child request.
@@ -4388,9 +4069,7 @@ async fn e2e_subagent_role_sets_fresh_effort_and_fork_rejects_an_effort_override
         ScriptedTurn::text("implementer report"),
         ScriptedTurn::text("parent done"),
     ]));
-    let agent = CarnotBuilder::new(dir.clone())
-        .sandbox(false)
-        .persist_session(false)
+    let agent = offline_agent(&dir)
         .subagent(true)
         .provider(Arc::clone(&faux) as Arc<dyn carnot::Provider>)
         .build()
@@ -4442,8 +4121,7 @@ async fn e2e_subagent_role_sets_fresh_effort_and_fork_rejects_an_effort_override
 
 #[tokio::test]
 async fn e2e_shell_only_keeps_bash_and_drops_file_tools() {
-    let dir = std::env::temp_dir().join(format!("carnot-shell-only-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&dir).expect("mkdir");
+    let dir = workspace("shell-only");
     let faux = Arc::new(FauxProvider::new(vec![
         ScriptedTurn::tool_calls(vec![(
             "b1",
@@ -4452,8 +4130,7 @@ async fn e2e_shell_only_keeps_bash_and_drops_file_tools() {
         )]),
         ScriptedTurn::text("done"),
     ]));
-    let mut cfg = CarnotConfig::new(dir.clone());
-    cfg.modules.sandbox = false;
+    let cfg = offline_config(&dir);
     let agent = CarnotBuilder::new(dir.clone())
         .shell_only(true)
         .config(cfg)

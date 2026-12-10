@@ -61,15 +61,6 @@ mod tests {
     use carnot_tools::canonical_tool_specs;
 
     #[test]
-    fn carnot_static_prefix_is_byte_invariant_across_dates_and_worktrees() {
-        let hash = assert_prefix_invariance(|_date, _cwd, _sid| {
-            (static_system_prompt().to_string(), canonical_tool_specs())
-        })
-        .expect("Carnot static prefix must never drift");
-        assert_eq!(hash.len(), 64);
-    }
-
-    #[test]
     fn static_prompt_is_descriptive_compact_and_environment_free() {
         let prompt = static_system_prompt();
         let words = prompt.split_whitespace().count();

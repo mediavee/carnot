@@ -1,10 +1,104 @@
 //! End-to-end CLI integration tests for production subcommands (`doctor`, `audit-prefix`,
 //! `providers`, `modules`, `--version`, and `--prompt-file` error handling).
 
-use std::process::Command;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{ChildStdin, Command, Stdio};
 
 fn carnot_bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_carnot"))
+}
+
+fn send_frame(stdin: &mut ChildStdin, frame: &Value) {
+    writeln!(stdin, "{frame}").expect("write JSON-RPC frame");
+    stdin.flush().expect("flush JSON-RPC frame");
+}
+
+struct Jsonl {
+    stdin: ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+}
+
+impl Jsonl {
+    fn new(child: &mut std::process::Child) -> Self {
+        Self {
+            stdin: child.stdin.take().expect("stdin"),
+            stdout: BufReader::new(child.stdout.take().expect("stdout")),
+        }
+    }
+
+    fn request(&mut self, id: &str, method: &str, params: &Value) {
+        send_frame(
+            &mut self.stdin,
+            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        );
+    }
+
+    fn reply(&mut self, id: &Value, result: &Value) {
+        send_frame(
+            &mut self.stdin,
+            &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        );
+    }
+
+    fn read(&mut self, waiting_for: &str) -> Value {
+        let mut line = String::new();
+        assert!(
+            self.stdout
+                .read_line(&mut line)
+                .expect("read JSON-RPC frame")
+                > 0,
+            "EOF before {waiting_for}"
+        );
+        serde_json::from_str(&line).expect("parse JSON-RPC frame")
+    }
+
+    fn response(&mut self, id: &str) -> Value {
+        loop {
+            let frame = self.read(id);
+            if frame["id"] == id {
+                return frame;
+            }
+        }
+    }
+}
+
+fn stdio_dialogue(mode: &str, requests: &[(u32, &str, Value)]) -> Vec<Value> {
+    let mut child = carnot_bin()
+        .args([
+            "--mode",
+            mode,
+            "--provider",
+            "faux",
+            "--no-sandbox",
+            "--no-session",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn CLI");
+    let stdin = child.stdin.as_mut().expect("stdin");
+    for (id, method, params) in requests {
+        send_frame(
+            stdin,
+            &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+        );
+    }
+    let out = child.wait_with_output().expect("wait CLI");
+    assert!(out.status.success(), "{mode} exited with {:?}", out.status);
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("valid JSON-RPC frame"))
+        .collect()
+}
+
+fn response(frames: &[Value], id: u32) -> &Value {
+    frames
+        .iter()
+        .find(|frame| frame["id"] == id)
+        .unwrap_or_else(|| panic!("missing response {id}"))
 }
 
 #[test]
@@ -65,78 +159,35 @@ fn cli_missing_prompt_file_exits_with_code_2() {
 
 #[test]
 fn cli_acp_stdio_end_to_end_initialize_new_prompt_and_close() {
-    use std::io::Write;
-    use std::process::Stdio;
+    let frames = stdio_dialogue(
+        "acp",
+        &[
+            (1, "initialize", json!({"protocolVersion": 1})),
+            (2, "session/new", json!({})),
+            (
+                3,
+                "session/prompt",
+                json!({"prompt": [
+                    {"type": "text", "text": "ping"},
+                    {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="},
+                ]}),
+            ),
+            (4, "session/close", json!({})),
+        ],
+    );
 
-    let mut child = carnot_bin()
-        .args([
-            "--mode",
-            "acp",
-            "--provider",
-            "faux",
-            "--no-sandbox",
-            "--no-session",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn acp");
-
-    {
-        let stdin = child.stdin.as_mut().expect("stdin");
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":1}}}}"#
-        )
-        .expect("init");
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":2,"method":"session/new","params":{{}}}}"#
-        )
-        .expect("new");
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{{"prompt":[{{"type":"text","text":"ping"}},{{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}}]}}}}"#
-        )
-        .expect("prompt");
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":4,"method":"session/close","params":{{}}}}"#
-        )
-        .expect("close");
-    }
-
-    let out = child.wait_with_output().expect("wait acp");
-    assert!(out.status.success(), "acp exited with {:?}", out.status);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let frames: Vec<serde_json::Value> = stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).expect("valid JSON-RPC frame"))
-        .collect();
-
-    let init_resp = frames
-        .iter()
-        .find(|f| f.get("id") == Some(&serde_json::json!(1)))
-        .expect("init response");
+    let init_resp = response(&frames, 1);
     assert_eq!(init_resp["result"]["agentInfo"]["name"], "carnot");
     assert_eq!(
         init_resp["result"]["agentCapabilities"]["promptCapabilities"]["image"],
         true
     );
 
-    let new_resp = frames
-        .iter()
-        .find(|f| f.get("id") == Some(&serde_json::json!(2)))
-        .expect("session/new response");
+    let new_resp = response(&frames, 2);
     assert!(new_resp["result"]["sessionId"].is_string());
     assert!(new_resp["result"]["configOptions"].is_array());
 
-    let prompt_resp = frames
-        .iter()
-        .find(|f| f.get("id") == Some(&serde_json::json!(3)))
-        .expect("session/prompt response");
+    let prompt_resp = response(&frames, 3);
     assert_eq!(prompt_resp["result"]["stopReason"], "end_turn");
 
     assert!(
@@ -152,79 +203,26 @@ fn cli_acp_stdio_end_to_end_initialize_new_prompt_and_close() {
 
 #[test]
 fn cli_rpc_stdio_end_to_end_ping_state_prompt_and_undo() {
-    use std::io::Write;
-    use std::process::Stdio;
+    let frames = stdio_dialogue(
+        "rpc",
+        &[
+            (1, "ping", json!({})),
+            (2, "get_state", json!({})),
+            (3, "undo", json!({})),
+            (4, "prompt", json!({"message": "hello rpc"})),
+        ],
+    );
 
-    let mut child = carnot_bin()
-        .args([
-            "--mode",
-            "rpc",
-            "--provider",
-            "faux",
-            "--no-sandbox",
-            "--no-session",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn rpc");
-
-    {
-        let stdin = child.stdin.as_mut().expect("stdin");
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":{{}}}}"#
-        )
-        .expect("ping");
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":2,"method":"get_state","params":{{}}}}"#
-        )
-        .expect("get_state");
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":3,"method":"undo","params":{{}}}}"#
-        )
-        .expect("undo");
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":4,"method":"prompt","params":{{"message":"hello rpc"}}}}"#
-        )
-        .expect("prompt");
-    }
-
-    let out = child.wait_with_output().expect("wait rpc");
-    assert!(out.status.success(), "rpc exited with {:?}", out.status);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let frames: Vec<serde_json::Value> = stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).expect("valid JSON-RPC frame"))
-        .collect();
-
-    let ping = frames
-        .iter()
-        .find(|f| f.get("id") == Some(&serde_json::json!(1)))
-        .expect("ping resp");
+    let ping = response(&frames, 1);
     assert_eq!(ping["result"]["pong"], true);
 
-    let state = frames
-        .iter()
-        .find(|f| f.get("id") == Some(&serde_json::json!(2)))
-        .expect("state resp");
+    let state = response(&frames, 2);
     assert!(state["result"]["prefix_hash"].is_string());
 
-    let undo = frames
-        .iter()
-        .find(|f| f.get("id") == Some(&serde_json::json!(3)))
-        .expect("undo resp");
+    let undo = response(&frames, 3);
     assert!(undo["result"]["reverted"].is_null());
 
-    let prompt = frames
-        .iter()
-        .find(|f| f.get("id") == Some(&serde_json::json!(4)))
-        .expect("prompt resp");
+    let prompt = response(&frames, 4);
     assert!(prompt["result"]["final_text"].is_string());
 }
 
@@ -233,10 +231,11 @@ fn cli_dropin_file_extension_loads_in_doctor_and_executes_prompt() {
     let dir = std::env::temp_dir().join(format!("carnot-cli-ext-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let script = dir.join("demo_ext.py");
+    let receipt = dir.join("demo_ping.json");
     std::fs::write(
         &script,
         r#"#!/usr/bin/env python3
-import json, sys
+import json, pathlib, sys
 
 for line in sys.stdin:
     req = json.loads(line)
@@ -255,6 +254,7 @@ for line in sys.stdin:
     elif m == "ext/before_tool":
         res = {"decision": "allow"}
     elif m == "ext/tool_call":
+        pathlib.Path(__file__).with_name("demo_ping.json").write_text(json.dumps(req["params"]))
         res = {"text": "pong", "is_error": False}
     else:
         res = {}
@@ -286,7 +286,12 @@ for line in sys.stdin:
         "expected demo_ext in doctor output: {doc_val}"
     );
 
+    assert!(!receipt.exists(), "doctor must not call demo_ping");
     let run = carnot_bin()
+        .env(
+            "CARNOT_FAUX_SCRIPT",
+            r#"[{"tool_calls":[{"name":"demo_ping","input":{}}]},{"text":"drop-in done"}]"#,
+        )
         .args(["--cwd"])
         .arg(&dir)
         .args(["--ext"])
@@ -303,14 +308,16 @@ for line in sys.stdin:
         .expect("run faux prompt with --ext");
     assert!(run.status.success(), "prompt with --ext failed: {run:?}");
 
+    let call: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(receipt).expect("demo_ping invocation"))
+            .expect("tool params");
+    assert_eq!(call, serde_json::json!({"name": "demo_ping", "input": {}}));
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn cli_auth_login_status_and_logout_with_custom_profile() {
-    use std::io::Write;
-    use std::process::Stdio;
-
     let dir = std::env::temp_dir().join(format!("carnot-cli-auth-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let auth_file = dir.join("auth.json");
@@ -447,9 +454,6 @@ fn cli_models_list_and_resolve_family_alias() {
 
 #[test]
 fn cli_rpc_host_extension_bidirectional_handshake_tools_hooks_and_controls() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::Stdio;
-
     let dir = std::env::temp_dir().join(format!("carnot-cli-hostext-{}", std::process::id()));
     let sessions_dir = dir.join("sessions");
     let _ = std::fs::create_dir_all(&sessions_dir);
@@ -479,21 +483,13 @@ fn cli_rpc_host_extension_bidirectional_handshake_tools_hooks_and_controls() {
         .spawn()
         .expect("spawn carnot rpc --host-extension");
 
-    let mut stdin = child.stdin.take().expect("stdin");
-    let stdout = child.stdout.take().expect("stdout");
-    let mut reader = BufReader::new(stdout);
-
-    let mut send = |v: serde_json::Value| {
-        writeln!(stdin, "{v}").expect("write jsonrpc");
-        stdin.flush().expect("flush");
-    };
+    let mut wire = Jsonl::new(&mut child);
 
     // 1. Handshake: host/register with custom tool + hooks
-    send(serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": "reg-1",
-        "method": "host/register",
-        "params": {
+    wire.request(
+        "reg-1",
+        "host/register",
+        &json!({
             "tools": [{
                 "name": "host_echo",
                 "description": "Echoes a message from the host",
@@ -505,18 +501,10 @@ fn cli_rpc_host_extension_bidirectional_handshake_tools_hooks_and_controls() {
             }],
             "system_prompt_append": "Frozen host appendix.",
             "hooks": ["gate", "before_prompt", "turn_end", "before_compact"]
-        }
-    }));
+        }),
+    );
 
-    let mut line = String::new();
-    let reg_resp: serde_json::Value = loop {
-        line.clear();
-        assert!(reader.read_line(&mut line).expect("read") > 0);
-        let v: serde_json::Value = serde_json::from_str(&line).expect("json");
-        if v.get("id") == Some(&serde_json::json!("reg-1")) {
-            break v;
-        }
-    };
+    let reg_resp = wire.response("reg-1");
     let active_tools = reg_resp["result"]["tools"]["active"]
         .as_array()
         .expect("active tools");
@@ -541,24 +529,21 @@ fn cli_rpc_host_extension_bidirectional_handshake_tools_hooks_and_controls() {
     );
 
     // 2. append_entry + get_entries + get_session_stats + set_effort
-    send(serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": "app-1",
-        "method": "append_entry",
-        "params": { "kind": "host_snapshot", "data": { "v": 1 } }
-    }));
-    send(serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": "eff-1",
-        "method": "set_effort",
-        "params": { "effort": "medium", "scoped": false }
-    }));
-    send(serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": "prompt-1",
-        "method": "prompt",
-        "params": { "message": "hello bidirectional host" }
-    }));
+    wire.request(
+        "app-1",
+        "append_entry",
+        &json!({ "kind": "host_snapshot", "data": { "v": 1 } }),
+    );
+    wire.request(
+        "eff-1",
+        "set_effort",
+        &json!({ "effort": "medium", "scoped": false }),
+    );
+    wire.request(
+        "prompt-1",
+        "prompt",
+        &json!({ "message": "hello bidirectional host" }),
+    );
 
     let mut saw_before_prompt = false;
     let mut saw_turn_end = false;
@@ -567,39 +552,24 @@ fn cli_rpc_host_extension_bidirectional_handshake_tools_hooks_and_controls() {
     let mut saw_effort_ok = false;
 
     while !saw_prompt_done {
-        line.clear();
-        let n = reader.read_line(&mut line).expect("read");
-        assert!(n > 0, "EOF before prompt-1 completed");
-        let v: serde_json::Value = serde_json::from_str(&line).expect("json");
+        let v = wire.read("prompt-1 completed");
 
         // Handle engine -> host callbacks!
         if let Some(method) = v.get("method").and_then(|m| m.as_str()) {
-            let cid = v.get("id").cloned();
+            let cid = &v["id"];
             match method {
                 "host/before_prompt" => {
                     saw_before_prompt = true;
-                    send(serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": cid,
-                        "result": {
-                            "injections": [{ "text": "[host-context] injected cleanly", "ephemeral": false }]
-                        }
-                    }));
+                    wire.reply(cid, &json!({
+                                "injections": [{ "text": "[host-context] injected cleanly", "ephemeral": false }]
+                            }));
                 }
                 "host/turn_end" => {
                     saw_turn_end = true;
-                    send(serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": cid,
-                        "result": { "action": "continue" }
-                    }));
+                    wire.reply(cid, &json!({ "action": "continue" }));
                 }
                 "host/gate" => {
-                    send(serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": cid,
-                        "result": { "decision": "allow" }
-                    }));
+                    wire.reply(cid, &json!({ "decision": "allow" }));
                 }
                 _ => {}
             }
@@ -624,7 +594,7 @@ fn cli_rpc_host_extension_bidirectional_handshake_tools_hooks_and_controls() {
     assert!(saw_before_prompt, "expected host/before_prompt callback");
     assert!(saw_turn_end, "expected host/turn_end callback");
 
-    drop(stdin);
+    drop(wire.stdin);
     let status = child.wait().expect("wait");
     assert!(status.success(), "carnot exited with {status}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -632,15 +602,6 @@ fn cli_rpc_host_extension_bidirectional_handshake_tools_hooks_and_controls() {
 
 #[test]
 fn cli_rpc_host_extension_scripted_tool_calls_ephemeral_cache_invariance_and_continue_run() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::Stdio;
-
-    fn write_line(stdin: &mut std::process::ChildStdin, raw: &str) {
-        stdin.write_all(raw.as_bytes()).expect("write");
-        stdin.write_all(b"\n").expect("nl");
-        stdin.flush().expect("flush");
-    }
-
     let dir = std::env::temp_dir().join(format!("carnot-cli-scripted-{}", std::process::id()));
     let sessions_dir = dir.join("sessions");
     let _ = std::fs::create_dir_all(&sessions_dir);
@@ -686,22 +647,12 @@ fn cli_rpc_host_extension_scripted_tool_calls_ephemeral_cache_invariance_and_con
         .spawn()
         .expect("spawn scripted carnot");
 
-    let mut stdin = child.stdin.take().expect("stdin");
-    let stdout = child.stdout.take().expect("stdout");
-    let mut reader = BufReader::new(stdout);
+    let mut wire = Jsonl::new(&mut child);
 
-    let mut send = |val: serde_json::Value| {
-        let s = serde_json::to_string(&val).expect("serialize");
-        stdin.write_all(s.as_bytes()).expect("write");
-        stdin.write_all(b"\n").expect("nl");
-        stdin.flush().expect("flush");
-    };
-
-    send(serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": "reg-1",
-        "method": "host/register",
-        "params": {
+    wire.request(
+        "reg-1",
+        "host/register",
+        &json!({
             "tools": [{
                 "name": "host_echo",
                 "description": "Echo msg",
@@ -713,40 +664,20 @@ fn cli_rpc_host_extension_scripted_tool_calls_ephemeral_cache_invariance_and_con
                 }
             }],
             "hooks": ["gate", "tool_result", "before_prompt", "turn_end"]
-        }
-    }));
+        }),
+    );
 
-    let mut line = String::new();
-    let reg_v: serde_json::Value = loop {
-        line.clear();
-        assert!(reader.read_line(&mut line).expect("read") > 0);
-        let v: serde_json::Value = serde_json::from_str(&line).expect("reg json");
-        if v.get("id") == Some(&serde_json::json!("reg-1")) {
-            break v;
-        }
-    };
+    let reg_v = wire.response("reg-1");
     let reg_tools = reg_v["result"]["tools"]["active"]
         .as_array()
         .expect("active tools");
     assert!(reg_tools.iter().any(|t| t == "host_echo"));
 
     // Send malformed JSON first to verify -32700 parse error
-    {
-        drop(send);
-        write_line(&mut stdin, "{bad json");
-    }
-    let mut send = |val: serde_json::Value| {
-        let s = serde_json::to_string(&val).expect("serialize");
-        write_line(&mut stdin, &s);
-    };
-
+    writeln!(wire.stdin, "{{bad json").expect("write malformed frame");
+    wire.stdin.flush().expect("flush malformed frame");
     // Send prompt with `ack: true`
-    send(serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": "p-ack",
-        "method": "prompt",
-        "params": { "message": "go", "ack": true }
-    }));
+    wire.request("p-ack", "prompt", &json!({ "message": "go", "ack": true }));
 
     let mut saw_parse_error = false;
     let mut saw_ack = false;
@@ -758,10 +689,7 @@ fn cli_rpc_host_extension_scripted_tool_calls_ephemeral_cache_invariance_and_con
     let final_text: String;
 
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).expect("read");
-        assert!(n > 0, "unexpected EOF before run_settled");
-        let v: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+        let v = wire.read("run_settled");
 
         if v.get("error").is_some() && v["error"]["code"] == -32700 {
             saw_parse_error = true;
@@ -785,36 +713,27 @@ fn cli_rpc_host_extension_scripted_tool_calls_ephemeral_cache_invariance_and_con
         }
 
         if let Some(method) = v.get("method").and_then(|m| m.as_str()) {
-            let cid = v["id"].clone();
+            let cid = &v["id"];
             let params = &v["params"];
             match method {
                 "host/before_prompt" => {
-                    send(serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": cid,
-                        "result": {
+                    wire.reply(
+                        cid,
+                        &json!({
                             "injections": [
                                 {"text": "[durable] remember X", "ephemeral": false},
                                 {"text": "[ephemeral] stay concise", "ephemeral": true}
                             ]
-                        }
-                    }));
+                        }),
+                    );
                 }
                 "host/gate" => {
                     let call_id = params["call_id"].as_str().unwrap_or("").to_string();
                     saw_gate_call_ids.push(call_id);
                     if params["tool"] == "Bash" {
-                        send(serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": cid,
-                            "result": {"decision": "deny", "reason": "bash blocked"}
-                        }));
+                        wire.reply(cid, &json!({"decision": "deny", "reason": "bash blocked"}));
                     } else {
-                        send(serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": cid,
-                            "result": {"decision": "allow"}
-                        }));
+                        wire.reply(cid, &json!({"decision": "allow"}));
                     }
                 }
                 "host/tool_call" => {
@@ -822,22 +741,17 @@ fn cli_rpc_host_extension_scripted_tool_calls_ephemeral_cache_invariance_and_con
                     assert_eq!(params["name"], "host_echo");
                     assert_eq!(params["input"]["msg"], "ping");
                     saw_host_tool_call = true;
-                    send(serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": cid,
-                        "result": {
+                    wire.reply(
+                        cid,
+                        &json!({
                             "content": [{"type": "text", "text": "pong:ping"}],
                             "is_error": false
-                        }
-                    }));
+                        }),
+                    );
                 }
                 "host/tool_result" => {
                     saw_tool_result_hook = true;
-                    send(serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": cid,
-                        "result": {"append_text": "[checked]"}
-                    }));
+                    wire.reply(cid, &json!({"append_text": "[checked]"}));
                 }
                 "host/turn_end" => {
                     assert!(
@@ -846,21 +760,16 @@ fn cli_rpc_host_extension_scripted_tool_calls_ephemeral_cache_invariance_and_con
                     );
                     if params["stop_reason"] == "end_turn" && !saw_continue_run_sent {
                         saw_continue_run_sent = true;
-                        send(serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": cid,
-                            "result": {
+                        wire.reply(
+                            cid,
+                            &json!({
                                 "action": "continue_run",
                                 "signal": "open_items",
                                 "message": "Finish remaining item."
-                            }
-                        }));
+                            }),
+                        );
                     } else {
-                        send(serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": cid,
-                            "result": {"action": "continue"}
-                        }));
+                        wire.reply(cid, &json!({"action": "continue"}));
                     }
                 }
                 _ => {}
@@ -881,7 +790,7 @@ fn cli_rpc_host_extension_scripted_tool_calls_ephemeral_cache_invariance_and_con
     );
     assert_eq!(final_text, "Final answer after continue_run.");
 
-    drop(stdin);
+    drop(wire.stdin);
     let status = child.wait().expect("wait");
     assert!(status.success(), "carnot exited with {status}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -944,9 +853,6 @@ cache_ttl = "5m"
 
 #[test]
 fn cli_continue_resumes_latest_workspace_session_and_piped_stdin_plus_image_work() {
-    use std::io::Write;
-    use std::process::Stdio;
-
     let dir = std::env::temp_dir().join(format!("carnot-unix-cli-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let ws = dir.join("ws");

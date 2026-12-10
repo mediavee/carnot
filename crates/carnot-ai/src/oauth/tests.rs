@@ -8,6 +8,12 @@ use tokio::net::TcpListener;
 use url::Url;
 use uuid::Uuid;
 
+fn auth_fixture(name: &str) -> (std::path::PathBuf, AuthStore) {
+    let dir = std::env::temp_dir().join(format!("carnot-oauth-{name}-{}", Uuid::new_v4()));
+    let store = AuthStore::open(dir.join("auth.json"));
+    (dir, store)
+}
+
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -46,8 +52,7 @@ fn pkce_pair_and_state_meet_rfc7636_lengths() {
 
 #[test]
 fn auth_store_atomic_roundtrip_and_redacted_debug() {
-    let dir = std::env::temp_dir().join(format!("carnot-oauth-test-{}", Uuid::new_v4()));
-    let store = AuthStore::open(dir.join("auth.json"));
+    let (dir, store) = auth_fixture("test");
 
     let saved =
         save_manual_token("openrouter", "sk-or-secret-token-123", &store).expect("save token");
@@ -74,39 +79,67 @@ fn auth_store_atomic_roundtrip_and_redacted_debug() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
-async fn standard_pkce_login_and_refresh_end_to_end() {
-    // Start a mock OAuth token endpoint on 127.0.0.1.
-    let mock_listener = TcpListener::bind(("127.0.0.1", 0))
+async fn oauth_server<const N: usize>(
+    responses: [(&'static str, &'static str); N],
+) -> (
+    String,
+    tokio::task::JoinHandle<Vec<String>>,
+    tokio::sync::watch::Receiver<usize>,
+) {
+    let (observed, responses_seen) = tokio::sync::watch::channel(0);
+    let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
-        .expect("bind mock");
-    let mock_addr = mock_listener.local_addr().expect("addr");
-    let server_task = tokio::spawn(async move {
-        for attempt in 0..2 {
-            let (mut s, _) = mock_listener.accept().await.expect("accept");
-            let mut buf = [0u8; 4096];
-            let n = s.read(&mut buf).await.expect("read");
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let body = if attempt == 0 {
-                assert!(req.contains("grant_type=authorization_code"));
-                assert!(req.contains("code=test-auth-code"));
-                assert!(req.contains("code_verifier="));
-                r#"{"access_token":"tok-initial","refresh_token":"ref-1","expires_in":1,"token_type":"Bearer"}"#
-            } else {
-                assert!(req.contains("grant_type=refresh_token"));
-                assert!(req.contains("refresh_token=ref-1"));
-                r#"{"access_token":"tok-refreshed","expires_in":3600,"token_type":"Bearer"}"#
-            };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        .expect("bind OAuth server");
+    let addr = listener.local_addr().expect("server address");
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::with_capacity(N);
+        for (status, body) in responses {
+            let (mut stream, _) = listener.accept().await.expect("OAuth request");
+            let (_, headers, request_body) =
+                crate::test_support::read_http_request(&mut stream).await;
+            requests.push(format!("{headers}{request_body}"));
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            s.write_all(resp.as_bytes()).await.expect("write");
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+            observed.send_replace(requests.len());
         }
+        requests
     });
+    (addr.to_string(), server, responses_seen)
+}
 
-    let dir = std::env::temp_dir().join(format!("carnot-oauth-pkce-{}", Uuid::new_v4()));
-    let store = AuthStore::open(dir.join("auth.json"));
+fn send_loopback_code(callback_url: &str, code: &str, state: Option<&str>) {
+    let mut url = Url::parse(callback_url).expect("callback URL");
+    url.query_pairs_mut().append_pair("code", code);
+    if let Some(state) = state {
+        url.query_pairs_mut().append_pair("state", state);
+    }
+    tokio::spawn(async move {
+        let _ = reqwest::get(url).await;
+    });
+}
+
+fn oauth_state(url: &str) -> String {
+    Url::parse(url)
+        .expect("authorization URL")
+        .query_pairs()
+        .find_map(|(name, value)| (name == "state").then(|| value.into_owned()))
+        .expect("state")
+}
+
+#[tokio::test]
+async fn standard_pkce_login_and_refresh_end_to_end() {
+    let (mock_addr, server_task, _) = oauth_server([
+        ("200 OK", r#"{"access_token":"tok-initial","refresh_token":"ref-1","expires_in":1,"token_type":"Bearer"}"#),
+        ("200 OK", r#"{"access_token":"tok-refreshed","expires_in":3600,"token_type":"Bearer"}"#),
+    ]).await;
+
+    let (dir, store) = auth_fixture("pkce");
     let cfg = OAuthConfig {
         flow: OAuthFlow::Pkce,
         authorize_url: Some("https://auth.example.test/authorize".into()),
@@ -131,13 +164,7 @@ async fn standard_pkce_login_and_refresh_end_to_end() {
                 url, callback_url, ..
             } = prompt
             {
-                let parsed = Url::parse(&url).expect("valid auth url");
-                let params: BTreeMap<String, String> = parsed.query_pairs().into_owned().collect();
-                let st = params.get("state").cloned().expect("state");
-                let hit_url = format!("{callback_url}?code=test-auth-code&state={st}");
-                tokio::spawn(async move {
-                    let _ = reqwest::get(&hit_url).await;
-                });
+                send_loopback_code(&callback_url, "test-auth-code", Some(&oauth_state(&url)));
             }
         },
         || unreachable!(),
@@ -157,31 +184,26 @@ async fn standard_pkce_login_and_refresh_end_to_end() {
     assert_eq!(persisted.access_token, "tok-refreshed");
     assert_eq!(persisted.refresh_token.as_deref(), Some("ref-1"));
 
-    server_task.await.expect("mock done");
+    let requests = server_task.await.expect("mock done");
+    for expected in [
+        "grant_type=authorization_code",
+        "code=test-auth-code",
+        "code_verifier=",
+    ] {
+        assert!(requests[0].contains(expected), "missing {expected}");
+    }
+    for expected in ["grant_type=refresh_token", "refresh_token=ref-1"] {
+        assert!(requests[1].contains(expected), "missing {expected}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn pkce_key_exchange_end_to_end() {
-    let mock_listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
-    let mock_addr = mock_listener.local_addr().expect("addr");
-    let server_task = tokio::spawn(async move {
-        let (mut s, _) = mock_listener.accept().await.expect("accept");
-        let mut buf = [0u8; 4096];
-        let n = s.read(&mut buf).await.expect("read");
-        let req = String::from_utf8_lossy(&buf[..n]);
-        assert!(req.contains("\"code\":\"or-code-99\""));
-        assert!(req.contains("\"code_challenge_method\":\"S256\""));
-        let body = r#"{"key":"sk-test-v1-live-key"}"#;
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        s.write_all(resp.as_bytes()).await.expect("write");
-    });
+    let (mock_addr, server_task, _) =
+        oauth_server([("200 OK", r#"{"key":"sk-test-v1-live-key"}"#)]).await;
 
-    let dir = std::env::temp_dir().join(format!("carnot-oauth-kx-{}", Uuid::new_v4()));
-    let store = AuthStore::open(dir.join("auth.json"));
+    let (dir, store) = auth_fixture("kx");
     let cfg = OAuthConfig {
         flow: OAuthFlow::PkceKeyExchange,
         authorize_url: Some("https://auth.example.test/auth".into()),
@@ -201,10 +223,7 @@ async fn pkce_key_exchange_end_to_end() {
         &opts,
         |prompt| {
             if let OAuthPrompt::OpenUrl { callback_url, .. } = prompt {
-                let hit_url = format!("{callback_url}?code=or-code-99");
-                tokio::spawn(async move {
-                    let _ = reqwest::get(&hit_url).await;
-                });
+                send_loopback_code(&callback_url, "or-code-99", None);
             }
         },
         || unreachable!(),
@@ -213,40 +232,21 @@ async fn pkce_key_exchange_end_to_end() {
     .expect("pkce key exchange");
 
     assert_eq!(tok.access_token, "sk-test-v1-live-key");
-    server_task.await.expect("server");
+    let requests = server_task.await.expect("server");
+    assert!(requests[0].contains(r#""code":"or-code-99""#));
+    assert!(requests[0].contains(r#""code_challenge_method":"S256""#));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn device_code_flow_handles_pending_and_succeeds() {
-    let mock_listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
-    let mock_addr = mock_listener.local_addr().expect("addr");
-    let server_task = tokio::spawn(async move {
-        for step in 0..3 {
-            let (mut s, _) = mock_listener.accept().await.expect("accept");
-            let mut buf = [0u8; 4096];
-            let _ = s.read(&mut buf).await.expect("read");
-            let (status, body) = match step {
-                0 => (
-                    "200 OK",
-                    r#"{"device_code":"dev-123","user_code":"ABCD-EFGH","verification_uri":"https://auth.example.test/device","expires_in":60,"interval":1}"#,
-                ),
-                1 => ("400 Bad Request", r#"{"error":"authorization_pending"}"#),
-                _ => (
-                    "200 OK",
-                    r#"{"access_token":"tok-device-ok","refresh_token":"ref-dev","expires_in":7200}"#,
-                ),
-            };
-            let resp = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            s.write_all(resp.as_bytes()).await.expect("write");
-        }
-    });
+    let (mock_addr, server_task, responses_seen) = oauth_server([
+        ("200 OK", r#"{"device_code":"dev-123","user_code":"ABCD-EFGH","verification_uri":"https://auth.example.test/device","expires_in":60,"interval":1}"#),
+        ("400 Bad Request", r#"{"error":"authorization_pending"}"#),
+        ("200 OK", r#"{"access_token":"tok-device-ok","refresh_token":"ref-dev","expires_in":7200}"#),
+    ]).await;
 
-    let dir = std::env::temp_dir().join(format!("carnot-oauth-dev-{}", Uuid::new_v4()));
-    let store = AuthStore::open(dir.join("auth.json"));
+    let (dir, store) = auth_fixture("dev");
     let cfg = OAuthConfig {
         flow: OAuthFlow::DeviceCode,
         device_authorization_url: Some(format!("http://{mock_addr}/device")),
@@ -260,7 +260,9 @@ async fn device_code_flow_handles_pending_and_succeeds() {
         ..Default::default()
     };
     let mut saw_user_code = false;
-    let tok = login_with_oauth(
+    let (prompted, prompt_rx) = tokio::sync::oneshot::channel();
+    let mut prompted = Some(prompted);
+    let login = login_with_oauth(
         "device-prov",
         &cfg,
         &store,
@@ -269,17 +271,67 @@ async fn device_code_flow_handles_pending_and_succeeds() {
             if let OAuthPrompt::DeviceCode { user_code, .. } = prompt {
                 assert_eq!(user_code, "ABCD-EFGH");
                 saw_user_code = true;
+                prompted
+                    .take()
+                    .expect("single prompt")
+                    .send(())
+                    .expect("clock driver");
             }
         },
         || unreachable!(),
-    )
-    .await
-    .expect("device flow");
+    );
+    let paused = std::cell::Cell::new(false);
+    let clock = async {
+        prompt_rx.await.expect("device prompt");
+        assert_eq!(
+            *responses_seen.borrow(),
+            1,
+            "authorization precedes token polling"
+        );
+        tokio::time::pause();
+        paused.set(true);
+        let start = std::time::Instant::now();
+        for expected in [2, 3] {
+            while *responses_seen.borrow() < expected {
+                // Yield to real socket I/O while the polling timer runs on the virtual clock.
+                let tick = std::time::Instant::now();
+                while tick.elapsed() < Duration::from_millis(1) {
+                    tokio::task::yield_now().await;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(3),
+                    "device poll stalled"
+                );
+                tokio::time::advance(Duration::from_millis(100)).await;
+            }
+        }
+        loop {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "final response stalled"
+            );
+            tokio::task::yield_now().await;
+        }
+    };
+    let token = tokio::select! {
+        token = login => token,
+        () = clock => unreachable!("clock drives polling until login completes"),
+    };
+    if paused.get() {
+        tokio::time::resume();
+    }
+    let tok = token.expect("device flow");
 
     assert!(saw_user_code);
     assert_eq!(tok.access_token, "tok-device-ok");
     assert_eq!(tok.refresh_token.as_deref(), Some("ref-dev"));
-    server_task.await.expect("server");
+    let requests = server_task.await.expect("server");
+    assert!(requests[0].starts_with("POST /device "), "{requests:?}");
+    assert!(requests[0].contains("client_id=dev-client"));
+    for request in &requests[1..] {
+        assert!(request.starts_with("POST /token "), "{request}");
+        assert!(request.contains("device_code=dev-123"), "{request}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -398,8 +450,7 @@ async fn shared_manager_deduplicates_concurrent_expiry_and_401_refreshes() {
         }
     });
 
-    let dir = std::env::temp_dir().join(format!("carnot-oauth-sf-{}", Uuid::new_v4()));
-    let store = AuthStore::open(dir.join("auth.json"));
+    let (dir, store) = auth_fixture("sf");
     let expiring = OAuthStoredToken {
         access_token: "tok-0".into(),
         refresh_token: Some("ref-0".into()),
@@ -458,8 +509,7 @@ async fn shared_manager_deduplicates_concurrent_expiry_and_401_refreshes() {
 
 #[test]
 fn auth_store_concurrent_saves_and_logout_during_refresh_are_safe() {
-    let dir = std::env::temp_dir().join(format!("carnot-oauth-lock-{}", Uuid::new_v4()));
-    let store = AuthStore::open(dir.join("auth.json"));
+    let (dir, store) = auth_fixture("lock");
 
     std::thread::scope(|scope| {
         for idx in 0..8 {
@@ -537,61 +587,19 @@ fn extract_code_parses_hash_state_and_rejects_mismatch() {
 
 #[tokio::test]
 async fn json_pkce_copy_code_and_json_refresh_match_anthropic_wire_format() {
-    let mock_listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("bind mock");
-    let mock_addr = mock_listener.local_addr().expect("addr");
-    let server_task = tokio::spawn(async move {
-        for attempt in 0..2 {
-            let (mut s, _) = mock_listener.accept().await.expect("accept");
-            let mut buf = [0u8; 4096];
-            let n = s.read(&mut buf).await.expect("read");
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let lower = req.to_ascii_lowercase();
-            assert!(
-                lower.contains("content-type: application/json"),
-                "JSON token encoding must send application/json: {req}"
-            );
-            let raw_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
-            let parsed: serde_json::Value =
-                serde_json::from_str(raw_body).expect("JSON token request body");
-            let body = if attempt == 0 {
-                assert_eq!(
-                    parsed["grant_type"], "authorization_code",
-                    "exchange grant_type"
-                );
-                assert_eq!(parsed["code"], "copied-code", "exchange code");
-                assert_eq!(
-                    parsed["redirect_uri"], "https://platform.claude.com/oauth/code/callback",
-                    "manual redirect uri"
-                );
-                assert!(
-                    parsed["state"].as_str().is_some_and(|st| !st.is_empty()),
-                    "exchange must include state when send_state_on_exchange is true"
-                );
-                assert!(
-                    parsed["code_verifier"]
-                        .as_str()
-                        .is_some_and(|v| v.len() == 64),
-                    "exchange must include PKCE verifier"
-                );
-                r#"{"access_token":"sk-ant-oat01-a","refresh_token":"ref-a","expires_in":3600}"#
-            } else {
-                assert_eq!(parsed["grant_type"], "refresh_token", "refresh grant_type");
-                assert_eq!(parsed["refresh_token"], "ref-a", "refresh token sent");
-                assert_eq!(parsed["client_id"], "anthropic-cid", "client_id sent");
-                r#"{"access_token":"sk-ant-oat01-b","expires_in":7200}"#
-            };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            s.write_all(resp.as_bytes()).await.expect("write");
-        }
-    });
+    let (mock_addr, server_task, _) = oauth_server([
+        (
+            "200 OK",
+            r#"{"access_token":"sk-ant-oat01-a","refresh_token":"ref-a","expires_in":3600}"#,
+        ),
+        (
+            "200 OK",
+            r#"{"access_token":"sk-ant-oat01-b","expires_in":7200}"#,
+        ),
+    ])
+    .await;
 
-    let dir = std::env::temp_dir().join(format!("carnot-oauth-json-{}", Uuid::new_v4()));
-    let store = AuthStore::open(dir.join("auth.json"));
+    let (dir, store) = auth_fixture("json");
     let mut extra_auth = BTreeMap::new();
     extra_auth.insert("code".into(), "true".into());
     let cfg = OAuthConfig {
@@ -669,7 +677,41 @@ async fn json_pkce_copy_code_and_json_refresh_match_anthropic_wire_format() {
         "refresh must preserve prior refresh_token when omitted"
     );
 
-    server_task.await.expect("server");
+    for (attempt, req) in server_task.await.expect("server").iter().enumerate() {
+        let lower = req.to_ascii_lowercase();
+        assert!(
+            lower.contains("content-type: application/json"),
+            "JSON token encoding must send application/json: {req}"
+        );
+        let raw_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed: serde_json::Value =
+            serde_json::from_str(raw_body).expect("JSON token request body");
+        if attempt == 0 {
+            assert_eq!(
+                parsed["grant_type"], "authorization_code",
+                "exchange grant_type"
+            );
+            assert_eq!(parsed["code"], "copied-code", "exchange code");
+            assert_eq!(
+                parsed["redirect_uri"], "https://platform.claude.com/oauth/code/callback",
+                "manual redirect uri"
+            );
+            assert!(
+                parsed["state"].as_str().is_some_and(|st| !st.is_empty()),
+                "exchange must include state when send_state_on_exchange is true"
+            );
+            assert!(
+                parsed["code_verifier"]
+                    .as_str()
+                    .is_some_and(|v| v.len() == 64),
+                "exchange must include PKCE verifier"
+            );
+        } else {
+            assert_eq!(parsed["grant_type"], "refresh_token", "refresh grant_type");
+            assert_eq!(parsed["refresh_token"], "ref-a", "refresh token sent");
+            assert_eq!(parsed["client_id"], "anthropic-cid", "client_id sent");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -680,24 +722,13 @@ async fn pkce_localhost_redirect_host_falls_back_when_preferred_port_is_busy() {
         .expect("busy port");
     let busy_port = busy.local_addr().expect("busy addr").port();
 
-    let mock_listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("bind mock");
-    let mock_addr = mock_listener.local_addr().expect("addr");
-    let server_task = tokio::spawn(async move {
-        let (mut s, _) = mock_listener.accept().await.expect("accept");
-        let mut buf = [0u8; 4096];
-        let _ = s.read(&mut buf).await.expect("read");
-        let body = r#"{"access_token":"tok-fb","refresh_token":"ref-fb","expires_in":3600}"#;
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        s.write_all(resp.as_bytes()).await.expect("write");
-    });
+    let (mock_addr, server_task, _) = oauth_server([(
+        "200 OK",
+        r#"{"access_token":"tok-fb","refresh_token":"ref-fb","expires_in":3600}"#,
+    )])
+    .await;
 
-    let dir = std::env::temp_dir().join(format!("carnot-oauth-fb-{}", Uuid::new_v4()));
-    let store = AuthStore::open(dir.join("auth.json"));
+    let (dir, store) = auth_fixture("fb");
     let cfg = OAuthConfig {
         flow: OAuthFlow::Pkce,
         authorize_url: Some("https://claude.ai/oauth/authorize".into()),
@@ -719,7 +750,10 @@ async fn pkce_localhost_redirect_host_falls_back_when_preferred_port_is_busy() {
         &store,
         &opts,
         |prompt| {
-            if let OAuthPrompt::OpenUrl { url, callback_url, .. } = prompt {
+            if let OAuthPrompt::OpenUrl {
+                url, callback_url, ..
+            } = prompt
+            {
                 assert!(
                     callback_url.starts_with("http://localhost:"),
                     "redirect_host must use localhost: {callback_url}"
@@ -730,23 +764,7 @@ async fn pkce_localhost_redirect_host_falls_back_when_preferred_port_is_busy() {
                     port, busy_port,
                     "must fall back to a free port when preferred port is busy"
                 );
-                let parsed = Url::parse(&url).expect("parse auth url");
-                let state = parsed
-                    .query_pairs()
-                    .find(|(k, _)| k == "state")
-                    .map(|(_, v)| v.into_owned())
-                    .expect("state");
-                tokio::spawn(async move {
-                    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
-                        .await
-                        .expect("connect cb");
-                    let req = format!(
-                        "GET /callback?code=cb-code&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n"
-                    );
-                    stream.write_all(req.as_bytes()).await.expect("write cb");
-                    let mut sink = [0u8; 512];
-                    let _ = stream.read(&mut sink).await;
-                });
+                send_loopback_code(&callback_url, "cb-code", Some(&oauth_state(&url)));
             }
         },
         || unreachable!("loopback callback should not read stdin"),
@@ -756,6 +774,7 @@ async fn pkce_localhost_redirect_host_falls_back_when_preferred_port_is_busy() {
 
     assert_eq!(tok.access_token, "tok-fb", "fallback token");
     drop(busy);
-    server_task.await.expect("server");
+    let requests = server_task.await.expect("server");
+    assert!(requests[0].contains("code=cb-code"));
     let _ = std::fs::remove_dir_all(&dir);
 }

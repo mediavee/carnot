@@ -48,4 +48,5 @@ tree-sitter-typescript = { workspace = true, optional = true }
 rustix.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true

@@ -101,48 +101,74 @@ async fn spilled_bash_output_redacts_secrets_before_writing_to_cas_disk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
-async fn live_progress_sink_receives_incremental_bash_output() {
+#[cfg(unix)]
+async fn run_two_stage_output(
+    prefix: &str,
+    suffix: &str,
+    redact: bool,
+) -> (ToolOutput, Vec<String>) {
+    use std::io::Write as _;
     let dir = std::env::temp_dir().join(format!("carnot-bash-stream-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     let mut cfg = carnot_core::CarnotConfig::new(dir.clone());
     cfg.modules.sandbox = false;
+    cfg.redact_cas_secrets = redact;
 
     let cas = Arc::new(CasStore::open(&dir).expect("cas"));
     let reg = crate::ToolRegistry::with_canonical_lid_tools(&cfg, cas);
     let bash = reg.get("Bash").expect("Bash");
-
-    let updates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let updates_cb = Arc::clone(&updates);
-    let sink: ToolProgressSink = Arc::new(move |msg: String| {
-        updates_cb.lock().expect("lock").push(msg);
+    let fifo = dir.join("release");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("create output gate")
+            .success()
+    );
+    let mut gate = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fifo)
+        .expect("open gate");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let sink: ToolProgressSink = Arc::new(move |message| {
+        let _ = tx.send(message);
     });
-
-    let out = bash
-        .execute_with_progress(
-            "call-stream-1",
-            json!({"command": "echo step-one; sleep 0.2; echo step-two"}),
-            CancellationToken::new(),
+    let cancel = CancellationToken::new();
+    let (out, first) = tokio::join!(
+        bash.execute_with_progress(
+            "call-stream",
+            json!({"command": format!("{prefix}; read -r line < release && {suffix}"), "timeout": 5}),
+            cancel.clone(),
             Some(sink),
-        )
-        .await
-        .expect("run");
-    assert!(!out.is_error, "command failed: {}", out.text_only());
-    let seen = updates.lock().expect("lock").clone();
-    assert!(
-        !seen.is_empty(),
-        "expected at least one live progress update"
+        ),
+        async {
+            let first = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+            writeln!(gate, "continue").expect("release shell");
+            first.expect("live output before shell exit").expect("progress message")
+        }
     );
-    assert!(
-        seen.iter().any(|m| m.contains("step-one")),
-        "expected step-one in live updates: {seen:?}"
-    );
-    assert!(
-        seen.iter().any(|m| m.contains("step-two")),
-        "expected step-two in live updates: {seen:?}"
-    );
-
+    let mut seen = vec![first];
+    while let Ok(message) = rx.try_recv() {
+        seen.push(message);
+    }
     let _ = std::fs::remove_dir_all(&dir);
+    (out.expect("run"), seen)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_progress_sink_receives_incremental_bash_output() {
+    let (out, seen) = run_two_stage_output("echo step-one", "echo step-two", false).await;
+    assert!(!out.is_error, "command failed: {}", out.text_only());
+    assert!(
+        seen[0].contains("step-one") && !seen[0].contains("step-two"),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().skip(1).any(|m| m.contains("step-two")),
+        "{seen:?}"
+    );
 }
 
 #[tokio::test]
@@ -208,8 +234,10 @@ async fn pty_mode_provides_real_tty_and_accepts_interactive_stdin() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn timeout_kills_process_group_via_native_syscall() {
+    use rustix::process::{Pid, Signal, kill_process, test_kill_process};
     let dir = std::env::temp_dir().join(format!("carnot-bash-kill-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     let mut cfg = carnot_core::CarnotConfig::new(dir.clone());
@@ -218,17 +246,51 @@ async fn timeout_kills_process_group_via_native_syscall() {
     let cas = Arc::new(CasStore::open(&dir).expect("cas"));
     let reg = crate::ToolRegistry::with_canonical_lid_tools(&cfg, cas);
     let bash = reg.get("Bash").expect("Bash");
-
-    let out = bash
-        .execute(
-            json!({"command": "sleep 30", "timeout": 1}),
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let sink: ToolProgressSink = Arc::new(move |message| {
+        let _ = tx.send(message);
+    });
+    // The trap lets Bash reap the descendant before exiting when both receive SIGTERM.
+    let command = r#"sleep 60 & child=$!; trap 'wait "$child"; exit 0' TERM; printf 'READY:%s\n' "$child"; wait "$child""#;
+    let (out, pid) = tokio::join!(
+        bash.execute_with_progress(
+            "group-timeout",
+            json!({"command": command, "timeout": 30}),
             CancellationToken::new(),
-        )
-        .await
-        .expect("timeout run");
+            Some(sink),
+        ),
+        async {
+            let line = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("startup timeout")
+                .expect("startup marker");
+            let pid = Pid::from_raw(
+                line.trim()
+                    .strip_prefix("READY:")
+                    .expect("READY marker")
+                    .parse()
+                    .expect("descendant PID"),
+            )
+            .expect("valid PID");
+            test_kill_process(pid).expect("descendant is alive before timeout");
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(30)).await;
+            tokio::time::resume();
+            pid
+        }
+    );
+    let state = test_kill_process(pid);
+    if state.is_ok() {
+        let _ = kill_process(pid, Signal::KILL);
+    }
+    let out = out.expect("timeout run");
     assert!(out.is_error, "timeout must mark error");
     assert_eq!(out.details["exit_code"], 124, "timeout exit code 124");
-
+    assert_eq!(
+        state,
+        Err(rustix::io::Errno::SRCH),
+        "descendant {pid:?} survived"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -262,43 +324,21 @@ async fn pty_mode_works_under_macos_seatbelt_sandbox() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn live_progress_sink_redacts_secrets_before_emitting() {
-    let dir =
-        std::env::temp_dir().join(format!("carnot-bash-live-redact-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let mut cfg = carnot_core::CarnotConfig::new(dir.clone());
-    cfg.modules.sandbox = false;
-    cfg.redact_cas_secrets = true;
-
-    let cas = Arc::new(CasStore::open(&dir).expect("cas"));
-    let reg = crate::ToolRegistry::with_canonical_lid_tools(&cfg, cas);
-    let bash = reg.get("Bash").expect("Bash");
-
-    let updates: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let updates_cb = Arc::clone(&updates);
-    let sink: ToolProgressSink = Arc::new(move |msg: String| {
-        updates_cb.lock().expect("lock").push(msg);
-    });
-
     let secret = "sk-ant-api03-liveprogresssecretvalue1234567890";
-    let cmd = format!("printf 'TOKEN=%s\\n' '{secret}'; sleep 0.2; echo done");
-    let out = bash
-        .execute_with_progress(
-            "call-live-redact",
-            json!({"command": cmd}),
-            CancellationToken::new(),
-            Some(sink),
-        )
-        .await
-        .expect("run");
+    let (out, seen) = run_two_stage_output(
+        &format!("printf 'TOKEN=%s\\n' '{secret}'"),
+        "echo done",
+        true,
+    )
+    .await;
     assert!(!out.is_error, "command failed: {}", out.text_only());
     assert!(
         !out.text_only().contains(secret),
         "final output must redact secret"
     );
-    let seen = updates.lock().expect("lock").clone();
-    assert!(!seen.is_empty(), "expected live progress updates");
     for msg in &seen {
         assert!(
             !msg.contains(secret),
@@ -306,9 +346,7 @@ async fn live_progress_sink_redacts_secrets_before_emitting() {
         );
     }
     assert!(
-        seen.iter().any(|m| m.contains("[REDACTED:ANTHROPIC_KEY]")),
-        "expected redacted marker in live updates: {seen:?}"
+        seen[0].contains("[REDACTED:ANTHROPIC_KEY]"),
+        "expected redaction in first update: {seen:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

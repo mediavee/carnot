@@ -701,17 +701,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_prompt_combines_flag_and_piped_stdin() {
-        let cli = Cli::try_parse_from(["carnot", "-p", "review this diff"]).expect("parse");
-        let combined = resolve_one_shot_prompt(&cli, false, || Ok("diff --git a/x b/x".into()))
-            .expect("ok")
-            .expect("some");
-        assert_eq!(combined, "review this diff\n\ndiff --git a/x b/x");
-
-        let tty = resolve_one_shot_prompt(&cli, true, || unreachable!("should not read tty"))
-            .expect("ok")
-            .expect("some");
-        assert_eq!(tty, "review this diff");
+    fn resolve_prompt_uses_flag_and_non_tty_stdin() {
+        for (flag, tty, expected) in [
+            (None, false, Some("diff --git a/x b/x\n")),
+            (None, true, None),
+            (
+                Some("review"),
+                false,
+                Some("review\n\ndiff --git a/x b/x\n"),
+            ),
+            (Some("review"), true, Some("review")),
+        ] {
+            let args = ["carnot"]
+                .into_iter()
+                .chain(flag.into_iter().flat_map(|prompt| ["-p", prompt]));
+            let cli = Cli::try_parse_from(args).expect("parse");
+            let prompt = resolve_one_shot_prompt(&cli, tty, || {
+                assert!(!tty, "should not read tty");
+                Ok("diff --git a/x b/x\n".into())
+            })
+            .expect("resolve prompt");
+            assert_eq!(prompt.as_deref(), expected, "flag={flag:?}, tty={tty}");
+        }
     }
 
     #[test]
@@ -722,18 +733,6 @@ mod tests {
                 .expect("parse")
                 .shell_only
         );
-    }
-
-    #[test]
-    fn resolve_prompt_reads_standalone_piped_stdin() {
-        let cli = Cli::try_parse_from(["carnot"]).expect("parse");
-        let piped = resolve_one_shot_prompt(&cli, false, || Ok("fix cargo test\n".into()))
-            .expect("ok")
-            .expect("some");
-        assert_eq!(piped, "fix cargo test\n");
-
-        let empty_tty = resolve_one_shot_prompt(&cli, true, || unreachable!()).expect("ok");
-        assert!(empty_tty.is_none());
     }
 
     #[test]

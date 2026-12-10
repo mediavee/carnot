@@ -1280,46 +1280,96 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    // Give each test its own inherited environment without mutating the test runner's.
+    fn runs_with_inherited_env(test: &str, vars: &[(&str, &str)]) -> bool {
+        const CHILD: &str = "CARNOT_TEST_ENV_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(test) {
+            for &(key, value) in vars {
+                assert_eq!(std::env::var(key).as_deref(), Ok(value), "fixture {key}");
+            }
+            return true;
+        }
+
+        let out = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, test)
+            .envs(vars.iter().copied())
+            .output()
+            .expect("run test in child");
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "child test failed: {out:?}"
+        );
+        false
+    }
+
     #[tokio::test]
     async fn scrubs_github_token_and_ssh_auth_sock_and_zshenv() {
-        if !detect_sandbox_backend().available {
+        if !runs_with_inherited_env(
+            "tests::scrubs_github_token_and_ssh_auth_sock_and_zshenv",
+            &[
+                ("ANTHROPIC_API_KEY", "dummy-provider-key"),
+                ("GITHUB_TOKEN", "dummy-github-token"),
+                ("SSH_AUTH_SOCK", "/dummy-agent.sock"),
+                ("ZDOTDIR", "/dummy-dotfiles"),
+            ],
+        ) {
             return;
         }
         let dir = std::env::temp_dir().join(format!("carnot-sb-env-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let policy = SandboxPolicy::for_workspace(dir.clone(), true, false);
+        let script = r#"printf '%s|%s|%s|%s' "$ANTHROPIC_API_KEY" "$GITHUB_TOKEN" "$SSH_AUTH_SOCK" "$ZDOTDIR""#;
+        let backend = detect_sandbox_backend();
+        let use_sandbox = backend.available && backend.backend != "landlock";
+        let mut cmd = if use_sandbox {
+            build_sandboxed_shell(&policy, script, &BTreeMap::new()).expect("sandboxed shell")
+        } else {
+            let mut cmd = Command::new(resolve_shell_binary());
+            cmd.args(["-c", script]);
+            apply_safe_env(&mut cmd, &BTreeMap::new());
+            cmd
+        };
+        let out = cmd.output().await.expect("run");
+        assert!(out.status.success(), "{out:?}");
+        let isolated = dir.join(".carnot/tmp/zdotdir");
+        let zdotdir = if use_sandbox {
+            isolated.to_str().expect("UTF-8")
+        } else {
+            ""
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("|||{zdotdir}")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unsandboxed_preserves_runtime_env_scrubs_configured_keys_and_runs_bash() {
+        if !runs_with_inherited_env(
+            "tests::unsandboxed_preserves_runtime_env_scrubs_configured_keys_and_runs_bash",
+            &[
+                ("CARNOT_TEST_RUNTIME_VAR", "preserved_ok"),
+                ("CARNOT_TEST_SECRET_KEY", "dummy-configured-secret"),
+            ],
+        ) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("carnot-unsb-env-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let policy = SandboxPolicy::for_workspace(dir.clone(), false, true)
+            .with_scrubbed_env_vars(vec!["CARNOT_TEST_SECRET_KEY".into()]);
         let out = build_sandboxed_shell(
             &policy,
-            "printf '%s|%s|%s' \"$ANTHROPIC_API_KEY\" \"$GITHUB_TOKEN\" \"$SSH_AUTH_SOCK\"",
+            r#"set -o pipefail; [[ -n "$CARNOT_TEST_RUNTIME_VAR" ]] && printf '%s|%s' "$CARNOT_TEST_RUNTIME_VAR" "${CARNOT_TEST_SECRET_KEY:-}""#,
             &BTreeMap::new(),
         )
         .expect("cmd")
         .output()
         .await
         .expect("run");
-        assert!(out.status.success());
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "||");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn unsandboxed_preserves_runtime_env_scrubs_configured_keys_and_runs_bash() {
-        let dir = std::env::temp_dir().join(format!("carnot-unsb-env-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let policy = SandboxPolicy::for_workspace(dir.clone(), false, true)
-            .with_scrubbed_env_vars(vec!["CARNOT_TEST_SECRET_KEY".into()]);
-        let mut extra = BTreeMap::new();
-        extra.insert("CARNOT_TEST_RUNTIME_VAR".into(), "preserved_ok".into());
-        let out = build_sandboxed_shell(
-            &policy,
-            "set -o pipefail; [[ -n \"$CARNOT_TEST_RUNTIME_VAR\" ]] && printf '%s|%s' \"$CARNOT_TEST_RUNTIME_VAR\" \"${CARNOT_TEST_SECRET_KEY:-}\"",
-            &extra,
-        )
-        .expect("cmd")
-        .output()
-        .await
-        .expect("run");
-        assert!(out.status.success());
+        assert!(out.status.success(), "{out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "preserved_ok|");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1648,13 +1698,25 @@ mod tests {
         std::fs::create_dir_all(&ws).expect("mkdir");
         std::fs::write(&ca, "-----BEGIN CERTIFICATE-----\n").expect("ca");
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let port = listener.local_addr().expect("addr").port();
-        let handle = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                use std::io::Write as _;
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
-            }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let port = listener.local_addr().expect("proxy addr").port();
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind second port");
+        let other_port = other.local_addr().expect("other addr").port();
+        let reply = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let (mut stream, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                    .await
+                    .expect("proxy connection timeout")
+                    .expect("accept proxy connection");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await
+                .expect("proxy response");
         });
 
         let policy = SandboxPolicy::for_workspace(ws.clone(), true, false)
@@ -1671,17 +1733,35 @@ mod tests {
             }));
 
         let script = format!(
-            "printf '%s|%s|%s\n' \"$HTTPS_PROXY\" \"$NO_PROXY\" \"$SSL_CERT_FILE\"; \
-             (echo SECRET > new_dir_env_test.tmp && mv new_dir_env_test.tmp .env) 2>/dev/null && echo NEW_ENV:OPEN || echo NEW_ENV:BLOCKED; \
-             /usr/bin/python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\", {port}), 2); print(\"PROXY:\" + s.recv(64).decode().splitlines()[0]); s.close()'"
+            r#"printf '%s|%s|%s\n' "$HTTPS_PROXY" "$NO_PROXY" "$SSL_CERT_FILE"
+(echo SECRET > new_dir_env_test.tmp && mv new_dir_env_test.tmp .env) 2>/dev/null && echo NEW_ENV:OPEN || echo NEW_ENV:BLOCKED
+/usr/bin/python3 -c '
+import errno, socket
+with socket.create_connection(("127.0.0.1", {port}), 2) as s:
+    print("PROXY:" + s.makefile().readline().strip())
+try:
+    with socket.create_connection(("127.0.0.1", {other_port}), 2):
+        raise AssertionError("second loopback port was reachable")
+except OSError as e:
+    assert e.errno in (errno.EPERM, errno.EACCES), e
+    print("OTHER_PORT:DENIED")
+'"#
         );
         let out = build_sandboxed_shell(&policy, &script, &BTreeMap::new())
             .expect("cmd")
             .output()
             .await
             .expect("run");
-        let _ = handle.join();
+        assert!(out.status.success(), "{out:?}");
+        reply.await.expect("proxy server");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), other.accept())
+                .await
+                .is_err(),
+            "a connection was queued on the denied listener"
+        );
         let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("OTHER_PORT:DENIED"), "{stdout}");
         let ca_canon = ca.canonicalize().unwrap_or(ca);
         assert!(
             stdout.contains(&format!(

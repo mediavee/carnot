@@ -698,8 +698,36 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn read_http_request(stream: &mut TcpStream) -> (String, HashMap<String, String>, Value) {
+        let mut reader = BufReader::new(stream);
+        let mut start = String::new();
+        reader.read_line(&mut start).await.expect("request line");
+        let mut headers = HashMap::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.expect("header line") == 0 || line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').expect("header name and value");
+            headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+        }
+        let len = headers
+            .get("content-length")
+            .map_or(0, |value| value.parse::<usize>().expect("Content-Length"));
+        let mut body = vec![0; len];
+        reader
+            .read_exact(&mut body)
+            .await
+            .expect("read request body");
+        (
+            start,
+            headers,
+            serde_json::from_slice(&body).unwrap_or(Value::Null),
+        )
+    }
 
     /// Proves MCP `2026-07-28` stateless stdio + MRTR `input_required` + Tasks `tasks/get` +
     /// 12-way lock-free multiplexing + persisted `ProtocolEra` warm zero-cold-start cache!
@@ -881,38 +909,13 @@ for line in sys.stdin:
 
         let srv_task = tokio::spawn(async move {
             for _ in 0..4 {
-                let Ok((stream, _)) = listener.accept().await else {
+                let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
                 let rc = Arc::clone(&rc);
                 tokio::spawn(async move {
-                    let (r, mut w) = stream.into_split();
-                    let mut br = BufReader::new(r);
-                    let mut line = String::new();
-                    let _ = br.read_line(&mut line).await;
-                    let mut headers = HashMap::new();
-                    let mut cl = 0usize;
-                    loop {
-                        let mut h = String::new();
-                        let _ = br.read_line(&mut h).await;
-                        if h.trim().is_empty() {
-                            break;
-                        }
-                        if let Some((k, v)) = h.split_once(':') {
-                            let lk = k.trim().to_ascii_lowercase();
-                            if lk == "content-length" {
-                                cl = v.trim().parse().unwrap_or(0);
-                            }
-                            headers.insert(lk, v.trim().to_string());
-                        }
-                    }
-                    let mut body = vec![0u8; cl];
-                    if cl > 0 {
-                        use tokio::io::AsyncReadExt;
-                        let _ = br.read_exact(&mut body).await;
-                    }
+                    let (_, headers, req) = read_http_request(&mut stream).await;
                     rc.fetch_add(1, Ordering::Relaxed);
-                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
                     let id = req.get("id").and_then(Value::as_u64).unwrap_or(1);
 
@@ -948,7 +951,7 @@ for line in sys.stdin:
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                             payload.len()
                         );
-                        let _ = w.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(resp.as_bytes()).await;
                     } else if method == "tools/call" {
                         assert_eq!(headers.get("mcp-name").map(String::as_str), Some("greet"));
                         let tenant_hdr =
@@ -967,7 +970,7 @@ for line in sys.stdin:
                             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
                             sse.len()
                         );
-                        let _ = w.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(resp.as_bytes()).await;
                     }
                 });
             }
@@ -1021,37 +1024,12 @@ for line in sys.stdin:
 
         let srv_task = tokio::spawn(async move {
             for _ in 0..6 {
-                let Ok((stream, _)) = listener.accept().await else {
+                let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
                 tokio::spawn(async move {
-                    let (r, mut w) = stream.into_split();
-                    let mut br = BufReader::new(r);
-                    let mut line = String::new();
-                    let _ = br.read_line(&mut line).await;
-                    let mut cl = 0usize;
-                    let mut has_session = false;
-                    loop {
-                        let mut h = String::new();
-                        let _ = br.read_line(&mut h).await;
-                        if h.trim().is_empty() {
-                            break;
-                        }
-                        if let Some((k, v)) = h.split_once(':') {
-                            if k.eq_ignore_ascii_case("content-length") {
-                                cl = v.trim().parse().unwrap_or(0);
-                            }
-                            if k.eq_ignore_ascii_case("mcp-session-id") {
-                                has_session = true;
-                            }
-                        }
-                    }
-                    let mut body = vec![0u8; cl];
-                    if cl > 0 {
-                        use tokio::io::AsyncReadExt;
-                        let _ = br.read_exact(&mut body).await;
-                    }
-                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let (_, headers, req) = read_http_request(&mut stream).await;
+                    let has_session = headers.contains_key("mcp-session-id");
                     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
                     let id = req.get("id").and_then(Value::as_u64).unwrap_or(1);
 
@@ -1061,9 +1039,9 @@ for line in sys.stdin:
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-99\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                             payload.len()
                         );
-                        let _ = w.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(resp.as_bytes()).await;
                     } else if method == "notifications/initialized" {
-                        let _ = w.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        let _ = stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                     } else if !has_session {
                         // Official TypeScript/Python legacy MCP SDKs return HTTP 400 with a JSON-RPC `-32000` body.
                         let err_body = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Bad Request: No valid session ID provided"}}).to_string();
@@ -1071,14 +1049,14 @@ for line in sys.stdin:
                             "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
                             err_body.len()
                         );
-                        let _ = w.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(resp.as_bytes()).await;
                     } else if method == "tools/list" {
                         let payload = json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"legacy_ping","description":"ok","inputSchema":{"type":"object"}}]}}).to_string();
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                             payload.len()
                         );
-                        let _ = w.write_all(resp.as_bytes()).await;
+                        let _ = stream.write_all(resp.as_bytes()).await;
                     }
                 });
             }
@@ -1115,8 +1093,6 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn legacy_sse_2024_11_05_connect_list_and_call() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
         use tokio::sync::broadcast;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1131,10 +1107,8 @@ for line in sys.stdin:
                 };
                 let tx = sse_tx_srv.clone();
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 16384];
-                    let n = stream.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                    if req.starts_with("GET /sse") {
+                    let (start, _, val) = read_http_request(&mut stream).await;
+                    if start.starts_with("GET /sse") {
                         let mut rx = tx.subscribe();
                         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\nevent: endpoint\ndata: /messages?sessionId=s1\n\n";
                         if stream.write_all(head.as_bytes()).await.is_err() {
@@ -1145,9 +1119,7 @@ for line in sys.stdin:
                                 break;
                             }
                         }
-                    } else if req.starts_with("POST /messages") {
-                        let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
-                        let val: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                    } else if start.starts_with("POST /messages") {
                         let id = val.get("id").and_then(Value::as_u64);
                         let method = val.get("method").and_then(Value::as_str).unwrap_or("");
                         let ack = "HTTP/1.1 202 Accepted\r\nContent-Length: 8\r\nConnection: close\r\n\r\nAccepted";

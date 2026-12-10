@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 description = "Multi-provider streaming LLM adapters and model catalog for Carnot"
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true
 

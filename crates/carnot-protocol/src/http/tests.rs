@@ -15,22 +15,27 @@ async fn send_raw(addr: std::net::SocketAddr, req: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-#[tokio::test]
-async fn http_server_enforces_bearer_auth_csrf_and_streams_events() {
+async fn start_server(
+    token: &str,
+    reply: &str,
+) -> (
+    std::path::PathBuf,
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<()>,
+    Arc<Agent>,
+) {
     let dir = std::env::temp_dir().join(format!("carnot-http-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     let mut cfg = CarnotConfig::new(dir.clone());
     cfg.modules.sandbox = false;
     let cas = Arc::new(CasStore::open(&dir).expect("cas"));
     let tools = ToolRegistry::with_canonical_lid_tools(&cfg, cas);
-    let faux = Arc::new(FauxProvider::new(vec![ScriptedTurn::text(
-        "hello from http",
-    )]));
+    let faux = Arc::new(FauxProvider::new(vec![ScriptedTurn::text(reply)]));
     let agent = Arc::new(Agent::new(cfg, faux, tools, Vec::new(), false).expect("agent"));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
-    let tok: Arc<str> = Arc::from("secret-test-token");
+    let tok: Arc<str> = Arc::from(token);
     let broker = ChannelInteractionBroker::new(Arc::clone(&agent));
     let ag_bg = Arc::clone(&agent);
     let br_bg = Arc::clone(&broker);
@@ -47,6 +52,13 @@ async fn http_server_enforces_bearer_auth_csrf_and_streams_events() {
             });
         }
     });
+
+    (dir, addr, srv, agent)
+}
+
+#[tokio::test]
+async fn http_server_enforces_bearer_auth_csrf_and_streams_events() {
+    let (dir, addr, srv, _) = start_server("secret-test-token", "hello from http").await;
 
     // 1. Missing Bearer token -> 401 Unauthorized
     let r401 = send_raw(addr, "GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
@@ -234,34 +246,7 @@ fn constant_time_eq_handles_equal_mismatch_length_and_empty() {
 
 #[tokio::test]
 async fn http_server_handles_fragmented_tcp_writes_csrf_origins_oversized_headers_and_sse_replay() {
-    let dir = std::env::temp_dir().join(format!("carnot-http-hardened-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let mut cfg = CarnotConfig::new(dir.clone());
-    cfg.modules.sandbox = false;
-    let cas = Arc::new(CasStore::open(&dir).expect("cas"));
-    let tools = ToolRegistry::with_canonical_lid_tools(&cfg, cas);
-    let faux = Arc::new(FauxProvider::new(vec![ScriptedTurn::text("fragmented ok")]));
-    let agent = Arc::new(Agent::new(cfg, faux, tools, Vec::new(), false).expect("agent"));
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let tok: Arc<str> = Arc::from("hardened-test-token");
-    let broker = ChannelInteractionBroker::new(Arc::clone(&agent));
-    let ag_bg = Arc::clone(&agent);
-    let br_bg = Arc::clone(&broker);
-    let tok_bg = Arc::clone(&tok);
-    let pgate_bg = Arc::new(tokio::sync::Mutex::new(()));
-    let srv = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let a = Arc::clone(&ag_bg);
-            let b = Arc::clone(&br_bg);
-            let t = Arc::clone(&tok_bg);
-            let pg = Arc::clone(&pgate_bg);
-            tokio::spawn(async move {
-                serve_conn(a, b, pg, stream, t).await;
-            });
-        }
-    });
+    let (dir, addr, srv, agent) = start_server("hardened-test-token", "fragmented ok").await;
 
     // 1. Fragmented TCP write (3 bytes at a time across flushes) still parses cleanly.
     let body = r#"{"prompt":"frag"}"#;

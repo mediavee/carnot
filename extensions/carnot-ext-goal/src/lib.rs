@@ -869,15 +869,23 @@ mod tests {
 
     #[tokio::test]
     async fn clear_goal_during_inflight_verification_never_reverts_to_met() {
+        use tokio::io::AsyncWriteExt as _;
+
         let dir = std::env::temp_dir().join(format!("carnot-goal-race-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let mut cfg = CarnotConfig::new(dir.clone());
         cfg.modules.sandbox = false;
         let cas = Arc::new(CasStore::open(&dir).expect("cas"));
 
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("verification gate");
+        let port = listener.local_addr().expect("gate address").port();
         let gcfg = GoalConfig {
             criterion: None,
-            verify_commands: vec!["sleep 0.25".into()],
+            verify_commands: vec![format!(
+                r#"python3 -c 'import socket; s = socket.create_connection(("127.0.0.1", {port}), 5); assert s.recv(1) == b"x"'"#
+            )],
             max_iterations: 4,
             stagnation_limit: 3,
             ..Default::default()
@@ -893,10 +901,16 @@ mod tests {
                 .expect("boundary")
         });
 
-        // Clear the goal while `sleep 0.25` is still running!
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        let (mut child, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("verification started")
+            .expect("accept verifier");
         handle.clear();
         assert_eq!(handle.status().status, GoalStatus::Cleared, "cleared");
+        child
+            .write_all(b"x")
+            .await
+            .expect("release successful verification");
 
         let act = verify_jh.await.expect("join");
         assert!(matches!(act, BoundaryAction::Continue), "got {act:?}");

@@ -556,8 +556,6 @@ mod tests {
     use crate::catalog::{CompatFlags, ResolvedAuth, UsageMap};
     use carnot_core::{Message, NativeWebConfig, ReasoningEffort, ToolSpec};
     use std::collections::BTreeMap;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     fn make_responses_spec(base_url: &str) -> ResolvedProviderSpec {
         let compat = CompatFlags {
@@ -729,8 +727,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_parses_sse_deltas_encrypted_reasoning_and_tool_calls() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
+        use crate::test_support::{collect_stream, mock_sse, stream_request};
 
         let sse_body = concat!(
             "event: response.output_item.done\n",
@@ -744,59 +741,19 @@ mod tests {
             "event: response.completed\n",
             "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":42,\"input_tokens_details\":{\"cached_tokens\":800},\"output_tokens_details\":{\"reasoning_tokens\":12}}}}\n\n"
         );
-        let http_resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
-            sse_body.len()
-        );
-        let srv = tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                let mut req_buf = [0u8; 4096];
-                let _ = sock.read(&mut req_buf).await;
-                let _ = sock.write_all(http_resp.as_bytes()).await;
-            }
-        });
-
+        let base = mock_sse(sse_body).await;
         let provider =
-            OpenAiResponsesProvider::from_spec(make_responses_spec(&format!("http://{addr}/v1")));
-        let req = ProviderRequest {
-            model: "gpt-5.4".into(),
-            static_system_prompt: "SYS".into(),
-            tools: vec![],
-            prefix_hash: "p".into(),
-            session_id: "s".into(),
-            messages: vec![Arc::new(Message::user_text("hi"))],
-            checkpoint_index: None,
-            max_output_tokens: 1024,
-            effort: ReasoningEffort::Medium,
-            cache_ttl: CacheTtl::Short,
-            skip_tail_cache_write: false,
-            native_web: NativeWebConfig::default(),
-            ephemeral_tail_notes: vec![],
-            diagnosis_session_id: None,
-        };
+            OpenAiResponsesProvider::from_spec(make_responses_spec(&format!("{base}/v1")));
+        let req = stream_request("gpt-5.4", "p");
 
-        let mut rx = provider
+        let rx = provider
             .stream(req, CancellationToken::new())
             .await
             .expect("stream");
-        let mut done_ev = None;
-        let mut saw_text = String::new();
-        while let Some(ev) = rx.recv().await {
-            match ev {
-                StreamEvent::TextDelta(t) => saw_text.push_str(&t),
-                StreamEvent::Done {
-                    message,
-                    usage,
-                    stop_reason,
-                    ..
-                } => {
-                    done_ev = Some((message, usage, stop_reason));
-                }
-                _ => {}
-            }
-        }
-        let (msg, usage, stop_reason) = done_ev.expect("must emit Done event");
-        assert_eq!(saw_text, "Checking file.", "text delta must be streamed");
+        let stream = collect_stream(rx).await;
+        let (msg, usage, stop_reason) = (stream.message, stream.usage, stream.stop_reason);
+
+        assert_eq!(stream.text, "Checking file.", "text delta must be streamed");
         assert_eq!(
             stop_reason,
             StopReason::ToolUse,
@@ -822,6 +779,5 @@ mod tests {
             )),
             "function_call must be reconstructed cleanly"
         );
-        let _ = srv.await;
     }
 }

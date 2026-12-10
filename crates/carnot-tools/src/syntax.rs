@@ -501,61 +501,53 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn tier0_silent_on_valid_edit_warns_on_broken_rust_with_snippet() {
-        let p = Path::new("lib.rs");
-        let ok_before = "pub fn add(a: i32, b: i32) -> i32 { a + b }\n";
-        let ok_after = "pub fn add(a: i32, b: i32) -> i32 { a + b + 1 }\n";
-        assert!(
-            syntax_regression_warning(p, Some(ok_before), ok_after).is_none(),
-            "valid Rust must produce zero warning"
-        );
-
-        let broken = "pub fn add(a: i32, b: i32) -> i32 { a + \n";
-        let warn = syntax_regression_warning(p, Some(ok_before), broken).expect("warning");
-        assert!(
-            warn.contains("L1:"),
-            "expected offending line snippet: {warn}"
-        );
-        assert!(
-            warn.contains("pub fn add"),
-            "expected source snippet: {warn}"
-        );
+    fn tier0_warns_on_syntax_regressions_and_stays_silent_on_valid_edits() {
+        for (path, before, valid, broken, expected) in [
+            (
+                "lib.rs",
+                "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+                "pub fn add(a: i32, b: i32) -> i32 { a + b + 1 }\n",
+                "pub fn add(a: i32, b: i32) -> i32 { a + \n",
+                &["L1:", "pub fn add"][..],
+            ),
+            (
+                "package.json",
+                r#"{"a":1}"#,
+                r#"{"a":2}"#,
+                "{\n  \"a\": 1,\n}",
+                &["invalid JSON", "line 3"],
+            ),
+            (
+                "Cargo.toml",
+                "[pkg]\nname = \"a\"\n",
+                "[pkg]\nname = \"b\"\n",
+                "[pkg\nname = \"b\"\n",
+                &["invalid TOML", "line 1", "L1:"],
+            ),
+        ] {
+            let path = Path::new(path);
+            assert!(
+                syntax_regression_warning(path, Some(before), valid).is_none(),
+                "{path:?}"
+            );
+            let warning =
+                syntax_regression_warning(path, Some(before), broken).expect("syntax warning");
+            for piece in expected {
+                assert!(
+                    warning.contains(piece),
+                    "{path:?}: expected {piece:?} in {warning}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn tier0_validates_json_and_toml_regressions_silently() {
-        // JSON
-        let jp = Path::new("package.json");
-        assert!(
-            syntax_regression_warning(jp, Some("{\"a\":1}"), "{\"a\":2}").is_none(),
-            "valid JSON must stay silent"
-        );
-        let jwarn = syntax_regression_warning(jp, Some("{\"a\":1}"), "{\n  \"a\": 1,\n}")
-            .expect("broken JSON warning");
-        assert!(jwarn.contains("invalid JSON"), "got: {jwarn}");
-        assert!(jwarn.contains("line 3"), "expected exact line: {jwarn}");
-
-        // TOML
-        let tp = Path::new("Cargo.toml");
-        assert!(
-            syntax_regression_warning(tp, Some("[pkg]\nname = \"a\"\n"), "[pkg]\nname = \"b\"\n")
-                .is_none(),
-            "valid TOML must stay silent"
-        );
-        let twarn =
-            syntax_regression_warning(tp, Some("[pkg]\nname = \"a\"\n"), "[pkg\nname = \"b\"\n")
-                .expect("broken TOML warning");
-        assert!(twarn.contains("invalid TOML"), "got: {twarn}");
-        assert!(
-            twarn.contains("line 1"),
-            "expected TOML line from span: {twarn}"
-        );
-        assert!(twarn.contains("L1:"), "expected TOML snippet: {twarn}");
-
+    fn tier0_bounds_json_diagnostics_and_accepts_comments_in_jsonc() {
         // Minified broken JSON warning must stay strictly bounded (~120 chars snippet, not 100 KiB!).
         let huge_minified = format!("{{\"ok\":\"{}\",\"bad\":}}", "x".repeat(50_000));
-        let mwarn = syntax_regression_warning(jp, Some("{}"), &huge_minified)
-            .expect("broken minified JSON warning");
+        let mwarn =
+            syntax_regression_warning(Path::new("package.json"), Some("{}"), &huge_minified)
+                .expect("broken minified JSON warning");
         assert!(
             mwarn.len() < 400,
             "minified JSON warning must be bounded, got {} bytes",

@@ -1595,10 +1595,28 @@ mod tests {
     use super::*;
     use carnot_core::{ContentBlock, ToolResultBlock};
 
+    fn test_session(path: Option<&Path>, model: &str) -> SessionStore {
+        SessionStore::create(path, model.into(), "STATIC".into(), vec![]).expect("create")
+    }
+
+    fn push_tool_turn(
+        session: &mut SessionStore,
+        id: &str,
+        name: &str,
+        input: serde_json::Value,
+        text: String,
+    ) {
+        session
+            .push_message(tool_call(id, name, input))
+            .expect("tool call");
+        session
+            .push_message(tool_reply(id, text))
+            .expect("tool reply");
+    }
+
     #[test]
     fn compaction_never_leaves_orphan_tool_result_and_strips_thinking() {
-        let mut s = SessionStore::create(None, "claude-opus-5-5".into(), "STATIC".into(), vec![])
-            .expect("create");
+        let mut s = test_session(None, "claude-opus-5-5");
         s.push_message(Message::user_text("task")).expect("u0");
         s.push_message(Message {
             role: Role::Assistant,
@@ -1619,15 +1637,7 @@ mod tests {
             ],
         })
         .expect("a1");
-        s.push_message(Message {
-            role: Role::User,
-            content: vec![ContentBlock::ToolResult {
-                tool_use_id: "t1".into(),
-                content: vec![ToolResultBlock::text("ok")],
-                is_error: false,
-            }],
-        })
-        .expect("u1");
+        s.push_message(tool_reply("t1", "ok")).expect("u1");
 
         // Request keeping only 1 tail message (would strand tool_result!); S-1 pulls in assistant(tool_use) too!
         s.apply_compaction("summary".into(), 1).expect("compact");
@@ -1643,8 +1653,7 @@ mod tests {
 
     #[test]
     fn a_message_needs_an_id_to_be_journaled_under() {
-        let mut s = SessionStore::create(None, "claude-opus-5-5".into(), "STATIC".into(), vec![])
-            .expect("create");
+        let mut s = test_session(None, "claude-opus-5-5");
         assert!(
             s.push_message_with_id(Message::user_text("task"), String::new())
                 .is_err()
@@ -1658,13 +1667,7 @@ mod tests {
     #[test]
     fn load_recovers_from_crash_truncated_last_line() {
         let dir = std::env::temp_dir().join(format!("carnot-crash-{}", uuid::Uuid::new_v4()));
-        let mut s = SessionStore::create(
-            Some(&dir),
-            "claude-opus-5-5".into(),
-            "STATIC".into(),
-            vec![],
-        )
-        .expect("create");
+        let mut s = test_session(Some(&dir), "claude-opus-5-5");
         s.push_message(Message::user_text("hello")).expect("u0");
         let path = s.path.clone().expect("path");
         drop(s);
@@ -1689,8 +1692,7 @@ mod tests {
 
     #[test]
     fn rewind_refuses_to_drop_steering_text_mixed_with_tool_result() {
-        let mut s = SessionStore::create(None, "claude-opus-5-5".into(), "STATIC".into(), vec![])
-            .expect("create");
+        let mut s = test_session(None, "claude-opus-5-5");
         s.push_message(Message::user_text("start")).expect("u0");
         s.mark_checkpoint("cp0").expect("cp");
         s.push_message(Message {
@@ -1712,36 +1714,21 @@ mod tests {
 
     #[test]
     fn budgeted_compaction_caps_oversized_tail_and_preserves_pairs() {
-        let mut s = SessionStore::create(None, "claude-opus-5-5".into(), "STATIC".into(), vec![])
-            .expect("create");
+        let mut s = test_session(None, "claude-opus-5-5");
         s.push_message(Message::user_text("initial")).expect("u0");
         for i in 0..5 {
-            s.push_message(Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::ToolUse {
-                    id: format!("c{i}"),
-                    name: "Bash".into(),
-                    input: serde_json::json!({"command": "echo ok"}),
-                    invalid_json: None,
-                    provider_meta: None,
-                    origin: None,
-                }],
-            })
-            .expect("a");
             let big = if i == 4 {
                 "X".repeat(60_000)
             } else {
                 format!("small-{i}")
             };
-            s.push_message(Message {
-                role: Role::User,
-                content: vec![ContentBlock::ToolResult {
-                    tool_use_id: format!("c{i}"),
-                    content: vec![ToolResultBlock::text(big)],
-                    is_error: false,
-                }],
-            })
-            .expect("u");
+            push_tool_turn(
+                &mut s,
+                &format!("c{i}"),
+                "Bash",
+                serde_json::json!({"command": "echo ok"}),
+                big,
+            );
         }
 
         let (before, after) = s
@@ -1762,20 +1749,12 @@ mod tests {
 
     #[test]
     fn compaction_with_zero_tail_never_panics() {
-        let mut s = SessionStore::create(None, "claude-sonnet-5-5".into(), "STATIC".into(), vec![])
-            .expect("create");
+        let mut s = test_session(None, "claude-sonnet-5-5");
         s.push_message(Message::user_text("initial")).expect("u0");
         s.push_message(Message::assistant_text("reply"))
             .expect("a0");
-        s.push_message(Message {
-            role: Role::User,
-            content: vec![ContentBlock::ToolResult {
-                tool_use_id: "c1".into(),
-                content: vec![ToolResultBlock::text("X".repeat(50_000))],
-                is_error: false,
-            }],
-        })
-        .expect("tr");
+        s.push_message(tool_reply("c1", "X".repeat(50_000)))
+            .expect("tr");
 
         let (before, after) = s
             .apply_compaction_budgeted("DENSE HANDOFF".into(), 0, 4_000, 0, 6)
@@ -1787,8 +1766,7 @@ mod tests {
 
     #[test]
     fn effective_context_tokens_uses_provider_usage_and_resets_on_compaction() {
-        let mut s = SessionStore::create(None, "claude-sonnet-5-5".into(), "STATIC".into(), vec![])
-            .expect("create");
+        let mut s = test_session(None, "claude-sonnet-5-5");
         s.push_message(Message::user_text("short prompt"))
             .expect("u0");
         // Provider reports 50_000 actual billed input tokens (e.g. dense JSON/CJK/PDF)
@@ -1823,40 +1801,23 @@ mod tests {
     #[test]
     fn cold_prune_shrinks_stale_tool_results_preserves_handles_and_replays_from_jsonl() {
         let dir = std::env::temp_dir().join(format!("carnot-coldprune-{}", uuid::Uuid::new_v4()));
-        let mut s = SessionStore::create(
-            Some(&dir),
-            "claude-sonnet-5-5".into(),
-            "STATIC".into(),
-            vec![],
-        )
-        .expect("create");
+        let mut s = test_session(Some(&dir), "claude-sonnet-5-5");
         let path = s.path.clone().expect("path");
 
         s.push_message(Message::user_text("goal")).expect("u0");
         // Old bulky tool result WITH a CAS handle pointer
-        s.push_message(Message {
-            role: Role::User,
-            content: vec![ContentBlock::ToolResult {
-                tool_use_id: "old1".into(),
-                content: vec![ToolResultBlock::text(format!(
-                    "{}\n[spilled to .carnot/h/abcdef123456.txt]",
-                    "L".repeat(30_000)
-                ))],
-                is_error: false,
-            }],
-        })
+        s.push_message(tool_reply(
+            "old1",
+            format!(
+                "{}\n[spilled to .carnot/h/abcdef123456.txt]",
+                "L".repeat(30_000)
+            ),
+        ))
         .expect("old tr");
         // Recent tail (4 messages) that must remain verbatim
         for i in 0..4 {
-            s.push_message(Message {
-                role: Role::User,
-                content: vec![ContentBlock::ToolResult {
-                    tool_use_id: format!("recent{i}"),
-                    content: vec![ToolResultBlock::text("R".repeat(5_000))],
-                    is_error: false,
-                }],
-            })
-            .expect("recent");
+            s.push_message(tool_reply(&format!("recent{i}"), "R".repeat(5_000)))
+                .expect("recent");
         }
 
         let reclaimed = s.prune_cold_tool_results(4, 2_000, 10_000).expect("prune");
@@ -1892,7 +1853,7 @@ mod tests {
         }
     }
 
-    fn tool_reply(id: &str, text: String) -> Message {
+    fn tool_reply(id: &str, text: impl Into<String>) -> Message {
         Message {
             role: Role::User,
             content: vec![ContentBlock::ToolResult {
@@ -1916,8 +1877,7 @@ mod tests {
     #[test]
     fn compaction_keeps_turn1_head_and_folds_superseded_reads_across_replay() {
         let dir = std::env::temp_dir().join(format!("carnot-head-{}", uuid::Uuid::new_v4()));
-        let mut s =
-            SessionStore::create(Some(&dir), "m".into(), "STATIC".into(), vec![]).expect("create");
+        let mut s = test_session(Some(&dir), "m");
         let path = s.path.clone().expect("path");
         s.push_message(Message::user_text(
             "[workspace-facts]\nAGENTS.md rules\n\ngoal",
@@ -1943,7 +1903,7 @@ mod tests {
             serde_json::json!({"file_path": "src/a.rs", "old_string": "x", "new_string": "y"}),
         ))
         .expect("edit");
-        s.push_message(tool_reply("e1", "edited".into()))
+        s.push_message(tool_reply("e1", "edited"))
             .expect("edit result");
 
         s.apply_compaction_budgeted("[carnot:compaction mode=soft]".into(), 1, 50_000, 2, 4)
@@ -1966,8 +1926,7 @@ mod tests {
 
     #[test]
     fn cold_prune_folds_superseded_reads_before_truncating_live_ones() {
-        let mut s =
-            SessionStore::create(None, "m".into(), "STATIC".into(), vec![]).expect("create");
+        let mut s = test_session(None, "m");
         s.push_message(Message::user_text("goal")).expect("goal");
         s.push_message(tool_call(
             "r1",
@@ -1983,8 +1942,7 @@ mod tests {
             serde_json::json!({"file_path": "b.rs", "offset": 10, "limit": 5}),
         ))
         .expect("read2");
-        s.push_message(tool_reply("r2", "partial".into()))
-            .expect("res2");
+        s.push_message(tool_reply("r2", "partial")).expect("res2");
         s.push_message(tool_call(
             "r3",
             "Read",
@@ -2017,27 +1975,15 @@ mod tests {
     #[test]
     fn repair_dangling_tool_uses_pairs_uncompleted_calls_and_is_idempotent() {
         let dir = std::env::temp_dir().join(format!("carnot-repair-{}", uuid::Uuid::new_v4()));
-        let mut s = SessionStore::create(
-            Some(&dir),
-            "claude-sonnet-5-5".into(),
-            "STATIC".into(),
-            vec![],
-        )
-        .expect("create");
+        let mut s = test_session(Some(&dir), "claude-sonnet-5-5");
         let path = s.path.clone().expect("path");
 
         s.push_message(Message::user_text("run tool")).expect("u0");
-        s.push_message(Message {
-            role: Role::Assistant,
-            content: vec![ContentBlock::ToolUse {
-                id: "call-crash-1".into(),
-                name: "Bash".into(),
-                input: serde_json::json!({"command": "echo hi"}),
-                invalid_json: None,
-                provider_meta: None,
-                origin: None,
-            }],
-        })
+        s.push_message(tool_call(
+            "call-crash-1",
+            "Bash",
+            serde_json::json!({"command": "echo hi"}),
+        ))
         .expect("a0");
 
         let mut reloaded = SessionStore::load(&path).expect("reload");
@@ -2155,8 +2101,7 @@ mod tests {
     #[test]
     fn cold_prune_strips_downstream_thinking_blocks_including_after_reload() {
         let dir = std::env::temp_dir().join(format!("carnot-cold-think-{}", uuid::Uuid::new_v4()));
-        let mut s =
-            SessionStore::create(Some(&dir), "m".into(), "STATIC".into(), vec![]).expect("create");
+        let mut s = test_session(Some(&dir), "m");
         let path = s.path.clone().expect("path");
         s.push_message(Message::user_text("goal")).expect("goal");
         s.push_message(tool_call(
@@ -2173,8 +2118,7 @@ mod tests {
             serde_json::json!({"file_path": "a.rs"}),
         ))
         .expect("e1");
-        s.push_message(tool_reply("e1", "edited".into()))
-            .expect("res2");
+        s.push_message(tool_reply("e1", "edited")).expect("res2");
         // Kept-tail assistant turn carrying signed thinking + redacted_thinking downstream of r1.
         s.push_message(Message {
             role: Role::Assistant,
@@ -2215,8 +2159,7 @@ mod tests {
 
     #[test]
     fn superseded_read_ignores_failed_edits_and_partial_symbol_or_outline_reads() {
-        let mut s =
-            SessionStore::create(None, "m".into(), "STATIC".into(), vec![]).expect("create");
+        let mut s = test_session(None, "m");
         s.push_message(Message::user_text("goal")).expect("goal");
         s.push_message(tool_call(
             "r1",
@@ -2249,7 +2192,7 @@ mod tests {
             serde_json::json!({"file_path": "a.rs", "outline": true}),
         ))
         .expect("r_outline");
-        s.push_message(tool_reply("r_outline", "fn foo()".into()))
+        s.push_message(tool_reply("r_outline", "fn foo()"))
             .expect("r_outline_res");
         s.push_message(tool_call(
             "r_sym",
@@ -2257,7 +2200,7 @@ mod tests {
             serde_json::json!({"file_path": "a.rs", "symbol": "foo"}),
         ))
         .expect("r_sym");
-        s.push_message(tool_reply("r_sym", "fn foo() {}".into()))
+        s.push_message(tool_reply("r_sym", "fn foo() {}"))
             .expect("r_sym_res");
         s.push_message(Message::assistant_text("tail 1"))
             .expect("t1");
@@ -2275,8 +2218,7 @@ mod tests {
     #[test]
     fn short_compaction_folds_single_reply_and_never_stacks_prior_summaries() {
         let dir = std::env::temp_dir().join(format!("carnot-short-cmp-{}", uuid::Uuid::new_v4()));
-        let mut s =
-            SessionStore::create(Some(&dir), "m".into(), "STATIC".into(), vec![]).expect("create");
+        let mut s = test_session(Some(&dir), "m");
         let path = s.path.clone().expect("path");
         s.push_message(Message::user_text("[workspace-facts]\n\ngoal"))
             .expect("head");
@@ -2330,8 +2272,7 @@ mod tests {
 
     #[test]
     fn superseded_read_never_folds_when_later_read_is_unchanged_diff_or_truncated() {
-        let mut s =
-            SessionStore::create(None, "m".into(), "STATIC".into(), vec![]).expect("create");
+        let mut s = test_session(None, "m");
         s.push_message(Message::user_text("goal")).expect("goal");
         // Original full reads for three distinct files.
         for (id, file) in [("r_a", "a.rs"), ("r_b", "b.rs"), ("r_c", "c.rs")] {
@@ -2356,7 +2297,7 @@ mod tests {
         .expect("call");
         s.push_message(tool_reply(
             "r_a2",
-            "[unchanged: a.rs lines 1-30 identical to previous read]".into(),
+            "[unchanged: a.rs lines 1-30 identical to previous read]",
         ))
         .expect("res");
         s.push_message(tool_call(
@@ -2367,7 +2308,7 @@ mod tests {
         .expect("call");
         s.push_message(tool_reply(
             "r_b2",
-            "[changed since previous read — unified diff for b.rs lines 1-30]\n@@ -1 +1 @@".into(),
+            "[changed since previous read — unified diff for b.rs lines 1-30]\n@@ -1 +1 @@",
         ))
         .expect("res");
         s.push_message(tool_call(
@@ -2378,7 +2319,7 @@ mod tests {
         .expect("call");
         s.push_message(tool_reply(
             "r_c2",
-            "1\thead\n[truncated: showing lines 1-1 of 500; pass offset=2 to read further]".into(),
+            "1\thead\n[truncated: showing lines 1-1 of 500; pass offset=2 to read further]",
         ))
         .expect("res");
         s.push_message(Message::assistant_text("tail 1"))

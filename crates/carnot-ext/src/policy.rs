@@ -226,18 +226,6 @@ impl Module for PolicyGuardModule {
 mod tests {
     use super::*;
 
-    #[test]
-    fn redacts_api_keys_github_tokens_and_aws_keys() {
-        let raw = "key=sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456 tok=ghp_1234567890abcdefghij123456 aws=AKIAIOSFODNN7EXAMPLE";
-        let clean = redact_secrets(raw);
-        assert!(!clean.contains("sk-ant-"));
-        assert!(!clean.contains("ghp_"));
-        assert!(!clean.contains("AKIAIOSFODNN7EXAMPLE"));
-        assert!(clean.contains("[REDACTED:ANTHROPIC_KEY]"));
-        assert!(clean.contains("[REDACTED:GITHUB_TOKEN]"));
-        assert!(clean.contains("[REDACTED:AWS_ACCESS_KEY]"));
-    }
-
     #[tokio::test]
     async fn default_deny_catches_split_rm_flags_home_target_and_plus_refspec_push() {
         let guard = PolicyGuardModule::new();

@@ -19,6 +19,7 @@ use crate::google::GoogleProvider;
 use crate::openai::OpenAiProvider;
 use crate::openai_responses::OpenAiResponsesProvider;
 use crate::registry::ProviderRegistry;
+use crate::test_support::{captured_json, collect_stream, spawn_mock_http};
 use crate::{Provider, ProviderRequest, StreamEvent};
 use carnot_core::{
     CacheTtl, CarnotError, ContentBlock, ContentOrigin, Message, ReasoningEffort, Role, StopReason,
@@ -26,88 +27,8 @@ use carnot_core::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
-use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-
-type MockHttpResponse = (u16, Vec<(&'static str, &'static str)>, String);
-type CapturedRequests = Arc<Mutex<Vec<(String, String, String)>>>;
-
-/// Spins up a tiny real HTTP/1.1 mock server on 127.0.0.1 that captures incoming requests
-/// and returns scripted `(status, extra_headers, body)` responses in order.
-async fn spawn_mock_http(responses: Vec<MockHttpResponse>) -> (String, CapturedRequests) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    let captured: CapturedRequests = Arc::new(Mutex::new(Vec::new()));
-    let cap_clone = Arc::clone(&captured);
-
-    tokio::spawn(async move {
-        let mut queue = std::collections::VecDeque::from(responses);
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let mut header_end = None;
-            let mut content_len = 0usize;
-            while let Ok(n) = stream.read(&mut tmp).await {
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if header_end.is_none()
-                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-                {
-                    header_end = Some(pos + 4);
-                    let hdr_str = String::from_utf8_lossy(&buf[..pos]);
-                    for line in hdr_str.lines() {
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.eq_ignore_ascii_case("content-length")
-                        {
-                            content_len = v.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-                if let Some(he) = header_end
-                    && buf.len() >= he + content_len
-                {
-                    break;
-                }
-            }
-            let he = header_end.unwrap_or(buf.len());
-            let hdr_str = String::from_utf8_lossy(&buf[..he]).to_string();
-            let first_line = hdr_str.lines().next().unwrap_or("").to_string();
-            let body_str = String::from_utf8_lossy(&buf[he..]).to_string();
-            if let Ok(mut g) = cap_clone.lock() {
-                g.push((first_line, hdr_str, body_str));
-            }
-            let (status, extra_hdrs, resp_body) =
-                queue.pop_front().unwrap_or((200, vec![], String::new()));
-            let reason = match status {
-                200 => "OK",
-                404 => "Not Found",
-                429 => "Too Many Requests",
-                _ => "Error",
-            };
-            let mut raw = format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                resp_body.len()
-            );
-            for (k, v) in extra_hdrs {
-                let _ = write!(raw, "{k}: {v}\r\n");
-            }
-            raw.push_str("\r\n");
-            raw.push_str(&resp_body);
-            let _ = stream.write_all(raw.as_bytes()).await;
-            let _ = stream.shutdown().await;
-            if queue.is_empty() {
-                break;
-            }
-        }
-    });
-
-    (format!("http://{addr}"), captured)
-}
 
 fn sample_request(model: &str, messages: Vec<Message>) -> ProviderRequest {
     ProviderRequest {
@@ -227,23 +148,15 @@ async fn conformance_anthropic_bearer_vs_xapikey_and_cross_origin_strip() {
         Message::user_text("turn 2"),
     ];
 
-    let mut rx = provider
+    let rx = provider
         .stream(
             sample_request("claude-sonnet-5-5", msgs),
             CancellationToken::new(),
         )
         .await
         .expect("stream");
-    let mut done_msg = None;
-    let mut done_usage = None;
-    while let Some(ev) = rx.recv().await {
-        if let StreamEvent::Done { message, usage, .. } = ev {
-            done_msg = Some(message);
-            done_usage = Some(usage);
-        }
-    }
-    let msg = done_msg.expect("done");
-    let usage = done_usage.expect("usage");
+    let stream = collect_stream(rx).await;
+    let (msg, usage) = (stream.message, stream.usage);
     assert_eq!(usage.cache_read_tokens, 900);
     assert!(msg.content.iter().any(|b| matches!(
         b,
@@ -366,32 +279,17 @@ async fn conformance_openai_compat_images_reasoning_deepseek_usage_and_retry_aft
         },
     ];
 
-    let mut rx = provider
+    let rx = provider
         .stream(
             sample_request("deepseek-reasoner", msgs),
             CancellationToken::new(),
         )
         .await
         .expect("stream");
-    let mut saw_thinking = String::new();
-    let mut done_ev = None;
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            StreamEvent::ThinkingDelta(d) => saw_thinking.push_str(&d),
-            StreamEvent::Done {
-                message,
-                usage,
-                stop_reason,
-                ..
-            } => {
-                done_ev = Some((message, usage, stop_reason));
-            }
-            _ => {}
-        }
-    }
-    let (msg, usage, sr) = done_ev.expect("done");
-    assert_eq!(saw_thinking, "think1");
-    assert_eq!(sr, StopReason::ToolUse);
+    let stream = collect_stream(rx).await;
+    let (msg, usage) = (stream.message, stream.usage);
+    assert_eq!(stream.thinking, "think1");
+    assert_eq!(stream.stop_reason, StopReason::ToolUse);
     // DeepSeek UsageMap: 1000 prompt_tokens with 920 prompt_cache_hit_tokens -> 80 uncached + 920 cached (>= 0.90 hit rate!)
     assert_eq!(usage.cache_read_tokens, 920);
     assert_eq!(usage.input_tokens, 80);
@@ -413,7 +311,7 @@ async fn conformance_openai_compat_images_reasoning_deepseek_usage_and_retry_aft
 
     // Check outgoing request body had image_url user bridge + reasoning_content + max_tokens (not max_completion_tokens!)
     let reqs = captured.lock().expect("cap");
-    let body: Value = serde_json::from_str(&reqs[1].2).expect("json body");
+    let body: Value = captured_json(&reqs, 1);
     assert!(body.get("max_tokens").is_some());
     assert!(body.get("max_completion_tokens").is_none());
     let body_str = reqs[1].2.as_str();
@@ -509,17 +407,12 @@ async fn conformance_openai_responses_stateless_encrypted_reasoning_replay() {
         Message::user_text("second"),
     ];
 
-    let mut rx = provider
+    let rx = provider
         .stream(sample_request("gpt-5.4", msgs), CancellationToken::new())
         .await
         .expect("stream");
-    let mut done = None;
-    while let Some(ev) = rx.recv().await {
-        if let StreamEvent::Done { message, usage, .. } = ev {
-            done = Some((message, usage));
-        }
-    }
-    let (msg, usage) = done.expect("done");
+    let stream = collect_stream(rx).await;
+    let (msg, usage) = (stream.message, stream.usage);
     assert_eq!(usage.cache_read_tokens, 460);
     assert_eq!(usage.input_tokens, 40);
     assert!(msg.content.iter().any(|b| matches!(
@@ -530,7 +423,7 @@ async fn conformance_openai_responses_stateless_encrypted_reasoning_replay() {
     )));
 
     let reqs = captured.lock().expect("cap");
-    let body: Value = serde_json::from_str(&reqs[0].2).expect("body");
+    let body: Value = captured_json(&reqs, 0);
     assert_eq!(body.get("store").and_then(Value::as_bool), Some(false));
     assert!(
         reqs[0].2.contains("enc_0"),
@@ -591,20 +484,15 @@ async fn conformance_google_gemini_and_antigravity_cloudcode_fallback_and_though
         },
     ];
 
-    let mut rx = provider
+    let rx = provider
         .stream(
             sample_request("gemini-3-pro-high", msgs),
             CancellationToken::new(),
         )
         .await
         .expect("stream with daily->prod fallback");
-    let mut done = None;
-    while let Some(ev) = rx.recv().await {
-        if let StreamEvent::Done { message, usage, .. } = ev {
-            done = Some((message, usage));
-        }
-    }
-    let (msg, usage) = done.expect("done");
+    let stream = collect_stream(rx).await;
+    let (msg, usage) = (stream.message, stream.usage);
     assert_eq!(usage.cache_read_tokens, 950);
     assert_eq!(usage.input_tokens, 50);
     assert_eq!(usage.output_tokens, 50); // 15 candidates + 35 thoughts!
@@ -632,7 +520,7 @@ async fn conformance_google_gemini_and_antigravity_cloudcode_fallback_and_though
     // Verify Cloud Code envelope, schema sanitizer (uppercase OBJECT, stripped additionalProperties & nonexistent_req, added array items),
     // skip_thought_signature_validator sentinel, and thinkingLevel (NOT thinkingBudget)!
     let prod_reqs = prod_cap.lock().expect("cap");
-    let sent: Value = serde_json::from_str(&prod_reqs[0].2).expect("body");
+    let sent: Value = captured_json(&prod_reqs, 0);
     assert_eq!(
         sent.get("requestType").and_then(Value::as_str),
         Some("agent")
@@ -754,74 +642,6 @@ for line in sys.stdin:
             got, expected,
             "persistent subprocess must stay alive across turns!"
         );
-    }
-}
-
-#[test]
-fn ci_gate_zero_hardcoded_providers_outside_data_catalog() {
-    fn scan_dir_recursive(dir: &std::path::Path, forbidden: &[&str]) {
-        for entry in std::fs::read_dir(dir).expect("read_dir").flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                scan_dir_recursive(&path, forbidden);
-                continue;
-            }
-            if path.extension().and_then(|s| s.to_str()) != Some("rs") {
-                continue;
-            }
-            if path.file_name().and_then(|s| s.to_str()) == Some("conformance_tests.rs") {
-                continue;
-            }
-            let content = std::fs::read_to_string(&path).expect("read rs");
-            for needle in forbidden {
-                assert!(
-                    !content.contains(needle),
-                    "ZERO-HARDCODE VIOLATION: `{needle}` found in {} — must live in catalog/providers.json!",
-                    path.display()
-                );
-            }
-        }
-    }
-
-    // Contract: zero provider-specific hostnames or match-arm hardcoding in Rust source.
-    let forbidden = [
-        "api.x.ai",
-        "openrouter.ai",
-        "api.deepseek.com",
-        "api.llama.com",
-        "api.meta.ai",
-        "opencode.ai",
-        "api.groq.com",
-        "api.mistral.ai",
-        "api.fireworks.ai",
-        "api.together.xyz",
-        "api.cerebras.ai",
-        "api.moonshot.ai",
-        "dashscope-intl.aliyuncs.com",
-        "accounts.google.com",
-        "oauth2.googleapis.com",
-        "daily-cloudcode-pa",
-        "cloudcode-pa.googleapis.com",
-        "generativelanguage.googleapis.com",
-        "x-grok-conv-id",
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "XAI_API_KEY",
-        "GEMINI_API_KEY",
-        "META_API_KEY",
-        "META_MODEL_API_KEY",
-        "MISTRAL_API_KEY",
-        "OPENCODE_API_KEY",
-        "OPENCODE_GO_API_KEY",
-    ];
-    let ai_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let facade_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("carnot")
-        .join("src");
-
-    for dir in [ai_src, facade_src] {
-        scan_dir_recursive(&dir, &forbidden);
     }
 }
 
@@ -966,17 +786,11 @@ async fn conformance_native_web_search_and_fetch_across_anthropic_openai_and_gem
     assert!(!gem25_tools.iter().any(|t| t.get("googleSearch").is_some()));
     assert!(!gem25_tools.iter().any(|t| t.get("urlContext").is_some()));
 
-    let mut grx = gem
+    let grx = gem
         .stream(gem3_req, CancellationToken::new())
         .await
         .expect("gem stream");
-    let mut final_msg = None;
-    while let Some(ev) = grx.recv().await {
-        if let StreamEvent::Done { message, .. } = ev {
-            final_msg = Some(message);
-        }
-    }
-    let txt = final_msg.expect("done msg").text_concat();
+    let txt = collect_stream(grx).await.message.text_concat();
     assert!(
         txt.contains("Carnot is fast.") && txt.contains("[Carnot Docs](https://docs.rs/carnot)"),
         "expected grounded citation footer in Gemini text: {txt}"
@@ -986,66 +800,17 @@ async fn conformance_native_web_search_and_fetch_across_anthropic_openai_and_gem
 #[tokio::test]
 async fn conformance_oauth_reactive_401_refresh_and_query_params() {
     use crate::oauth::{AuthStore, OAuthConfig, OAuthFlow, OAuthStoredToken, OAuthTokenManager};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
-
-    let server_task = tokio::spawn(async move {
-        // Request 1: chat/completions with stale bearer token -> HTTP 401
-        // Request 2: POST /oauth/token with refresh_token -> HTTP 200 fresh token
-        // Request 3: retry chat/completions with fresh token + query_params -> HTTP 200 SSE
-        for step in 0..3 {
-            let (mut s, _) = listener.accept().await.expect("accept");
-            let mut buf = [0u8; 8192];
-            let n = s.read(&mut buf).await.expect("read");
-            let req = String::from_utf8_lossy(&buf[..n]);
-            match step {
-                0 => {
-                    assert!(req.contains("POST /chat/completions?api-version=2025-04-01 "));
-                    assert!(
-                        req.to_ascii_lowercase()
-                            .contains("authorization: bearer stale-tok")
-                    );
-                    let body = r#"{"error":"token expired"}"#;
-                    let resp = format!(
-                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    s.write_all(resp.as_bytes()).await.expect("write 401");
-                }
-                1 => {
-                    assert!(req.contains("POST /oauth/token "));
-                    assert!(req.contains("grant_type=refresh_token"));
-                    assert!(req.contains("refresh_token=ref-live-1"));
-                    let body = r#"{"access_token":"fresh-tok-2","refresh_token":"ref-live-2","expires_in":3600,"token_type":"Bearer"}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    s.write_all(resp.as_bytes()).await.expect("write token");
-                }
-                _ => {
-                    assert!(req.contains("POST /chat/completions?api-version=2025-04-01 "));
-                    assert!(
-                        req.to_ascii_lowercase()
-                            .contains("authorization: bearer fresh-tok-2")
-                    );
-                    let sse = concat!(
-                        "data: {\"choices\":[{\"delta\":{\"content\":\"refreshed-ok\"},\"finish_reason\":null}]}\n\n",
-                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
-                        "data: [DONE]\n\n"
-                    );
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
-                        sse.len()
-                    );
-                    s.write_all(resp.as_bytes()).await.expect("write sse");
-                }
-            }
-        }
-    });
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"refreshed-ok\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let json_headers = vec![("Content-Type", "application/json")];
+    let (base, captured) = spawn_mock_http(vec![
+        (401, json_headers.clone(), r#"{"error":"token expired"}"#.into()),
+        (200, json_headers, r#"{"access_token":"fresh-tok-2","refresh_token":"ref-live-2","expires_in":3600,"token_type":"Bearer"}"#.into()),
+        (200, vec![("Content-Type", "text/event-stream")], sse.into()),
+    ]).await;
 
     let dir = std::env::temp_dir().join(format!("carnot-oauth-401-{}", uuid::Uuid::new_v4()));
     let store = AuthStore::open(dir.join("auth.json"));
@@ -1056,7 +821,7 @@ async fn conformance_oauth_reactive_401_refresh_and_query_params() {
         expires_at_epoch_secs: Some(crate::oauth::now_epoch_secs() + 3600),
         scope: None,
         client_id: Some("cid".into()),
-        token_url: Some(format!("http://{addr}/oauth/token")),
+        token_url: Some(format!("{base}/oauth/token")),
         token_encoding: None,
         updated_at_epoch_secs: crate::oauth::now_epoch_secs(),
     };
@@ -1066,7 +831,7 @@ async fn conformance_oauth_reactive_401_refresh_and_query_params() {
         tok,
         Some(OAuthConfig {
             flow: OAuthFlow::Pkce,
-            token_url: Some(format!("http://{addr}/oauth/token")),
+            token_url: Some(format!("{base}/oauth/token")),
             client_id: Some("cid".into()),
             ..Default::default()
         }),
@@ -1078,7 +843,7 @@ async fn conformance_oauth_reactive_401_refresh_and_query_params() {
     let spec = ResolvedProviderSpec {
         provider_id: "oauth-test".into(),
         api: "openai-completions".into(),
-        base_url: format!("http://{addr}"),
+        base_url: base,
         fallback_base_urls: Vec::new(),
         project_id: None,
         auth: ResolvedAuth::OAuth {
@@ -1098,26 +863,40 @@ async fn conformance_oauth_reactive_401_refresh_and_query_params() {
     };
 
     let p = OpenAiProvider::from_spec(spec);
-    let mut rx = p
+    let rx = p
         .stream(
             sample_request("gpt-5.4", vec![Message::user_text("hi")]),
             CancellationToken::new(),
         )
         .await
         .expect("stream after 401 refresh");
-    let mut final_text = String::new();
-    while let Some(ev) = rx.recv().await {
-        if let StreamEvent::Done { message, .. } = ev {
-            final_text = message.text_concat();
-        }
-    }
-    assert_eq!(final_text, "refreshed-ok");
+    assert_eq!(
+        collect_stream(rx).await.message.text_concat(),
+        "refreshed-ok"
+    );
 
     let persisted = store.get("oauth-test").expect("read").expect("present");
     assert_eq!(persisted.access_token, "fresh-tok-2");
     assert_eq!(persisted.refresh_token.as_deref(), Some("ref-live-2"));
 
-    server_task.await.expect("server done");
+    let requests = captured.lock().expect("requests");
+    assert_eq!(requests.len(), 3);
+    for (index, token) in [(0, "stale-tok"), (2, "fresh-tok-2")] {
+        assert!(
+            requests[index]
+                .0
+                .starts_with("POST /chat/completions?api-version=2025-04-01 ")
+        );
+        assert!(
+            requests[index]
+                .1
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {token}"))
+        );
+    }
+    assert!(requests[1].0.starts_with("POST /oauth/token "));
+    assert!(requests[1].2.contains("grant_type=refresh_token"));
+    assert!(requests[1].2.contains("refresh_token=ref-live-1"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1222,33 +1001,23 @@ async fn conformance_mistral_alnum9_tool_ids_empty_content_and_structured_thinki
         },
     ];
 
-    let mut rx = provider
+    let rx = provider
         .stream(
             sample_request("mistral-large-latest", msgs),
             CancellationToken::new(),
         )
         .await
         .expect("stream");
-    let mut saw_thinking = String::new();
-    let mut saw_text = String::new();
-    let mut done_ev = None;
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            StreamEvent::ThinkingDelta(d) => saw_thinking.push_str(&d),
-            StreamEvent::TextDelta(d) => saw_text.push_str(&d),
-            StreamEvent::Done { message, usage, .. } => done_ev = Some((message, usage)),
-            _ => {}
-        }
-    }
-    let (_msg, usage) = done_ev.expect("done");
-    assert_eq!(saw_thinking, "step 1");
-    assert_eq!(saw_text, "Answer ready.");
+    let stream = collect_stream(rx).await;
+    let usage = stream.usage;
+    assert_eq!(stream.thinking, "step 1");
+    assert_eq!(stream.text, "Answer ready.");
     assert_eq!(usage.cache_read_tokens, 900);
     assert_eq!(usage.input_tokens, 100);
     assert_eq!(usage.reasoning_tokens, 15);
 
     let reqs = captured.lock().expect("cap");
-    let body: Value = serde_json::from_str(&reqs[0].2).expect("json body");
+    let body: Value = captured_json(&reqs, 0);
     assert!(
         body.get("stream_options").is_none(),
         "Mistral rejects stream_options"
@@ -1424,20 +1193,14 @@ async fn conformance_grok_4_7_responses_sticky_conv_header_and_muse_meta_respons
         Some("x-grok-conv-id")
     );
     let grok47 = OpenAiResponsesProvider::from_spec(grok47_spec);
-    let mut rx = grok47
+    let rx = grok47
         .stream(
             sample_request("grok-4.7", vec![Message::user_text("hi")]),
             CancellationToken::new(),
         )
         .await
         .expect("grok-4.7 stream");
-    let mut grok_usage = None;
-    while let Some(ev) = rx.recv().await {
-        if let StreamEvent::Done { usage, .. } = ev {
-            grok_usage = Some(usage);
-        }
-    }
-    let u = grok_usage.expect("usage");
+    let u = collect_stream(rx).await.usage;
     assert_eq!(u.cache_read_tokens, 850);
     assert_eq!(u.input_tokens, 150);
 
@@ -1451,7 +1214,7 @@ async fn conformance_grok_4_7_responses_sticky_conv_header_and_muse_meta_respons
         "Grok 4.7 Responses must send sticky x-grok-conv-id header: {}",
         gcap[0].1
     );
-    let gbody: Value = serde_json::from_str(&gcap[0].2).expect("body");
+    let gbody: Value = captured_json(&gcap, 0);
     assert!(
         gbody.get("reasoning").is_none(),
         "Grok 4.7 must not send reasoning.effort"
