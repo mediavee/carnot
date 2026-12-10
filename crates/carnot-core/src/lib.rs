@@ -9,6 +9,7 @@ pub mod fsutil;
 #[cfg(feature = "http")]
 pub mod http;
 pub mod jsonrpc;
+pub mod process;
 pub mod sse;
 mod text;
 
@@ -1504,6 +1505,14 @@ pub struct CarnotConfig {
     pub redact_cas_secrets: bool,
     pub bash_yield_ms: u64,
     pub bash_max_timeout_ms: u64,
+    /// Maximum milliseconds to wait reactively after a tool-less turn for yielded background
+    /// `Bash` jobs to complete (`0` disables reactive post-turn `Bash` wake-ups).
+    #[serde(default = "default_bash_wake_wait_ms")]
+    pub bash_wake_wait_ms: u64,
+    /// Short batching window (ms) after the first background `Bash` job finishes while sibling
+    /// jobs are still running, coalescing simultaneous completions into a single agent wake-up.
+    #[serde(default = "default_bash_wake_batch_ms")]
+    pub bash_wake_batch_ms: u64,
     pub idle_turn_circuit_breaker: u32,
     pub autonomous_gates: Vec<String>,
     pub modules: ModuleSwitches,
@@ -1600,6 +1609,14 @@ fn default_compaction_tail_budget_tokens() -> u64 {
     8_000
 }
 
+fn default_bash_wake_wait_ms() -> u64 {
+    300_000
+}
+
+fn default_bash_wake_batch_ms() -> u64 {
+    2_000
+}
+
 impl CarnotConfig {
     pub fn new(workspace_root: PathBuf) -> Self {
         let session_dir = std::env::var_os("HOME").map_or_else(
@@ -1628,6 +1645,8 @@ impl CarnotConfig {
             redact_cas_secrets: true,
             bash_yield_ms: 120_000,
             bash_max_timeout_ms: 3_600_000,
+            bash_wake_wait_ms: default_bash_wake_wait_ms(),
+            bash_wake_batch_ms: default_bash_wake_batch_ms(),
             idle_turn_circuit_breaker: 3,
             autonomous_gates: Vec::new(),
             modules: ModuleSwitches::default(),

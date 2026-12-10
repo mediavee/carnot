@@ -4,7 +4,8 @@
 use crate::compact_tool::compact_call_input;
 use crate::compaction::{
     CompactionMode, EMPTY_REPLY_NUDGE, MAX_ANCHORED_GOAL_CHARS, MAX_TOKENS_NUDGE, USER_STEER_TAG,
-    clip_anchor_text, effective_proactive_trigger, execute_compaction, pin_followup,
+    clip_anchor_text, effective_proactive_trigger, execute_compaction, neutralize_harness_markers,
+    pin_followup,
 };
 use crate::context::{
     PrefixFingerprint, cached_request_params, compute_messages_prefix_hash,
@@ -1211,6 +1212,41 @@ impl Agent {
                 }
             }
 
+            // Reactive post-turn wake-up for yielded background `Bash` jobs: when the model
+            // stops calling tools while yielded non-detached jobs are still running (or already
+            // finished without being collected), wait reactively with `KeepWarmGuard` and deliver
+            // a single batched `<harness_notice kind="bash-done">` before firing boundary/gate
+            // checks so builds/tests complete naturally without polling turns.
+            let spent_before_wake = self.metrics.lock().await.total_usage.cost_usd;
+            let budget_exhausted = self
+                .cost_limit_usd()
+                .is_some_and(|limit| spent_before_wake >= limit);
+            if !should_halt
+                && !budget_exhausted
+                && !had_tools
+                && !is_empty_reply_retry
+                && stop_reason != StopReason::PauseTurn
+                && eff_cfg.bash_wake_wait_ms > 0
+                && !self.has_pending_steers().await
+                && (self.tools.job_registry.has_completed_unconsumed()
+                    || self.tools.job_registry.has_pending_wake_jobs())
+            {
+                let wake_notices = self.wait_and_drain_bash_wakeups(&eff_cfg, &cancel).await?;
+                if !wake_notices.is_empty() {
+                    let combined = wake_notices.join("\n\n");
+                    self.session
+                        .lock()
+                        .await
+                        .push_message(Message::system_note(combined.clone()))?;
+                    self.events.push(AgentEvent::ModuleAdvisory {
+                        signal: "bash_done".into(),
+                        message: combined,
+                    });
+                    idle_turn_streak = 0;
+                    continue;
+                }
+            }
+
             // Evaluate turn-boundary module hooks (skip only when halted or retrying an empty reply).
             let mut boundary_resume = false;
             if !should_halt && !is_empty_reply_retry && !self.modules.is_empty() {
@@ -1498,6 +1534,99 @@ impl Agent {
             metrics,
             halted_reason,
         })
+    }
+
+    /// Reactively waits for yielded background `Bash` jobs (0% CPU, keeping the KV-cache warm via
+    /// `KeepWarmGuard`), coalesces simultaneous completions inside `bash_wake_batch_ms`, and
+    /// formats each completed job into a closed `<harness_notice kind="bash-done">` block.
+    async fn wait_and_drain_bash_wakeups(
+        &self,
+        eff_cfg: &carnot_core::CarnotConfig,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<String>> {
+        use std::time::Duration;
+
+        let jobs = &self.tools.job_registry;
+        let job_notify = jobs.notify();
+        let steer_notify = self.steer_notify();
+
+        if !jobs.has_completed_unconsumed() && jobs.has_pending_wake_jobs() {
+            let _keep_warm = self.spawn_keep_warm_guard().await;
+            let wait_deadline = Instant::now() + Duration::from_millis(eff_cfg.bash_wake_wait_ms);
+            while !jobs.has_completed_unconsumed() && jobs.has_pending_wake_jobs() {
+                let remaining = wait_deadline.saturating_duration_since(Instant::now());
+                if self.has_pending_steers().await {
+                    return Ok(Vec::new());
+                }
+                if remaining.is_zero() {
+                    break;
+                }
+                let job_notified = job_notify.notified();
+                let steer_notified = steer_notify.notified();
+                tokio::pin!(job_notified);
+                tokio::pin!(steer_notified);
+                // Enable waiters BEFORE re-checking conditions so fast exits cannot slip through.
+                job_notified.as_mut().enable();
+                steer_notified.as_mut().enable();
+                if self.has_pending_steers().await {
+                    return Ok(Vec::new());
+                }
+                if jobs.has_completed_unconsumed() || !jobs.has_pending_wake_jobs() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(CarnotError::Cancelled),
+                    () = steer_notified => return Ok(Vec::new()),
+                    () = job_notified => {}
+                    () = tokio::time::sleep(remaining) => break,
+                }
+            }
+        }
+
+        // Short coalescing window when sibling jobs are still running so a wave of simultaneous
+        // completions wakes the model once instead of burning N separate LLM turns.
+        if jobs.has_completed_unconsumed()
+            && jobs.has_pending_wake_jobs()
+            && eff_cfg.bash_wake_batch_ms > 0
+            && !self.has_pending_steers().await
+        {
+            let deadline = Instant::now() + Duration::from_millis(eff_cfg.bash_wake_batch_ms);
+            while jobs.has_pending_wake_jobs() && !self.has_pending_steers().await {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let job_notified = job_notify.notified();
+                let steer_notified = steer_notify.notified();
+                tokio::pin!(job_notified);
+                tokio::pin!(steer_notified);
+                job_notified.as_mut().enable();
+                steer_notified.as_mut().enable();
+                if !jobs.has_pending_wake_jobs() || self.has_pending_steers().await {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(CarnotError::Cancelled),
+                    () = steer_notified => break,
+                    () = job_notified => {}
+                    () = tokio::time::sleep(remaining) => break,
+                }
+            }
+        }
+
+        let completed = jobs.take_completed_unconsumed();
+        let mut notices = Vec::with_capacity(completed.len());
+        for done in completed {
+            let formatted = self.tools.format_completed_bash_job(&done)?;
+            let safe = neutralize_harness_markers(&formatted);
+            notices.push(format!(
+                "<harness_notice kind=\"bash-done\" job=\"{}\" exit=\"{}\" duration_s=\"{:.2}\">\n{safe}\n</harness_notice>",
+                done.job_id, done.exit_code, done.elapsed_s
+            ));
+        }
+        Ok(notices)
     }
 
     /// Compares the provider-reported cache usage with what the previous request left cached

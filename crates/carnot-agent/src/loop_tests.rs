@@ -1325,3 +1325,74 @@ async fn autonomous_gate_short_circuits_on_unchanged_workspace() {
     let _ = std::fs::remove_file(&counter_file);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn reactive_bash_wakeup_batches_yielded_jobs_and_suppresses_consumed_ones() {
+    // 1. Two yielded Bash jobs finish close together: when the model stops calling tools, the
+    //    agent wakes reactively with BOTH completions batched in a single `<harness_notice>` turn.
+    let (dir, mut cfg) = workspace("bash-wake-batch");
+    cfg.bash_yield_ms = 40;
+    cfg.bash_wake_wait_ms = 5_000;
+    cfg.bash_wake_batch_ms = 400;
+
+    let (faux, agent) = faux_agent(
+        cfg.clone(),
+        vec![
+            ScriptedTurn::tool_calls(vec![
+                (
+                    "b1",
+                    "Bash",
+                    json!({"command": "sleep 0.14 && echo job_one_ok"}),
+                ),
+                (
+                    "b2",
+                    "Bash",
+                    json!({"command": "sleep 0.18 && echo job_two_ok"}),
+                ),
+            ]),
+            ScriptedTurn::text("waiting for jobs"),
+            ScriptedTurn::text("both jobs finished"),
+        ],
+    );
+    let out = agent.prompt("run two builds").await.expect("run");
+    assert_eq!(out.final_text, "both jobs finished");
+    let reqs = faux.recorded_requests();
+    assert_eq!(
+        reqs.len(),
+        3,
+        "two sibling yielded jobs must wake the agent in a single batched turn"
+    );
+    let notes = system_notes(&reqs[2].messages);
+    let wake_note = notes
+        .iter()
+        .find(|n| n.contains("<harness_notice kind=\"bash-done\""))
+        .expect("expected bash-done harness notice");
+    assert!(
+        wake_note.contains("job_one_ok") && wake_note.contains("job_two_ok"),
+        "batched wake notice must contain both job outputs:\n{wake_note}"
+    );
+
+    // 2. A yielded job that the model manually collects via `Bash{"job":"job-1"}` is marked
+    //    consumed and must NOT trigger a duplicate post-turn wake-up.
+    let (faux2, agent2) = faux_agent(
+        cfg,
+        vec![
+            ScriptedTurn::tool_calls(vec![(
+                "b1",
+                "Bash",
+                json!({"command": "sleep 0.12 && echo manual_collect_ok"}),
+            )]),
+            ScriptedTurn::tool_calls(vec![("b2", "Bash", json!({"job": "job-1", "timeout": 5}))]),
+            ScriptedTurn::text("collected manually"),
+        ],
+    );
+    let out2 = agent2.prompt("collect manually").await.expect("run2");
+    assert_eq!(out2.final_text, "collected manually");
+    assert_eq!(
+        faux2.recorded_requests().len(),
+        3,
+        "manually collected job must never fire a duplicate wake-up turn"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

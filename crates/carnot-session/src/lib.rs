@@ -11,6 +11,9 @@
 //!     `redacted_thinking` blocks from the kept tail (S-2) so Anthropic signatures stay valid.
 
 mod image;
+pub mod lease;
+
+pub use lease::SessionLease;
 
 use carnot_core::{CarnotError, Message, Result, Role, ToolSpec, Usage};
 use serde::{Deserialize, Serialize};
@@ -273,6 +276,8 @@ pub struct SessionStore {
     token_calibration_samples: u32,
     /// Unix timestamp (ms) of the most recent recorded session activity (used to detect cold provider caches).
     last_activity_unix_ms: Option<u64>,
+    /// Inter-process exclusive lease held while this session file is open for writing.
+    _lease: Option<SessionLease>,
 }
 
 impl SessionStore {
@@ -335,13 +340,14 @@ impl SessionStore {
         let cache_key_id = inherited_cache_key_id.unwrap_or_else(|| session_id.clone());
         let prefix_hash = compute_static_prefix_hash(&static_system_prompt, &tools)?;
 
-        let (path, writer) = if let Some(dir) = session_dir {
+        let (path, writer, lease) = if let Some(dir) = session_dir {
             fs::create_dir_all(dir)?;
             let p = dir.join(format!("{session_id}.jsonl"));
+            let lease = SessionLease::acquire(&p)?;
             let f = OpenOptions::new().create(true).append(true).open(&p)?;
-            (Some(p), Some(f))
+            (Some(p), Some(f), Some(lease))
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let static_prefix_est_tokens = estimate_static_prefix_tokens(&static_system_prompt, &tools);
@@ -367,6 +373,7 @@ impl SessionStore {
             token_calibration: 1.0,
             token_calibration_samples: 0,
             last_activity_unix_ms: None,
+            _lease: lease,
         };
 
         let header_cache_key = (cache_key_id != session_id).then_some(cache_key_id);
@@ -401,6 +408,13 @@ impl SessionStore {
     }
 
     fn load_internal(path: &Path, readonly: bool) -> Result<Self> {
+        let lease = if readonly {
+            None
+        } else {
+            // Verify the session file exists before creating `.leases/` sidecars.
+            let _ = fs::metadata(path)?;
+            Some(SessionLease::acquire(path)?)
+        };
         let raw = fs::read(path)?;
         let mut entries = Vec::new();
         let mut offset: usize = 0;
@@ -503,6 +517,7 @@ impl SessionStore {
             token_calibration: 1.0,
             token_calibration_samples: 0,
             last_activity_unix_ms: None,
+            _lease: lease,
         };
 
         for entry in entries {

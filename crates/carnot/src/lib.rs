@@ -610,6 +610,16 @@ impl CarnotBuilder {
         self
     }
 
+    pub fn bash_wake_wait_ms(mut self, ms: u64) -> Self {
+        self.config.bash_wake_wait_ms = ms;
+        self
+    }
+
+    pub fn bash_wake_batch_ms(mut self, ms: u64) -> Self {
+        self.config.bash_wake_batch_ms = ms;
+        self
+    }
+
     pub fn provider(mut self, provider: Arc<dyn Provider>) -> Self {
         self.provider = Some(provider);
         self
@@ -668,6 +678,9 @@ impl CarnotBuilder {
         // startup path.
         let expired = Arc::clone(&cas);
         drop(tokio::task::spawn_blocking(move || expired.gc_expired()));
+        drop(tokio::task::spawn_blocking(
+            carnot_tools::bash::reap_orphans,
+        ));
         let mut cfgs = if self.disable_mcp {
             std::collections::BTreeMap::new()
         } else {
