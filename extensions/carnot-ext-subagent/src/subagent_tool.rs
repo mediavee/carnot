@@ -705,11 +705,26 @@ impl Tool for SubagentTool {
 
                 if !worker.state().is_running() {
                     let rep_opt = worker.last_report.lock().ok().and_then(|g| g.clone());
+                    let inbox_msgs: Vec<String> = worker
+                        .recent_inbox
+                        .lock()
+                        .map(|g| g.iter().cloned().collect())
+                        .unwrap_or_default();
                     worker.report_unread.store(false, Ordering::Release);
-                    if !worker.keep_alive {
-                        fleet.remove(job_id);
+                    if !worker.keep_alive
+                        && let Some(removed) = fleet.remove(job_id)
+                    {
+                        removed.drop_worktree_if_idle(false);
                     }
-                    if let Some(rep) = rep_opt {
+                    if let Some(mut rep) = rep_opt {
+                        if !inbox_msgs.is_empty() {
+                            use std::fmt::Write as _;
+                            let _ = write!(
+                                rep.report,
+                                "\n\n[worker-messages untrusted from `{job_id}`]\n{}",
+                                inbox_msgs.join("\n---\n")
+                            );
+                        }
                         let details = report_to_details(&rep);
                         return Ok(if rep.is_error {
                             ToolOutput::err_text(rep.report).with_details(details)
@@ -720,11 +735,24 @@ impl Tool for SubagentTool {
                 }
 
                 let cost_so_far = worker.cost_usd();
-                return Ok(ToolOutput::ok_text(format!(
+                let inbox_msgs: Vec<String> = worker
+                    .recent_inbox
+                    .lock()
+                    .map(|g| g.iter().cloned().collect())
+                    .unwrap_or_default();
+                let mut status_text = format!(
                     "[{} — still running; call Subagent{{\"job\":\"{job_id}\",\"wait\":true}} to wait, SendMessage{{\"to\":\"{job_id}\",\"message\":\"...\"}} to steer, or Subagent{{\"job\":\"{job_id}\",\"kill\":true}} to stop]",
                     worker.progress_line()
-                ))
-                .with_details(json!({
+                );
+                if !inbox_msgs.is_empty() {
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        status_text,
+                        "\n\n[worker-messages untrusted from `{job_id}`]\n{}",
+                        inbox_msgs.join("\n---\n")
+                    );
+                }
+                return Ok(ToolOutput::ok_text(status_text).with_details(json!({
                     "job_id": job_id,
                     "finished": false,
                     "turns": worker.turns_completed.load(Ordering::Relaxed),
@@ -812,6 +840,7 @@ impl Tool for SubagentTool {
                     state_tx,
                     state_rx,
                     last_report: Mutex::new(None),
+                    recent_inbox: Mutex::new(std::collections::VecDeque::new()),
                     report_unread: AtomicBool::new(false),
                     run_lock: tokio::sync::Mutex::new(()),
                 });

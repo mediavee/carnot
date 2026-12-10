@@ -195,7 +195,13 @@ impl PermissionBroker for TuiPermissionBroker {
             };
             if matches!(
                 effective_tool.as_str(),
-                "Read" | "Grep" | "ToolSearch" | "AskUser" | "MemorySearch" | "LspQuery"
+                "Read"
+                    | "Grep"
+                    | "ToolSearch"
+                    | "AskUser"
+                    | "MemorySearch"
+                    | "LspQuery"
+                    | "ReadTranscript"
             ) || self.allowed_always.lock().await.contains(&effective_tool)
             {
                 return Ok(ToolGateDecision::Allow);
@@ -403,6 +409,29 @@ pub async fn run_tui(agent: Arc<Agent>, launch: TuiLaunchInfo) -> i32 {
                             app.push_notice(
                                 NoticeKind::Error,
                                 format!("Compaction failed: {e}"),
+                                None,
+                            );
+                        }
+                    }
+                }
+                UiMsg::SideQuestionFinished { question, result } => {
+                    app.refresh_agent_snapshot().await;
+                    match result {
+                        Ok(side) => {
+                            let header = format!(
+                                "/btw · {} (in:{} cached:{} out:{} · ${:.4})",
+                                carnot::display::clip_one_line(&question, 56),
+                                fmt_tokens(side.usage.input_tokens),
+                                fmt_tokens(side.usage.cache_read_tokens),
+                                fmt_tokens(side.usage.output_tokens),
+                                side.usage.cost_usd,
+                            );
+                            app.push_notice(NoticeKind::Info, header, Some(side.answer));
+                        }
+                        Err(e) => {
+                            app.push_notice(
+                                NoticeKind::Error,
+                                format!("Side question failed: {e}"),
                                 None,
                             );
                         }

@@ -20,12 +20,14 @@ use carnot_core::{
     ToolResultBlock, Usage,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const API_ID: &str = "openai-responses";
+const MAX_TRACKED_SESSIONS: usize = 1_024;
+const MAX_STICKY_HEADER_BYTES: usize = 512;
 
 #[derive(Debug)]
 pub struct OpenAiResponsesAdapter;
@@ -44,12 +46,44 @@ impl ApiAdapter for OpenAiResponsesAdapter {
 pub struct OpenAiResponsesProvider {
     client: reqwest::Client,
     spec: ResolvedProviderSpec,
+    /// Per-cache-session sticky routing token captured from `compat.sticky_response_header`.
+    sticky_headers: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl OpenAiResponsesProvider {
     pub fn from_spec(spec: ResolvedProviderSpec) -> Self {
         let client = crate::build_http_client_for_url(&spec.base_url);
-        Self { client, spec }
+        Self {
+            client,
+            spec,
+            sticky_headers: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn sticky_header_for(&self, cache_key: &str) -> Option<String> {
+        self.sticky_headers
+            .lock()
+            .ok()
+            .and_then(|g| g.get(cache_key).cloned())
+    }
+
+    fn record_sticky_header(&self, cache_key: String, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_STICKY_HEADER_BYTES
+            || !trimmed.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        {
+            return;
+        }
+        if let Ok(mut g) = self.sticky_headers.lock() {
+            if g.len() >= MAX_TRACKED_SESSIONS
+                && !g.contains_key(&cache_key)
+                && let Some(evict_key) = g.keys().next().cloned()
+            {
+                g.remove(&evict_key);
+            }
+            g.insert(cache_key, trimmed.to_string());
+        }
     }
 
     pub fn build_body(&self, req: &ProviderRequest) -> Value {
@@ -306,11 +340,14 @@ impl Provider for OpenAiResponsesProvider {
             let body = self.build_body(&request);
             let mut extra_headers: Vec<(String, String)> = Vec::new();
             let compat = self.spec.effective_compat(&request.model);
+            let cache_key = session_cache_key(&request.prefix_hash, &request.session_id);
             if let Some(ref hdr) = compat.session_id_header {
-                extra_headers.push((
-                    hdr.clone(),
-                    session_cache_key(&request.prefix_hash, &request.session_id),
-                ));
+                extra_headers.push((hdr.clone(), cache_key.clone()));
+            }
+            if let Some(ref sticky_hdr) = compat.sticky_response_header
+                && let Some(val) = self.sticky_header_for(&cache_key)
+            {
+                extra_headers.push((sticky_hdr.clone(), val));
             }
 
             let resp = crate::send_authorized_json_post(
@@ -325,6 +362,15 @@ impl Provider for OpenAiResponsesProvider {
 
             if !resp.status().is_success() {
                 return Err(http_error(&self.spec.provider_id, resp).await);
+            }
+
+            if let Some(ref sticky_hdr) = compat.sticky_response_header
+                && let Some(val) = resp
+                    .headers()
+                    .get(sticky_hdr.as_str())
+                    .and_then(|v| v.to_str().ok())
+            {
+                self.record_sticky_header(cache_key, val);
             }
 
             let (tx, rx) = mpsc::channel(64);
@@ -778,6 +824,108 @@ mod tests {
                     if id == "fc_1" && name == "Read" && input["path"] == json!("lib.rs")
             )),
             "function_call must be reconstructed cleanly"
+        );
+    }
+
+    #[tokio::test]
+    async fn sticky_response_header_echoes_per_session_and_rejects_malformed_values() {
+        type SeenHeaders = Vec<(Option<String>, Option<String>)>;
+
+        use crate::test_support::{collect_stream, stream_request};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen_headers: Arc<Mutex<SeenHeaders>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_headers);
+
+        let srv = tokio::spawn(async move {
+            let sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n";
+            for turn in 0..3 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.expect("read");
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let find_hdr = |name: &str| {
+                    head.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case(name)
+                            .then(|| v.trim().to_string())
+                    })
+                };
+                seen_clone
+                    .lock()
+                    .expect("lock")
+                    .push((find_hdr("session_id"), find_hdr("x-codex-turn-state")));
+                let sticky_out = match turn {
+                    0 => "x-codex-turn-state: shard-token-1\r\n",
+                    // Control/space value must be ignored so the previous valid token stays intact.
+                    1 => "x-codex-turn-state: bad token with space\r\n",
+                    _ => "",
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{sticky_out}Content-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let mut spec = make_responses_spec(&format!("http://{addr}/v1"));
+        spec.compat.session_id_header = Some("session_id".into());
+        spec.compat.sticky_response_header = Some("x-codex-turn-state".into());
+        let provider = OpenAiResponsesProvider::from_spec(spec);
+
+        let mut req_a = stream_request("gpt-6.2-sol", "prefix-a");
+        req_a.session_id = "sess-a".into();
+        let rx1 = provider
+            .stream(req_a.clone(), CancellationToken::new())
+            .await
+            .expect("turn 1");
+        let _ = collect_stream(rx1).await;
+
+        let rx2 = provider
+            .stream(req_a, CancellationToken::new())
+            .await
+            .expect("turn 2");
+        let _ = collect_stream(rx2).await;
+
+        let mut req_b = stream_request("gpt-6.2-sol", "prefix-a");
+        req_b.session_id = "sess-b".into();
+        let rx3 = provider
+            .stream(req_b, CancellationToken::new())
+            .await
+            .expect("turn 3");
+        let _ = collect_stream(rx3).await;
+        srv.await.expect("server");
+
+        let recorded = seen_headers.lock().expect("lock").clone();
+        assert_eq!(recorded.len(), 3);
+        assert!(
+            recorded[0]
+                .0
+                .as_deref()
+                .is_some_and(|s| s.starts_with("carnot-"))
+        );
+        assert_eq!(recorded[0].1, None, "turn 1 has no prior sticky token");
+        assert_eq!(
+            recorded[1].0, recorded[0].0,
+            "same session keeps session_id"
+        );
+        assert_eq!(
+            recorded[1].1.as_deref(),
+            Some("shard-token-1"),
+            "turn 2 must echo server sticky header"
+        );
+        assert_ne!(
+            recorded[2].0, recorded[0].0,
+            "distinct session gets distinct session_id"
+        );
+        assert_eq!(
+            recorded[2].1, None,
+            "sticky header must stay isolated per cache session"
         );
     }
 }

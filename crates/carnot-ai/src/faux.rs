@@ -154,6 +154,8 @@ impl ScriptedTurn {
 /// Deterministic local provider simulating exact Anthropic prefix-cache accounting & streaming.
 #[derive(Debug, Clone)]
 pub struct FauxProvider {
+    name: String,
+    native_tool_search: bool,
     turns: Arc<Mutex<VecDeque<ScriptedTurn>>>,
     seen_requests: Arc<Mutex<Vec<ProviderRequest>>>,
     cached_prefix_tokens: Arc<Mutex<u64>>,
@@ -164,12 +166,26 @@ pub struct FauxProvider {
 impl FauxProvider {
     pub fn new(turns: Vec<ScriptedTurn>) -> Self {
         Self {
+            name: "faux".into(),
+            native_tool_search: false,
             turns: Arc::new(Mutex::new(turns.into())),
             seen_requests: Arc::new(Mutex::new(Vec::new())),
             cached_prefix_tokens: Arc::new(Mutex::new(0)),
             last_prefix_hash: Arc::new(Mutex::new(None)),
             web_caps: ProviderWebCapabilities::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_native_tool_search(mut self, enabled: bool) -> Self {
+        self.native_tool_search = enabled;
+        self
     }
 
     #[must_use]
@@ -187,8 +203,12 @@ impl FauxProvider {
 }
 
 impl Provider for FauxProvider {
-    fn name(&self) -> &'static str {
-        "faux"
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn supports_native_tool_search(&self) -> bool {
+        self.native_tool_search
     }
 
     fn web_capabilities(&self, _model: &str) -> ProviderWebCapabilities {

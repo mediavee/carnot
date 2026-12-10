@@ -7,10 +7,67 @@ use carnot_core::{
 };
 use carnot_ext::prefix_guard::static_system_prompt;
 use carnot_tools::ToolRegistry;
+use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Per-tool serialized footprint for `carnot prompt --inspect`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolFootprint {
+    pub name: String,
+    pub bytes: usize,
+    pub tokens: u64,
+    pub deferred: bool,
+}
+
+/// One Turn-1 dynamic context layer for `carnot prompt --inspect`.
+#[derive(Debug, Clone, Serialize)]
+pub struct PromptLayerFootprint {
+    pub name: String,
+    pub bytes: usize,
+    pub tokens: u64,
+}
+
+/// Zero-API-call breakdown of static (cached) vs Turn-1 dynamic prompt layers.
+#[derive(Debug, Clone, Serialize)]
+pub struct PromptInspection {
+    pub provider: String,
+    pub model: String,
+    pub effort: String,
+    pub cache_ttl: String,
+    pub native_tool_search: bool,
+    pub prefix_hash: String,
+    pub wire_prefix_hash: String,
+    pub static_system_prompt_bytes: usize,
+    pub static_system_prompt_tokens: u64,
+    pub eager_tools: Vec<ToolFootprint>,
+    pub deferred_tools: Vec<ToolFootprint>,
+    pub eager_tools_bytes: usize,
+    pub eager_tools_tokens: u64,
+    pub deferred_tools_bytes: usize,
+    pub deferred_tools_tokens: u64,
+    pub dynamic_turn1_layers: Vec<PromptLayerFootprint>,
+    pub static_prefix_tokens: u64,
+    pub dynamic_turn1_tokens: u64,
+    pub total_turn1_tokens: u64,
+}
+
+pub(crate) fn tool_footprint(spec: &ToolSpec) -> ToolFootprint {
+    let schema = spec.input_schema.to_string();
+    let bytes = spec.name.len() + spec.description.len() + schema.len();
+    let tokens = (carnot_core::estimate_text_tokens(&spec.name)
+        + carnot_core::estimate_text_tokens(&spec.description)
+        + carnot_core::estimate_text_tokens(&schema))
+    .max(1);
+    ToolFootprint {
+        name: spec.name.clone(),
+        bytes,
+        tokens,
+        deferred: spec.defer_loading,
+    }
+}
 
 /// Formats a Unix timestamp (seconds since 1970-01-01 UTC) as `YYYY-MM-DD` using Howard
 /// Hinnant's civil-from-days algorithm (zero external date crates, exact for all Gregorian dates).

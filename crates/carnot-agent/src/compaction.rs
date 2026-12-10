@@ -1163,7 +1163,7 @@ fn draft_summary(
     }
     let _ = write!(
         summary,
-        "Continue immediately from [carnot:task-handoff] without redundantly re-reading already-summarized files.\n[date: {} UTC]",
+        "Continue immediately from [carnot:task-handoff] without redundantly re-reading already-summarized files. Use deferred tool ReadTranscript to retrieve exact pre-compaction messages verbatim if needed.\n[date: {} UTC]",
         crate::context::current_utc_date_ymd()
     );
     (summary, keep_head)

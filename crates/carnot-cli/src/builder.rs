@@ -14,7 +14,7 @@ pub(crate) async fn build_agent(
     cli: &Cli,
     cwd: PathBuf,
 ) -> carnot::Result<(Arc<carnot::Agent>, Arc<McpManager>)> {
-    build_agent_full(cli, cwd, BTreeMap::new(), Vec::new(), None).await
+    build_agent_full(cli, cwd, BTreeMap::new(), Vec::new(), None, None).await
 }
 
 pub(crate) async fn build_agent_with_mcp(
@@ -22,7 +22,53 @@ pub(crate) async fn build_agent_with_mcp(
     cwd: PathBuf,
     extra_mcp: BTreeMap<String, McpServerConfig>,
 ) -> carnot::Result<(Arc<carnot::Agent>, Arc<McpManager>)> {
-    build_agent_full(cli, cwd, extra_mcp, Vec::new(), None).await
+    build_agent_full(cli, cwd, extra_mcp, Vec::new(), None, None).await
+}
+
+/// Builds a zero-API-call, non-persisting `Agent` matching the exact CLI flags and workspace for
+/// `carnot prompt --inspect`.
+pub(crate) async fn build_agent_for_inspect(
+    cli: &Cli,
+    cwd: PathBuf,
+) -> carnot::Result<(Arc<carnot::Agent>, Arc<McpManager>)> {
+    let reg_opt = cli.load_provider_registry().ok();
+    let default_provider = cli.resolved_provider(reg_opt.as_ref());
+    let routed = cli.model.as_ref().and_then(|m| {
+        reg_opt
+            .as_ref()?
+            .resolve_model_spec(m, cli.provider.as_deref())
+    });
+    let (provider_id, model_opt) = match routed {
+        Some((p, m)) => (p, Some(m)),
+        None => (default_provider, cli.model.clone()),
+    };
+    let native_tool_search = reg_opt.as_ref().map_or_else(
+        || provider_id.eq_ignore_ascii_case("anthropic"),
+        |reg| {
+            let cat = reg.catalog();
+            let model_hint = model_opt.as_deref().unwrap_or("");
+            cat.effective_api(&provider_id, model_hint)
+                .is_some_and(|api| api == "anthropic-messages")
+        },
+    );
+    let stub: Arc<dyn carnot::Provider> = Arc::new(
+        carnot::FauxProvider::new(Vec::new())
+            .with_name(provider_id)
+            .with_native_tool_search(native_tool_search),
+    );
+    let mut inspect_cli = cli.clone();
+    inspect_cli.no_session = true;
+    inspect_cli.resume = None;
+    inspect_cli.continue_last = false;
+    build_agent_full(
+        &inspect_cli,
+        cwd,
+        BTreeMap::new(),
+        Vec::new(),
+        None,
+        Some(stub),
+    )
+    .await
 }
 
 /// The builder settings every agent takes from the command line: provider and model routing,
@@ -102,6 +148,7 @@ pub(crate) async fn build_agent_full(
     extra_mcp: BTreeMap<String, McpServerConfig>,
     extra_modules: Vec<Arc<dyn carnot::Module>>,
     system_prompt_append: Option<String>,
+    override_provider: Option<Arc<dyn carnot::Provider>>,
 ) -> carnot::Result<(Arc<carnot::Agent>, Arc<McpManager>)> {
     let interactive_surface = matches!(cli.mode, Mode::Acp | Mode::Rpc)
         || matches!(cli.command, Some(Commands::Serve { .. }))
@@ -293,6 +340,9 @@ pub(crate) async fn build_agent_full(
             ca_cert_path: cli.egress_proxy_ca_cert.clone(),
             no_proxy: cli.egress_no_proxy.clone(),
         });
+    }
+    if let Some(provider) = override_provider {
+        b = b.provider(provider);
     }
     b.build_async().await
 }

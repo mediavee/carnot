@@ -25,12 +25,16 @@
 //!     sync and background workers).
 
 pub mod budget;
+mod claim_tool;
 pub mod fleet;
 mod send_message;
 mod subagent_tool;
 
 use self::budget::FleetBudget;
-use self::fleet::Fleet;
+use self::claim_tool::FleetClaimTool;
+use self::fleet::{
+    DIGEST_UPDATE_THRESHOLD, DIGEST_WORKERS_THRESHOLD, Fleet, format_coordinator_updates,
+};
 use self::send_message::SendMessageTool;
 use self::subagent_tool::{SubagentTool, non_empty_jobs, non_empty_str};
 use carnot_agent::Agent;
@@ -106,6 +110,7 @@ pub struct SubagentModule {
     budget: Arc<FleetBudget>,
     subagent_tool: Arc<SubagentTool>,
     send_msg_tool: Arc<SendMessageTool>,
+    claim_tool: Arc<FleetClaimTool>,
 }
 
 impl SubagentModule {
@@ -161,6 +166,10 @@ impl SubagentModule {
             fleet: fleet_ref.clone(),
             parent_agent: Arc::clone(&parent_agent),
         });
+        let claim_tool = Arc::new(FleetClaimTool {
+            owner_name: None,
+            fleet: fleet_ref.clone(),
+        });
         Self {
             depth,
             max_depth,
@@ -173,6 +182,7 @@ impl SubagentModule {
             budget,
             subagent_tool,
             send_msg_tool,
+            claim_tool,
         }
     }
 
@@ -209,6 +219,10 @@ impl SubagentModule {
             fleet: fleet_ref.clone(),
             parent_agent: Arc::clone(&parent_agent),
         });
+        let claim_tool = Arc::new(FleetClaimTool {
+            owner_name: Some(worker_name.clone()),
+            fleet: fleet_ref.clone(),
+        });
         Self {
             depth,
             max_depth,
@@ -221,6 +235,7 @@ impl SubagentModule {
             budget,
             subagent_tool,
             send_msg_tool,
+            claim_tool,
         }
     }
 
@@ -255,6 +270,7 @@ impl Module for SubagentModule {
         vec![
             Arc::clone(&self.subagent_tool) as Arc<dyn Tool>,
             Arc::clone(&self.send_msg_tool) as Arc<dyn Tool>,
+            Arc::clone(&self.claim_tool) as Arc<dyn Tool>,
         ]
     }
 
@@ -402,15 +418,10 @@ impl Module for SubagentModule {
             if had_tools {
                 let inbox = fleet.drain_coordinator_inbox();
                 if !inbox.is_empty() {
-                    let blocks: Vec<String> = inbox
-                        .into_iter()
-                        .map(|msg| {
-                            format!(
-                                "[worker-update untrusted]\n[message from worker `{}`]\n{}",
-                                msg.from, msg.message
-                            )
-                        })
-                        .collect();
+                    let live_workers = fleet.live_worker_count();
+                    let use_digest = inbox.len() >= DIGEST_UPDATE_THRESHOLD
+                        || live_workers >= DIGEST_WORKERS_THRESHOLD;
+                    let blocks = format_coordinator_updates(&inbox, &[], use_digest, live_workers);
                     parent.queue_system_note(blocks.join("\n\n")).await;
                 }
                 return Ok(BoundaryAction::Continue);
@@ -483,17 +494,10 @@ impl Module for SubagentModule {
                 });
             }
 
-            let (inbox, reports) = fleet.drain_coordinator_updates();
-            let mut update_blocks = Vec::new();
-            for msg in inbox {
-                update_blocks.push(format!(
-                    "[worker-update untrusted]\n[message from worker `{}`]\n{}",
-                    msg.from, msg.message
-                ));
-            }
-            for rep in reports {
-                update_blocks.push(format!("[worker-update untrusted]\n{}", rep.report));
-            }
+            let (inbox, reports, use_digest, live_workers) =
+                fleet.drain_coordinator_updates_adaptive();
+            let mut update_blocks =
+                format_coordinator_updates(&inbox, &reports, use_digest, live_workers);
             if update_blocks.is_empty() && fleet.has_running_workers() {
                 let (rows, total_cost, running) = fleet.list_overview();
                 update_blocks.push(format!(

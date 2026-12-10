@@ -14,7 +14,10 @@
 //! # }
 //! ```
 
-pub use carnot_agent::{Agent, EventLog, EventStream, RunOutcome};
+pub use carnot_agent::{
+    Agent, COMPACT_TOOL_NAME, EventLog, EventStream, PromptInspection, PromptLayerFootprint,
+    READ_TRANSCRIPT_TOOL_NAME, RunOutcome, SideQuestionOutcome, ToolFootprint,
+};
 pub use carnot_ai::{
     Provider,
     anthropic::{AnthropicProvider, AnthropicWireHook},

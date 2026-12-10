@@ -1299,3 +1299,45 @@ async fn conformance_grok_4_7_responses_sticky_conv_header_and_muse_meta_respons
         "OpenAI 24h prompt_cache_retention must not be cold-pruned after 5m"
     );
 }
+
+#[test]
+fn conformance_openai_routes_reasoning_models_to_responses_with_sticky_headers() {
+    let catalog = ProviderCatalog::embedded().expect("embedded catalog");
+    for model in [
+        "gpt-6.2-sol",
+        "gpt-5.4",
+        "o3",
+        "o4-mini",
+        "codex-mini-latest",
+    ] {
+        assert_eq!(
+            catalog.effective_api("openai", model).as_deref(),
+            Some("openai-responses"),
+            "openai/{model} must route to stateless openai-responses"
+        );
+        let spec = resolve_spec_no_env(&catalog, "openai", model, None);
+        assert_eq!(spec.api, "openai-responses");
+        assert_eq!(spec.compat.session_id_header.as_deref(), Some("session_id"));
+        assert_eq!(
+            spec.compat.sticky_response_header.as_deref(),
+            Some("x-codex-turn-state")
+        );
+        assert_eq!(spec.compat.include_encrypted_reasoning, Some(true));
+    }
+    assert_eq!(
+        catalog.effective_api("openai", "gpt-4o").as_deref(),
+        Some("openai-completions"),
+        "legacy GPT-4.x models must stay on openai-completions"
+    );
+    let mut anth_spec = spec_for(&catalog, "anthropic", "http://127.0.0.1:9".into());
+    anth_spec.compat.session_id_header = Some("x-session-affinity".into());
+    let anth = AnthropicProvider::from_spec(anth_spec);
+    let mut req = sample_request("claude-sonnet-5-5", Vec::new());
+    req.session_id = "sess-42".into();
+    let hdrs = anth.request_headers(&req);
+    assert!(
+        hdrs.iter()
+            .any(|(k, v)| k == "x-session-affinity" && v.starts_with("carnot-")),
+        "AnthropicProvider must honor compat.session_id_header when configured: {hdrs:?}"
+    );
+}

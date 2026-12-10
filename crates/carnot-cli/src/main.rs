@@ -16,8 +16,8 @@ use crate::args::active_extension_badges;
 use crate::args::{Cli, Commands, Mode, compiled_extensions};
 use crate::auth_cmd::run_auth_cmd;
 use crate::builder::{
-    build_agent, build_agent_for_replay, build_agent_full, load_image_blocks,
-    resolve_one_shot_prompt,
+    build_agent, build_agent_for_inspect, build_agent_for_replay, build_agent_full,
+    load_image_blocks, resolve_one_shot_prompt,
 };
 use crate::doctor::{run_doctor, run_mcp_cmd};
 use crate::hosts::{CliAcpHost, CliRpcHost, list_rpc_models};
@@ -219,6 +219,26 @@ async fn async_main(cli: Cli, cwd: PathBuf) -> i32 {
             Commands::Auth { action } => {
                 return run_auth_cmd(&cli, action).await;
             }
+            Commands::Prompt { inspect: _, json } => {
+                let (agent, mcp) = match build_agent_for_inspect(&cli, cwd).await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        eprintln!("prompt inspect error: {e}");
+                        return 1;
+                    }
+                };
+                let report = agent.inspect_prompt().await;
+                mcp.shutdown_all().await;
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                } else {
+                    print_prompt_inspection(&report);
+                }
+                return 0;
+            }
             Commands::Serve { addr } => {
                 if let Ok(sock) = addr.parse::<std::net::SocketAddr>()
                     && !sock.ip().is_loopback()
@@ -409,6 +429,7 @@ async fn async_main(cli: Cli, cwd: PathBuf) -> i32 {
             BTreeMap::new(),
             vec![host_mod],
             sys_append,
+            None,
         )
         .await
         {
@@ -673,6 +694,61 @@ async fn async_main(cli: Cli, cwd: PathBuf) -> i32 {
     code
 }
 
+fn print_prompt_inspection(r: &carnot::PromptInspection) {
+    println!(
+        "Carnot Prompt Inspection ($0 offline · provider={} model={} effort={} cache_ttl={})",
+        r.provider, r.model, r.effort, r.cache_ttl
+    );
+    println!("  prefix_hash       : {}", r.prefix_hash);
+    println!("  wire_prefix_hash  : {}", r.wire_prefix_hash);
+    println!("  native_tool_search: {}", r.native_tool_search);
+    println!();
+    println!("Static prefix (cached 100% across turns):");
+    println!(
+        "  {:<28} {:>8} B   {:>6} est. tok",
+        "static_system_prompt", r.static_system_prompt_bytes, r.static_system_prompt_tokens
+    );
+    println!(
+        "  {:<28} {:>8} B   {:>6} est. tok  ({} eager)",
+        "eager_tools",
+        r.eager_tools_bytes,
+        r.eager_tools_tokens,
+        r.eager_tools.len()
+    );
+    for t in &r.eager_tools {
+        println!(
+            "    - {:<24} {:>8} B   {:>6} est. tok",
+            t.name, t.bytes, t.tokens
+        );
+    }
+    println!(
+        "  {:<28} {:>8} B   {:>6} est. tok  ({} deferred · 0 eager prefix tok)",
+        "deferred_tools",
+        r.deferred_tools_bytes,
+        r.deferred_tools_tokens,
+        r.deferred_tools.len()
+    );
+    for t in &r.deferred_tools {
+        println!(
+            "    - {:<24} {:>8} B   {:>6} est. tok",
+            t.name, t.bytes, t.tokens
+        );
+    }
+    println!();
+    println!("Dynamic Turn-1 context (cached after Turn 1):");
+    for layer in &r.dynamic_turn1_layers {
+        println!(
+            "  {:<28} {:>8} B   {:>6} est. tok",
+            layer.name, layer.bytes, layer.tokens
+        );
+    }
+    println!();
+    println!(
+        "Totals: static_prefix=~{} tok · turn1_dynamic=~{} tok · total_turn1=~{} tok",
+        r.static_prefix_tokens, r.dynamic_turn1_tokens, r.total_turn1_tokens
+    );
+}
+
 async fn wait_termination_signal() -> i32 {
     #[cfg(unix)]
     {
@@ -769,5 +845,58 @@ mod tests {
         assert_eq!(mode(&["--web"]), carnot::WebMode::Auto);
         assert_eq!(mode(&["--allow-network"]), carnot::WebMode::Auto);
         assert_eq!(mode(&["--web-mode", "native"]), carnot::WebMode::Native);
+    }
+
+    #[tokio::test]
+    async fn prompt_inspect_runs_offline_without_credentials_and_reports_layers() {
+        let cli = Cli::try_parse_from([
+            "carnot",
+            "--no-mcp",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-5-5",
+            "prompt",
+            "--inspect",
+            "--json",
+        ])
+        .expect("parse");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Prompt {
+                inspect: true,
+                json: true
+            })
+        ));
+        let tmp =
+            std::env::temp_dir().join(format!("carnot-prompt-inspect-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let (agent, mcp) = build_agent_for_inspect(&cli, tmp.clone())
+            .await
+            .expect("offline build");
+        let report = agent.inspect_prompt().await;
+        mcp.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert!(report.native_tool_search);
+        assert_ne!(report.prefix_hash, "");
+        assert!(report.static_system_prompt_tokens > 0);
+        assert!(report.eager_tools.iter().any(|t| t.name == "Bash"));
+        assert!(
+            report
+                .deferred_tools
+                .iter()
+                .any(|t| t.name == "ReadTranscript")
+        );
+        assert!(
+            report
+                .dynamic_turn1_layers
+                .iter()
+                .any(|l| l.name == "utc_date_tag")
+        );
+        assert_eq!(
+            report.total_turn1_tokens,
+            report.static_prefix_tokens + report.dynamic_turn1_tokens
+        );
     }
 }

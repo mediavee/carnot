@@ -30,7 +30,7 @@
     "openai": {
       "api": "openai-completions",
       "aliases": ["gpt"],
-      "description": "OpenAI Chat Completions API",
+      "description": "OpenAI API (stateless Responses API with encrypted reasoning & sticky cache routing for GPT-5/GPT-6/o3/o4/Codex; Chat Completions for GPT-4.x)",
       "base_url": "https://api.openai.com/v1",
       "base_url_envs": ["OPENAI_BASE_URL"],
       "default_model": "gpt-5.4",
@@ -45,6 +45,7 @@
         "supports_xhigh_reasoning": true,
         "supports_prompt_cache_key": true,
         "supports_prompt_cache_retention": true,
+        "session_id_header": "session_id",
         "send_stream_options": true
       },
       "usage_map": {
@@ -53,7 +54,26 @@
         "cache_read_ptr": "/prompt_tokens_details/cached_tokens",
         "reasoning_ptr": "/completion_tokens_details/reasoning_tokens",
         "cached_included_in_input": true
-      }
+      },
+      "model_routes": [
+        {
+          "prefixes": ["gpt-5", "gpt-6", "o3", "o4", "codex-"],
+          "api": "openai-responses",
+          "compat": {
+            "store": false,
+            "include_encrypted_reasoning": true,
+            "supports_developer_role": true,
+            "supports_reasoning_effort": true,
+            "supports_xhigh_reasoning": true,
+            "supports_prompt_cache_key": true,
+            "supports_prompt_cache_retention": true,
+            "session_id_header": "session_id",
+            "sticky_response_header": "x-codex-turn-state",
+            "supports_native_web_search": true,
+            "supports_native_web_fetch": true
+          }
+        }
+      ]
     },
     "openai-responses": {
       "api": "openai-responses",
@@ -73,6 +93,8 @@
         "supports_xhigh_reasoning": true,
         "supports_prompt_cache_key": true,
         "supports_prompt_cache_retention": true,
+        "session_id_header": "session_id",
+        "sticky_response_header": "x-codex-turn-state",
         "supports_native_web_search": true,
         "supports_native_web_fetch": true
       }
@@ -473,6 +495,8 @@
             "supports_xhigh_reasoning": true,
             "supports_prompt_cache_key": true,
             "supports_prompt_cache_retention": true,
+            "session_id_header": "session_id",
+            "sticky_response_header": "x-codex-turn-state",
             "supports_native_web_search": true,
             "supports_native_web_fetch": true
           }
@@ -637,6 +661,8 @@
             "supports_xhigh_reasoning": true,
             "supports_prompt_cache_key": true,
             "supports_prompt_cache_retention": true,
+            "session_id_header": "session_id",
+            "sticky_response_header": "x-codex-turn-state",
             "supports_native_web_search": true,
             "supports_native_web_fetch": true
           }

@@ -49,6 +49,11 @@ pub(crate) const SLASH_COMMANDS: &[SlashSpec] = &[
         desc: "List active & deferred tools",
     },
     SlashSpec {
+        name: "btw",
+        usage: "/btw <question>",
+        desc: "Ask a cache-warm ephemeral side question (no tools)",
+    },
+    SlashSpec {
         name: "compact",
         usage: "/compact [focus]",
         desc: "Run cache-warm semantic compaction",
@@ -115,6 +120,10 @@ pub(crate) enum UiMsg {
     Agent(AgentEvent),
     TurnFinished(carnot::Result<RunOutcome>),
     CompactionFinished(carnot::Result<(u64, u64, bool)>),
+    SideQuestionFinished {
+        question: String,
+        result: carnot::Result<carnot::SideQuestionOutcome>,
+    },
     PermissionReq {
         effective_tool: String,
         summary: String,

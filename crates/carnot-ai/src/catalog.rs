@@ -380,6 +380,10 @@ pub struct CompatFlags {
     pub send_stream_options: Option<bool>,
     #[serde(default)]
     pub session_id_header: Option<String>,
+    /// Optional server response header echoed back on subsequent requests of the same cache session
+    /// for sticky backend cache-shard routing (e.g. `x-codex-turn-state`).
+    #[serde(default)]
+    pub sticky_response_header: Option<String>,
     #[serde(default)]
     pub store: Option<bool>,
     #[serde(default)]
@@ -470,6 +474,7 @@ impl CompatFlags {
             requires_thinking_signature,
             send_stream_options,
             session_id_header,
+            sticky_response_header,
             store,
             include_encrypted_reasoning,
             thinking_style,

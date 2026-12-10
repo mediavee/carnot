@@ -219,7 +219,7 @@ impl TuiApp {
                     let chosen = slash[self.slash_selected.min(slash.len() - 1)];
                     let needs_arg = matches!(
                         chosen.name,
-                        "model" | "effort" | "cache" | "approve" | "compact"
+                        "model" | "effort" | "cache" | "approve" | "compact" | "btw"
                     );
                     if needs_arg {
                         self.editor.set_text(&format!("/{} ", chosen.name));

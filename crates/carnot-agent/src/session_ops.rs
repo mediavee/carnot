@@ -671,6 +671,106 @@ impl Agent {
         self.session.lock().await.prefix_hash.clone()
     }
 
+    /// Computes a zero-API-call static vs Turn-1 dynamic prompt breakdown without mutating session
+    /// state or consuming any provider tokens (backs `carnot prompt --inspect`).
+    pub async fn inspect_prompt(&self) -> crate::PromptInspection {
+        let (eff_cfg, active_provider) = self.effective_config_and_provider().await;
+        let native_tool_search = active_provider.supports_native_tool_search();
+        let all_specs = self.tools.specs();
+        let wire_tools =
+            crate::tool_search::effective_tools_for_provider(&all_specs, native_tool_search);
+        let static_prompt = {
+            let s = self.session.lock().await;
+            s.static_system_prompt.clone()
+        };
+        let prefix_hash = carnot_session::compute_static_prefix_hash(&static_prompt, &wire_tools)
+            .unwrap_or_default();
+        let wire_prefix_hash = carnot_session::compute_wire_prefix_hash(
+            &static_prompt,
+            &wire_tools,
+            &eff_cfg.native_web,
+        );
+
+        let static_system_prompt_bytes = static_prompt.len();
+        let static_system_prompt_tokens = carnot_core::estimate_text_tokens(&static_prompt);
+
+        let mut eager_tools = Vec::new();
+        let mut deferred_tools = Vec::new();
+        for spec in &wire_tools {
+            let fp = crate::context::tool_footprint(spec);
+            if spec.defer_loading {
+                deferred_tools.push(fp);
+            } else {
+                eager_tools.push(fp);
+            }
+        }
+        let eager_tools_bytes: usize = eager_tools.iter().map(|t| t.bytes).sum();
+        let eager_tools_tokens: u64 = eager_tools.iter().map(|t| t.tokens).sum();
+        let deferred_tools_bytes: usize = deferred_tools.iter().map(|t| t.bytes).sum();
+        let deferred_tools_tokens: u64 = deferred_tools.iter().map(|t| t.tokens).sum();
+
+        let mut dynamic_turn1_layers = Vec::new();
+        for m in &self.modules {
+            if let Ok(Some(ctx)) = m.on_session_start(&eff_cfg).await
+                && !ctx.trim().is_empty()
+            {
+                dynamic_turn1_layers.push(crate::PromptLayerFootprint {
+                    name: format!("module:{}", m.name()),
+                    bytes: ctx.len(),
+                    tokens: carnot_core::estimate_text_tokens(&ctx),
+                });
+            }
+        }
+        if !crate::tool_search::should_promote_deferred_directly(&all_specs, native_tool_search) {
+            let deferred_descs = self
+                .deferred_server_descriptions
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if let Some(dir) = crate::tool_search::format_deferred_tools_directory(
+                &self.tools.deferred_tools(),
+                &deferred_descs,
+            ) {
+                dynamic_turn1_layers.push(crate::PromptLayerFootprint {
+                    name: "deferred_tools_directory".into(),
+                    bytes: dir.len(),
+                    tokens: carnot_core::estimate_text_tokens(&dir),
+                });
+            }
+        }
+        let date_tag = format!("[date: {} UTC]", crate::context::current_utc_date_ymd());
+        dynamic_turn1_layers.push(crate::PromptLayerFootprint {
+            name: "utc_date_tag".into(),
+            bytes: date_tag.len(),
+            tokens: carnot_core::estimate_text_tokens(&date_tag),
+        });
+
+        let static_prefix_tokens = static_system_prompt_tokens + eager_tools_tokens;
+        let dynamic_turn1_tokens: u64 = dynamic_turn1_layers.iter().map(|l| l.tokens).sum();
+
+        crate::PromptInspection {
+            provider: active_provider.name().to_string(),
+            model: eff_cfg.model,
+            effort: format!("{:?}", eff_cfg.effort).to_ascii_lowercase(),
+            cache_ttl: format!("{:?}", eff_cfg.cache_ttl).to_ascii_lowercase(),
+            native_tool_search,
+            prefix_hash,
+            wire_prefix_hash,
+            static_system_prompt_bytes,
+            static_system_prompt_tokens,
+            eager_tools,
+            deferred_tools,
+            eager_tools_bytes,
+            eager_tools_tokens,
+            deferred_tools_bytes,
+            deferred_tools_tokens,
+            dynamic_turn1_layers,
+            static_prefix_tokens,
+            dynamic_turn1_tokens,
+            total_turn1_tokens: static_prefix_tokens + dynamic_turn1_tokens,
+        }
+    }
+
     pub async fn metrics(&self) -> SessionMetrics {
         self.metrics.lock().await.clone()
     }

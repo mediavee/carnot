@@ -154,6 +154,7 @@ impl TuiApp {
                     "  /thinking           Toggle reasoning stream (^T)",
                     "  /approve [on|off]   Toggle interactive tool approvals",
                     "  /tools              List active & deferred tools",
+                    "  /btw <question>     Ask a cache-warm ephemeral side question (no tools)",
                     "  /compact [focus]    Run cache-warm semantic compaction",
                     "  /fork               Fork session into a new branch JSONL",
                     "  /undo               Revert last Edit/Write via CAS",
@@ -537,6 +538,25 @@ impl TuiApp {
                     self.push_notice(NoticeKind::Error, format!("Undo failed: {e}"), None);
                 }
             },
+            "btw" => {
+                if rest.is_empty() {
+                    self.push_notice(NoticeKind::Info, "Usage: /btw <question>", None);
+                    return false;
+                }
+                let question = rest.to_string();
+                let preview = carnot::display::clip_one_line(&question, 72);
+                self.push_notice(
+                    NoticeKind::Info,
+                    format!("Side question (cache-warm): {preview}"),
+                    None,
+                );
+                let agent = Arc::clone(&self.agent);
+                let tx = self.ui_tx.clone();
+                tokio::spawn(async move {
+                    let result = agent.ask_side_question(&question).await;
+                    let _ = tx.send(UiMsg::SideQuestionFinished { question, result });
+                });
+            }
             "compact" => {
                 if self.running || self.compacting {
                     self.push_notice(
