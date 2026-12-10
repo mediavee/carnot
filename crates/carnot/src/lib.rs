@@ -14,7 +14,10 @@
 //! # }
 //! ```
 
-pub use carnot_agent::{Agent, EventLog, EventStream, RunOutcome};
+pub use carnot_agent::{
+    Agent, COMPACT_TOOL_NAME, EventLog, EventStream, PromptInspection, PromptLayerFootprint,
+    READ_TRANSCRIPT_TOOL_NAME, RunOutcome, SideQuestionOutcome, ToolFootprint,
+};
 pub use carnot_ai::{
     Provider,
     anthropic::{AnthropicProvider, AnthropicWireHook},
@@ -149,6 +152,7 @@ pub struct CarnotBuilder {
     extra_tools: Vec<Arc<dyn Tool>>,
     extra_mcp_servers: std::collections::BTreeMap<String, McpServerConfig>,
     disable_mcp: bool,
+    disable_extensions: bool,
     shell_only: bool,
     persist_session: bool,
     resume_session: Option<PathBuf>,
@@ -193,6 +197,7 @@ impl CarnotBuilder {
             extra_tools: Vec::new(),
             extra_mcp_servers: std::collections::BTreeMap::new(),
             disable_mcp: false,
+            disable_extensions: false,
             shell_only: false,
             persist_session: true,
             resume_session: None,
@@ -685,6 +690,12 @@ impl CarnotBuilder {
         self
     }
 
+    /// Disables loading drop-in executable extensions (used by offline `prompt --inspect`).
+    pub fn disable_extensions(mut self, disable: bool) -> Self {
+        self.disable_extensions = disable;
+        self
+    }
+
     /// Synchronous build (no MCP server connections; suitable for embedded Rust callers & tests).
     pub fn build(self) -> Result<Arc<Agent>> {
         let cas = Arc::new(CasStore::open(&self.config.workspace_root)?);
@@ -741,13 +752,15 @@ impl CarnotBuilder {
                 .await?,
             )
         };
-        let dropins = load_dropin_extensions(
-            &self.config.workspace_root,
-            &self.config.extension_paths,
-            self.config.trust_workspace_extensions,
-        )
-        .await?;
-        self.extra_modules.extend(dropins);
+        if !self.disable_extensions {
+            let dropins = load_dropin_extensions(
+                &self.config.workspace_root,
+                &self.config.extension_paths,
+                self.config.trust_workspace_extensions,
+            )
+            .await?;
+            self.extra_modules.extend(dropins);
+        }
         let agent = self.build_with_mcp(&cas, &mcp)?;
         Ok((agent, mcp))
     }

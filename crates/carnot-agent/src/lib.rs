@@ -17,9 +17,11 @@ mod loop_tests;
 mod scheduler;
 mod segment;
 mod session_ops;
+mod side_question;
 #[cfg(test)]
 mod tests;
 pub mod tool_search;
+mod transcript_tool;
 mod turn;
 mod turn_tools;
 
@@ -32,8 +34,11 @@ use crate::locks::ToolEffectLocks;
 use crate::segment::SegmentTracker;
 
 pub use compact_tool::COMPACT_TOOL_NAME;
+pub use context::{PromptInspection, PromptLayerFootprint, ToolFootprint};
 pub use event_log::{EventLog, EventStream};
 pub use keep_warm::KeepWarmGuard;
+pub use side_question::SideQuestionOutcome;
+pub use transcript_tool::READ_TRANSCRIPT_TOOL_NAME;
 
 use carnot_ai::Provider;
 use carnot_core::{
@@ -59,8 +64,9 @@ fn register_agent_tools(
     config: &CarnotConfig,
     tools: &mut ToolRegistry,
     modules: &mut Vec<Arc<dyn Module>>,
-) -> SharedQuestionBroker {
+) -> (SharedQuestionBroker, transcript_tool::SharedSessionRef) {
     let question_broker: SharedQuestionBroker = Arc::new(Mutex::new(None));
+    let session_ref: transcript_tool::SharedSessionRef = Arc::new(std::sync::OnceLock::new());
     if config.enable_ask_user {
         modules.push(Arc::new(AskUserModule::new(Arc::clone(&question_broker))));
     }
@@ -71,6 +77,9 @@ fn register_agent_tools(
     }
     if config.modules.compaction {
         tools.register(Arc::new(compact_tool::CompactTool));
+        tools.register(Arc::new(transcript_tool::ReadTranscriptTool::new(
+            Arc::clone(&session_ref),
+        )));
     }
     apply_excluded_tools(tools, &config.excluded_tools);
     // Always register universal `ToolSearch` + `CallDeferredTool` when deferred tools exist so
@@ -81,7 +90,7 @@ fn register_agent_tools(
         tools.register(Arc::new(tool_search::ToolSearchTool::new(&deferred)));
         tools.register(Arc::new(tool_search::CallDeferredTool::new(&deferred)));
     }
-    question_broker
+    (question_broker, session_ref)
 }
 
 pub(crate) fn add_cost_micros(counter: &AtomicU64, cost_usd: f64) {
@@ -128,13 +137,15 @@ pub struct Agent {
     runtime: Mutex<ActiveRuntime>,
     tools: Arc<ToolRegistry>,
     modules: Vec<Arc<dyn Module>>,
-    session: Mutex<SessionStore>,
+    session: Arc<Mutex<SessionStore>>,
     metrics: Arc<Mutex<SessionMetrics>>,
     total_cost_micros: Arc<AtomicU64>,
     /// Start of the last successful cache refresh (Unix ms), `0` before the first one.
     keep_warm_last_ms: Arc<AtomicU64>,
     events: Arc<EventLog>,
     run_lock: Mutex<()>,
+    /// Serializes concurrent `/btw` side questions without blocking the main turn loop.
+    side_question_lock: Mutex<()>,
     cancel_current: Mutex<CancellationToken>,
     turn1_injected: Mutex<bool>,
     raw_user_goal: Mutex<Option<String>>,
@@ -286,7 +297,8 @@ impl Agent {
         mut modules: Vec<Arc<dyn Module>>,
         source: SessionSource<'_>,
     ) -> Result<Self> {
-        let question_broker = register_agent_tools(&config, &mut tools, &mut modules);
+        let (question_broker, session_ref) =
+            register_agent_tools(&config, &mut tools, &mut modules);
         let session_dir = |persist: bool| persist.then_some(config.session_dir.as_path());
         // What a new session header freezes: static prompt, wire tool specs and their hash.
         let frozen_prefix = || {
@@ -359,6 +371,7 @@ impl Agent {
             session,
             already_started,
             question_broker,
+            &session_ref,
         );
         if from_disk && already_started {
             agent.active_segment.get_mut().sensors.mark_resumed();
@@ -369,6 +382,10 @@ impl Agent {
         Ok(agent)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor wires agent fields including acyclic Weak<Mutex<SessionStore>> slot"
+    )]
     fn from_session(
         config: CarnotConfig,
         provider: Arc<dyn Provider>,
@@ -377,6 +394,7 @@ impl Agent {
         mut session: SessionStore,
         turn1_already_injected: bool,
         question_broker: SharedQuestionBroker,
+        session_ref: &transcript_tool::SharedSessionRef,
     ) -> Self {
         let (hydrated_goal, hydrated_followups) =
             hydrate_anchors_from_session(session.active_messages());
@@ -458,17 +476,21 @@ impl Agent {
             );
         }
 
+        let session = Arc::new(Mutex::new(session));
+        let _ = session_ref.set(Arc::downgrade(&session));
+
         Self {
             config,
             runtime: Mutex::new(runtime),
             tools: Arc::new(tools),
             modules,
-            session: Mutex::new(session),
+            session,
             metrics: Arc::new(Mutex::new(SessionMetrics::default())),
             total_cost_micros: Arc::new(AtomicU64::new(0)),
             keep_warm_last_ms: Arc::new(AtomicU64::new(0)),
             events,
             run_lock: Mutex::new(()),
+            side_question_lock: Mutex::new(()),
             cancel_current: Mutex::new(CancellationToken::new()),
             turn1_injected: Mutex::new(turn1_already_injected),
             raw_user_goal: Mutex::new(hydrated_goal),

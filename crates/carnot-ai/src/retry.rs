@@ -155,6 +155,12 @@ impl Provider for ResilientProvider {
             .is_some_and(|p| p.can_keep_warm(request))
     }
 
+    fn clear_sticky_turn(&self, turn_id: &str) {
+        for p in &self.providers {
+            p.clear_sticky_turn(turn_id);
+        }
+    }
+
     /// One attempt on the provider that served this session's last stream (after failover, that
     /// is the provider holding the warm cache entry for this session).
     fn keep_warm(
@@ -350,12 +356,14 @@ mod tests {
             prefix_hash: String::new(),
             session_id: cache_key.into(),
             diagnosis_session_id: diag_id.map(str::to_string),
+            sticky_turn_id: None,
             messages: Vec::new(),
             checkpoint_index: None,
             cache_ttl: CacheTtl::Hybrid,
             effort: ReasoningEffort::Medium,
             max_output_tokens: 1024,
             skip_tail_cache_write: false,
+            disable_tool_use: false,
             native_web: NativeWebConfig::default(),
             ephemeral_tail_notes: Vec::new(),
         }

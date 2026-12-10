@@ -26,12 +26,13 @@ pub const CALL_DEFERRED_TOOL_NAME: &str = "CallDeferredTool";
 /// Rationale:
 ///   - Providers WITH native `defer_loading` (Anthropic) keep `defer_loading: true` on the wire
 ///     (0 static schema tokens + 1-step server tool search).
-///   - Providers WITHOUT native `defer_loading` pay ~240 static tokens + 1 extra LLM round-trip
-///     for `ToolSearch` + `CallDeferredTool`; promoting is cheaper only while the deferred schemas
-///     themselves cost about that much. A tool count says nothing about schema size.
+///   - Providers WITHOUT native `defer_loading` pay ~290 static + Turn-1 directory tokens plus
+///     1 extra LLM round-trip for `ToolSearch` + `CallDeferredTool`; promoting is cheaper while
+///     the deferred schemas themselves fit within that budget (including built-in `Compact` +
+///     `ReadTranscript`). A tool count says nothing about schema size.
 ///   - Whenever MCP tools (`mcp__*`) are present or the schemas exceed the budget, the
 ///     cache-invariant `ToolSearch` + `CallDeferredTool` fallback engages automatically.
-pub const DIRECT_PROMOTE_MAX_TOKENS: u64 = 300;
+pub const DIRECT_PROMOTE_MAX_TOKENS: u64 = 360;
 
 /// Estimated wire tokens of one tool schema (`name` + `description` + `input_schema`).
 fn schema_tokens(spec: &ToolSpec) -> u64 {

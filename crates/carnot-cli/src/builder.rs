@@ -14,7 +14,7 @@ pub(crate) async fn build_agent(
     cli: &Cli,
     cwd: PathBuf,
 ) -> carnot::Result<(Arc<carnot::Agent>, Arc<McpManager>)> {
-    build_agent_full(cli, cwd, BTreeMap::new(), Vec::new(), None).await
+    build_agent_full(cli, cwd, BTreeMap::new(), Vec::new(), None, None).await
 }
 
 pub(crate) async fn build_agent_with_mcp(
@@ -22,7 +22,107 @@ pub(crate) async fn build_agent_with_mcp(
     cwd: PathBuf,
     extra_mcp: BTreeMap<String, McpServerConfig>,
 ) -> carnot::Result<(Arc<carnot::Agent>, Arc<McpManager>)> {
-    build_agent_full(cli, cwd, extra_mcp, Vec::new(), None).await
+    build_agent_full(cli, cwd, extra_mcp, Vec::new(), None, None).await
+}
+
+/// Builds a zero-API-call, non-persisting, side-effect-free `Agent` matching the CLI flags and
+/// workspace for `carnot prompt --inspect` (spawns no MCP servers, hooks, plugins, or drop-ins).
+pub(crate) async fn build_agent_for_inspect(
+    cli: &Cli,
+    cwd: PathBuf,
+) -> carnot::Result<(Arc<carnot::Agent>, Arc<McpManager>)> {
+    let reg_opt = cli.load_provider_registry().ok();
+    let default_provider = cli.resolved_provider(reg_opt.as_ref());
+    let routed = cli.model.as_ref().and_then(|m| {
+        reg_opt
+            .as_ref()?
+            .resolve_model_spec(m, cli.provider.as_deref())
+    });
+    let (provider_id, model_opt) = match routed {
+        Some((p, m)) => (p, Some(m)),
+        None => (default_provider, cli.model.clone()),
+    };
+    let (native_tool_search, web_caps) = reg_opt.as_ref().map_or_else(
+        || {
+            let is_anth = provider_id.eq_ignore_ascii_case("anthropic");
+            (
+                is_anth,
+                carnot::ProviderWebCapabilities {
+                    native_search: is_anth,
+                    native_fetch: is_anth,
+                },
+            )
+        },
+        |reg| {
+            let cat = reg.catalog();
+            let model_hint = model_opt.as_deref().unwrap_or("");
+            let native_ts = cat
+                .effective_api(&provider_id, model_hint)
+                .is_some_and(|api| api == "anthropic-messages");
+            let caps = cat
+                .find_provider(&provider_id)
+                .map(|(_, entry)| {
+                    let effective_model = if model_hint.is_empty() {
+                        entry.default_model.as_deref().unwrap_or("")
+                    } else {
+                        model_hint
+                    };
+                    let route = entry.match_model_route(effective_model);
+                    let mut compat = entry.compat.clone();
+                    if let Some(rc) = route.and_then(|r| r.compat.as_ref()) {
+                        compat = compat.merge_override(rc);
+                    }
+                    if let Some(ov) = cat
+                        .find_model(effective_model)
+                        .and_then(|m| m.compat_override.as_ref())
+                    {
+                        compat = compat.merge_override(ov);
+                    }
+                    carnot::ProviderWebCapabilities {
+                        native_search: compat.supports_native_web_search.unwrap_or(false),
+                        native_fetch: compat.supports_native_web_fetch.unwrap_or(false),
+                    }
+                })
+                .unwrap_or_default();
+            (native_ts, caps)
+        },
+    );
+    let stub: Arc<dyn carnot::Provider> = Arc::new(
+        carnot::FauxProvider::new(Vec::new())
+            .with_name(provider_id)
+            .with_native_tool_search(native_tool_search)
+            .with_web_capabilities(web_caps),
+    );
+    let mut inspect_cli = cli.clone();
+    inspect_cli.no_session = true;
+    inspect_cli.resume = None;
+    inspect_cli.continue_last = false;
+    inspect_cli.record = None;
+    inspect_cli.no_mcp = true;
+    inspect_cli.mcp_configs.clear();
+    inspect_cli.trust_workspace_mcp = false;
+    inspect_cli.extensions.clear();
+    inspect_cli.trust_workspace_extensions = false;
+    #[cfg(feature = "ext-hooks")]
+    {
+        inspect_cli.hooks_files.clear();
+        inspect_cli.claude_hooks = false;
+        inspect_cli.trust_workspace_hooks = false;
+    }
+    #[cfg(feature = "ext-claude-plugins")]
+    {
+        inspect_cli.claude_plugins.clear();
+        inspect_cli.load_installed_claude_plugins = false;
+    }
+    build_agent_full(
+        &inspect_cli,
+        cwd,
+        BTreeMap::new(),
+        Vec::new(),
+        None,
+        Some(stub),
+    )
+    .await
 }
 
 /// The builder settings every agent takes from the command line: provider and model routing,
@@ -102,6 +202,7 @@ pub(crate) async fn build_agent_full(
     extra_mcp: BTreeMap<String, McpServerConfig>,
     extra_modules: Vec<Arc<dyn carnot::Module>>,
     system_prompt_append: Option<String>,
+    override_provider: Option<Arc<dyn carnot::Provider>>,
 ) -> carnot::Result<(Arc<carnot::Agent>, Arc<McpManager>)> {
     let interactive_surface = matches!(cli.mode, Mode::Acp | Mode::Rpc)
         || matches!(cli.command, Some(Commands::Serve { .. }))
@@ -141,7 +242,7 @@ pub(crate) async fn build_agent_full(
         b = b.lsp_diagnostics(cli.lsp_enabled());
     }
     #[cfg(feature = "ext-hooks")]
-    {
+    if override_provider.is_none() {
         let user_hooks_exists = std::env::var_os("HOME").is_some_and(|h| {
             PathBuf::from(h)
                 .join(".carnot")
@@ -163,7 +264,9 @@ pub(crate) async fn build_agent_full(
         }
     }
     #[cfg(feature = "ext-claude-plugins")]
-    if !cli.claude_plugins.is_empty() || cli.load_installed_claude_plugins {
+    if override_provider.is_none()
+        && (!cli.claude_plugins.is_empty() || cli.load_installed_claude_plugins)
+    {
         b = b.claude_plugins_config(carnot::ClaudePluginsConfig {
             plugin_dirs: cli.claude_plugins.clone(),
             load_installed_plugins: cli.load_installed_claude_plugins,
@@ -293,6 +396,10 @@ pub(crate) async fn build_agent_full(
             ca_cert_path: cli.egress_proxy_ca_cert.clone(),
             no_proxy: cli.egress_no_proxy.clone(),
         });
+    }
+    if let Some(provider) = override_provider {
+        let agent = b.disable_extensions(true).provider(provider).build()?;
+        return Ok((agent, Arc::new(McpManager::empty())));
     }
     b.build_async().await
 }

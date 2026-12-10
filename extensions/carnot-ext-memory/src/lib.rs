@@ -649,7 +649,14 @@ impl Module for MemoryModule {
         ]
     }
 
-    fn on_session_start(&self, _config: &CarnotConfig) -> BoxFuture<'_, Result<Option<String>>> {
+    fn on_session_start(&self, config: &CarnotConfig) -> BoxFuture<'_, Result<Option<String>>> {
+        self.inspect_session_start(config)
+    }
+
+    fn inspect_session_start(
+        &self,
+        _config: &CarnotConfig,
+    ) -> BoxFuture<'_, Result<Option<String>>> {
         let digest = self
             .state
             .lock()

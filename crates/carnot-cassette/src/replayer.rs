@@ -291,6 +291,12 @@ impl Provider for ReplayProvider {
         })
     }
 
+    fn clear_sticky_turn(&self, turn_id: &str) {
+        if let Some(ref p) = self.live_provider {
+            p.clear_sticky_turn(turn_id);
+        }
+    }
+
     fn web_capabilities(&self, model: &str) -> ProviderWebCapabilities {
         self.live_provider
             .as_ref()

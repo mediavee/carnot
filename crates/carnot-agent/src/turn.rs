@@ -31,6 +31,21 @@ const MAX_QUOTA_PARKS: u8 = 8;
 const QUOTA_PARK_MIN_DELAY_MS: u64 = 60_000;
 const QUOTA_RESUME_GRACE_MS: u64 = 30_000;
 
+/// Per-logical-turn sticky routing scope (e.g. `x-codex-turn-state`): shared only across
+/// tool-call steps within ONE user turn, cleared automatically when `prompt_inner` returns.
+struct StickyTurnGuard {
+    turn_id: String,
+    providers: Vec<Arc<dyn carnot_ai::Provider>>,
+}
+
+impl Drop for StickyTurnGuard {
+    fn drop(&mut self) {
+        for p in &self.providers {
+            p.clear_sticky_turn(&self.turn_id);
+        }
+    }
+}
+
 /// Returns the bounded sleep duration when a provider reports a long quota reset (`> 60s`) inside
 /// the configured `quota_park_max_secs` window; `None` means fail fast instead of parking.
 pub(crate) fn quota_park_wait_ms(retry_after_ms: u64, max_park_secs: u64) -> Option<u64> {
@@ -423,6 +438,10 @@ impl Agent {
         // `(cached prefix tokens, request start, rolling TTL)` of the previous request when this
         // one should read at least that prefix back from the provider cache.
         let mut cache_baseline: Option<(u64, u64, u64)>;
+        let mut sticky_guard = StickyTurnGuard {
+            turn_id: uuid::Uuid::now_v7().to_string(),
+            providers: Vec::new(),
+        };
 
         for step in 0..self.config.max_turns {
             if cancel.is_cancelled() {
@@ -431,6 +450,13 @@ impl Agent {
 
             self.note_request_start().await;
             let (eff_cfg, active_provider) = self.effective_config_and_provider().await;
+            if !sticky_guard
+                .providers
+                .iter()
+                .any(|p| Arc::ptr_eq(p, &active_provider))
+            {
+                sticky_guard.providers.push(Arc::clone(&active_provider));
+            }
 
             // Proactive cache-warm compaction (provider-grounded token count + cooldown)
             if eff_cfg.modules.compaction {
@@ -508,6 +534,7 @@ impl Agent {
                     prefix_hash: proj.prefix_hash,
                     session_id: proj.cache_key_id,
                     diagnosis_session_id: Some(s.session_id.clone()),
+                    sticky_turn_id: Some(sticky_guard.turn_id.clone()),
                     checkpoint_index: previous_tail
                         .filter(|&i| i < proj.messages.len())
                         .or(proj.checkpoint_index),
@@ -516,6 +543,7 @@ impl Agent {
                     effort: turn_effort,
                     max_output_tokens: eff_cfg.max_output_tokens,
                     skip_tail_cache_write: false,
+                    disable_tool_use: false,
                     native_web: eff_cfg.native_web.clone(),
                     ephemeral_tail_notes: ephemeral_notes.clone(),
                 };
@@ -530,6 +558,7 @@ impl Agent {
             // `stream()` succeeds so a failover provider that supports keep-warm still qualifies.
             let keep_warm_req = eff_cfg.keep_warm_cache.then(|| {
                 let mut r = req.clone();
+                r.sticky_turn_id = None;
                 r.ephemeral_tail_notes.clear();
                 r
             });

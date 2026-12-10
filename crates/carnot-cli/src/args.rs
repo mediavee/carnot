@@ -430,6 +430,15 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         action: AuthCommands,
     },
+    /// Inspect static vs dynamic Turn-1 prompt layers, tool schemas, and prefix hashes ($0, zero API calls)
+    Prompt {
+        /// Print the static/dynamic prompt layer breakdown (default behavior)
+        #[arg(long)]
+        inspect: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Subcommand)]

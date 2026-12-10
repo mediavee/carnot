@@ -657,12 +657,14 @@ async fn try_semantic_llm_handoff(
             prefix_hash: proj.prefix_hash,
             session_id: proj.cache_key_id,
             diagnosis_session_id: Some(s.session_id.clone()),
+            sticky_turn_id: None,
             messages: msgs,
             checkpoint_index: proj.checkpoint_index,
             cache_ttl: config.cache_ttl,
             effort: compaction_effort,
             max_output_tokens,
             skip_tail_cache_write: true,
+            disable_tool_use: true,
             native_web: config.native_web.clone(),
             ephemeral_tail_notes: Vec::new(),
         }
@@ -1163,7 +1165,7 @@ fn draft_summary(
     }
     let _ = write!(
         summary,
-        "Continue immediately from [carnot:task-handoff] without redundantly re-reading already-summarized files.\n[date: {} UTC]",
+        "Continue immediately from [carnot:task-handoff] without redundantly re-reading already-summarized files. Use deferred tool ReadTranscript to retrieve exact pre-compaction messages verbatim if needed.\n[date: {} UTC]",
         crate::context::current_utc_date_ymd()
     );
     (summary, keep_head)

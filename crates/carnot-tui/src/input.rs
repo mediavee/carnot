@@ -71,6 +71,9 @@ impl TuiApp {
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     let _ = perm.reply.send(PermissionReply::Deny);
                     self.active_perm = self.perm_queue.pop_front();
+                    if let Some((_, side)) = self.side_task.take() {
+                        side.abort();
+                    }
                     self.agent.abort().await;
                 }
                 _ => {
@@ -82,7 +85,7 @@ impl TuiApp {
 
         // Priority 2: AskUser Interactive Modal
         if self.active_question.is_some() {
-            self.handle_question_key(key);
+            self.handle_question_key(key).await;
             return false;
         }
 
@@ -96,6 +99,13 @@ impl TuiApp {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('c') => {
+                    if let Some((_, side)) = self.side_task.take() {
+                        side.abort();
+                        self.push_notice(NoticeKind::Warning, "Cancelled /btw side question", None);
+                        if !self.running {
+                            return false;
+                        }
+                    }
                     if self.running {
                         self.agent.abort().await;
                         self.push_notice(NoticeKind::Warning, "Aborting current turn…", None);
@@ -189,7 +199,10 @@ impl TuiApp {
                 return false;
             }
             KeyCode::Esc => {
-                if self.running {
+                if let Some((_, side)) = self.side_task.take() {
+                    side.abort();
+                    self.push_notice(NoticeKind::Warning, "Cancelled /btw side question", None);
+                } else if self.running {
                     self.agent.abort().await;
                     self.push_notice(NoticeKind::Warning, "Aborting current turn…", None);
                 } else if !self.editor.is_empty() {
@@ -219,7 +232,7 @@ impl TuiApp {
                     let chosen = slash[self.slash_selected.min(slash.len() - 1)];
                     let needs_arg = matches!(
                         chosen.name,
-                        "model" | "effort" | "cache" | "approve" | "compact"
+                        "model" | "effort" | "cache" | "approve" | "compact" | "btw"
                     );
                     if needs_arg {
                         self.editor.set_text(&format!("/{} ", chosen.name));
@@ -324,10 +337,26 @@ impl TuiApp {
         false
     }
 
-    pub(crate) fn handle_question_key(&mut self, key: KeyEvent) {
+    pub(crate) async fn handle_question_key(&mut self, key: KeyEvent) {
         let Some(mut pq) = self.active_question.take() else {
             return;
         };
+        if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
+            for q in pq.questions.iter().skip(pq.current_idx) {
+                pq.answers.push(UserQuestionAnswer {
+                    id: q.id.clone(),
+                    selected: Vec::new(),
+                    text: None,
+                });
+            }
+            let _ = pq.reply.send(pq.answers);
+            self.active_question = self.question_queue.pop_front();
+            if let Some((_, side)) = self.side_task.take() {
+                side.abort();
+            }
+            self.agent.abort().await;
+            return;
+        }
         let total_rows = pq.total_rows();
         let is_multi = pq.current().is_some_and(|q| q.multi_select);
 
@@ -356,7 +385,9 @@ impl TuiApp {
                 pq.custom_input.pop();
                 self.active_question = Some(pq);
             }
-            KeyCode::Char(c) if pq.typing_custom => {
+            KeyCode::Char(c)
+                if pq.typing_custom && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
                 pq.custom_input.push(c);
                 self.active_question = Some(pq);
             }
@@ -437,6 +468,11 @@ impl TuiApp {
         let count = picker.filtered().len();
 
         match key.code {
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some((_, side)) = self.side_task.take() {
+                    side.abort();
+                }
+            }
             KeyCode::Esc => {
                 // Close without switching
             }

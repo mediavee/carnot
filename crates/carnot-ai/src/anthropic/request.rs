@@ -355,6 +355,9 @@ impl AnthropicProvider {
         });
 
         if let Some(m) = body.as_object_mut() {
+            if req.disable_tool_use && !tools_json.is_empty() {
+                m.insert("tool_choice".into(), json!({ "type": "none" }));
+            }
             if self.supports_effort(&req.model) {
                 let effort_str = match req.effort {
                     ReasoningEffort::Xhigh if !self.supports_xhigh(&req.model) => "high",

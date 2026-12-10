@@ -566,6 +566,13 @@ impl Module for ExecMicroSkillsModule {
     }
 
     fn on_session_start(&self, config: &CarnotConfig) -> BoxFuture<'_, Result<Option<String>>> {
+        self.inspect_session_start(config)
+    }
+
+    fn inspect_session_start(
+        &self,
+        config: &CarnotConfig,
+    ) -> BoxFuture<'_, Result<Option<String>>> {
         let root = config.workspace_root.clone();
         let extra_skills_dirs = config.skills_dirs.clone();
         let load_context_files = config.load_context_files;

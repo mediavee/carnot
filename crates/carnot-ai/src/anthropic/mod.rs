@@ -13,11 +13,11 @@ pub use carnot_core::sse::find_frame_end as find_sse_frame_end;
 
 use self::stream::{SseParseState, handle_sse_data};
 use crate::catalog::{ProviderCatalog, ResolvedAuth, ResolvedProviderSpec};
-use crate::compat::{is_retryable_status, parse_rate_limit_windows};
+use crate::compat::{is_retryable_status, parse_rate_limit_windows, session_cache_key};
 use crate::registry::ApiAdapter;
 use crate::sse::{
-    Flow, HTTP_HEADERS_TIMEOUT, SseSink, SseUnit, drive_sse, http_error, send_done, send_error,
-    send_provider_error,
+    Flow, HTTP_HEADERS_TIMEOUT, SseOutcome, SseSink, SseUnit, drive_sse, http_error, send_done,
+    send_error, send_provider_error,
 };
 use crate::{BoxFuture, Provider, ProviderRequest, StreamEvent};
 use carnot_core::{
@@ -189,7 +189,7 @@ impl AnthropicProvider {
 
     /// Version, hook and beta headers of a Messages request. Betas can change how the prompt is
     /// rendered, so a cache refresh sends the same set as the request it refreshes.
-    fn request_headers(&self, request: &ProviderRequest) -> Vec<(String, String)> {
+    pub(crate) fn request_headers(&self, request: &ProviderRequest) -> Vec<(String, String)> {
         let mut extra_headers: Vec<(String, String)> = Vec::new();
         let has_header = |name: &str| {
             self.spec
@@ -217,6 +217,14 @@ impl AnthropicProvider {
             }
         }
         let compat = self.spec.effective_compat(&request.model);
+        if let Some(ref hdr) = compat.session_id_header
+            && !has_header(hdr)
+        {
+            extra_headers.push((
+                hdr.clone(),
+                session_cache_key(&request.prefix_hash, &request.session_id),
+            ));
+        }
         if request.native_web.fetch
             && compat.supports_native_web_fetch.unwrap_or(false)
             && let Some(ref wf_beta) = compat.native_web_fetch_beta
@@ -427,8 +435,13 @@ impl Provider for AnthropicProvider {
                     wire_hook: stream_hook,
                     declared_tools,
                 };
-                if !drive_sse(resp, &cancel, &tx, SseUnit::Event, &mut sink).await {
-                    return;
+                match drive_sse(resp, &cancel, &tx, SseUnit::Event, &mut sink).await {
+                    SseOutcome::Finished => {}
+                    SseOutcome::Cancelled => {
+                        send_error(&tx, "cancelled", false).await;
+                        return;
+                    }
+                    SseOutcome::Aborted => return,
                 }
                 let state = sink.state;
 

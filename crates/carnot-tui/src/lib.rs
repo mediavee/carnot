@@ -195,7 +195,13 @@ impl PermissionBroker for TuiPermissionBroker {
             };
             if matches!(
                 effective_tool.as_str(),
-                "Read" | "Grep" | "ToolSearch" | "AskUser" | "MemorySearch" | "LspQuery"
+                "Read"
+                    | "Grep"
+                    | "ToolSearch"
+                    | "AskUser"
+                    | "MemorySearch"
+                    | "LspQuery"
+                    | "ReadTranscript"
             ) || self.allowed_always.lock().await.contains(&effective_tool)
             {
                 return Ok(ToolGateDecision::Allow);
@@ -408,6 +414,41 @@ pub async fn run_tui(agent: Arc<Agent>, launch: TuiLaunchInfo) -> i32 {
                         }
                     }
                 }
+                UiMsg::SideQuestionFinished {
+                    req_id,
+                    question,
+                    result,
+                } => {
+                    if app
+                        .side_task
+                        .as_ref()
+                        .is_none_or(|(active_id, _)| *active_id != req_id)
+                    {
+                        continue;
+                    }
+                    app.side_task = None;
+                    app.refresh_agent_snapshot().await;
+                    match result {
+                        Ok(side) => {
+                            let header = format!(
+                                "/btw · {} (in:{} cached:{} out:{} · ${:.4})",
+                                carnot::display::clip_one_line(&question, 56),
+                                fmt_tokens(side.usage.input_tokens),
+                                fmt_tokens(side.usage.cache_read_tokens),
+                                fmt_tokens(side.usage.output_tokens),
+                                side.usage.cost_usd,
+                            );
+                            app.push_notice(NoticeKind::Info, header, Some(side.answer));
+                        }
+                        Err(e) => {
+                            app.push_notice(
+                                NoticeKind::Error,
+                                format!("Side question failed: {e}"),
+                                None,
+                            );
+                        }
+                    }
+                }
                 UiMsg::PermissionReq {
                     effective_tool,
                     summary,
@@ -449,6 +490,9 @@ pub async fn run_tui(agent: Arc<Agent>, launch: TuiLaunchInfo) -> i32 {
 
     stop_flag.store(true, Ordering::Relaxed);
     ev_task.abort();
+    if let Some((_, side)) = app.side_task.take() {
+        side.abort();
+    }
     if app.running {
         agent.abort().await;
     }

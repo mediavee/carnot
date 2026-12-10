@@ -32,9 +32,52 @@ use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_SUBAGENT_SUMMARY_CHARS: usize = 6_000;
+/// Adaptive coordinator inbox switches from inline push to compact 1-line-per-update pull digest
+/// once either `unread updates >= 4` or `live fleet workers >= 8`.
+pub const DIGEST_UPDATE_THRESHOLD: usize = 4;
+pub const DIGEST_WORKERS_THRESHOLD: usize = 8;
+pub const DEFAULT_CLAIM_TTL_SECS: u64 = 300;
+pub const MAX_CLAIM_TTL_SECS: u64 = 3_600;
+const MAX_ACTIVE_CLAIMS: usize = 256;
+const MAX_CLAIM_KEY_LEN: usize = 128;
+const MAX_CLAIM_NOTE_LEN: usize = 240;
 const MAX_RETAINED_WORKERS: usize = 32;
 const MAX_INBOX_MESSAGES: usize = 64;
 const DEFAULT_MAX_CONCURRENT_WORKERS: usize = 4;
+
+/// Cooperative TTL resource lease held by the coordinator or a specific worker execution.
+#[derive(Debug, Clone)]
+pub struct ResourceClaim {
+    pub key: String,
+    /// Unique per-execution owner token (`"coordinator"` or `"<worker>#<seq>"`) so two runs with
+    /// the same display name never share or overwrite each other's leases.
+    pub owner_id: String,
+    /// Human-readable owner name (`"coordinator"` or worker display name).
+    pub owner: String,
+    pub note: Option<String>,
+    pub expires_at: Instant,
+}
+
+/// RAII guard that releases all claims owned by `owner_id` on drop (including error, cancel, or panic).
+#[derive(Debug)]
+pub struct ClaimOwnerGuard {
+    fleet: Weak<Fleet>,
+    owner_id: String,
+}
+
+impl ClaimOwnerGuard {
+    pub fn new(fleet: Weak<Fleet>, owner_id: String) -> Self {
+        Self { fleet, owner_id }
+    }
+}
+
+impl Drop for ClaimOwnerGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.fleet.upgrade() {
+            f.release_owner_claims(&self.owner_id);
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerState {
@@ -126,6 +169,7 @@ impl PermissionBroker for DelegatingPermissionBroker {
 #[derive(Debug)]
 pub struct WorkerHandle {
     pub name: String,
+    pub claim_owner_id: String,
     pub task_preview: String,
     pub provider_id: String,
     pub model: String,
@@ -330,13 +374,23 @@ impl WorkerHandle {
     }
 }
 
+#[derive(Debug, Default)]
+struct CoordinatorInboxState {
+    pending: VecDeque<InboxMessage>,
+    /// Per-sender redacted inbox archive (cap `MAX_INBOX_MESSAGES` senders and entries, held under
+    /// the same mutex as `pending` so eviction can never race concurrent producers).
+    archived: BTreeMap<String, VecDeque<String>>,
+}
+
 /// Shared fleet registry owned by the coordinator's `SubagentModule`.
 #[derive(Debug)]
 pub struct Fleet {
     workers: Mutex<BTreeMap<String, Arc<WorkerHandle>>>,
     counter: AtomicU64,
+    claim_owner_seq: AtomicU64,
     epoch: AtomicU64,
-    coordinator_inbox: Mutex<VecDeque<InboxMessage>>,
+    coordinator_inbox: Mutex<CoordinatorInboxState>,
+    claims: Mutex<BTreeMap<String, ResourceClaim>>,
     pub notify: Arc<Notify>,
     pub budget: Arc<FleetBudget>,
     pub max_concurrent: usize,
@@ -351,12 +405,161 @@ impl Fleet {
         Self {
             workers: Mutex::new(BTreeMap::new()),
             counter: AtomicU64::new(0),
+            claim_owner_seq: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
-            coordinator_inbox: Mutex::new(VecDeque::new()),
+            coordinator_inbox: Mutex::new(CoordinatorInboxState::default()),
+            claims: Mutex::new(BTreeMap::new()),
             notify: Arc::new(Notify::new()),
             budget: Arc::new(FleetBudget::new(fleet_max_cost_usd)),
             max_concurrent,
         }
+    }
+
+    /// Mints a unique per-execution claim-owner token (`"<display>#<seq>"`) so a sync worker and
+    /// a background worker sharing a display name can never collide on `FleetClaim` leases.
+    pub fn next_claim_owner_id(&self, display_name: &str) -> String {
+        let seq = self.claim_owner_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("{display_name}#{seq}")
+    }
+
+    /// Returns archived (secret-redacted) messages previously sent by `sender` to coordinator.
+    pub fn recent_inbox_for(&self, sender: &str) -> Vec<String> {
+        self.coordinator_inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .archived
+            .get(sender)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Count of non-closed workers currently tracked in the fleet.
+    pub fn live_worker_count(&self) -> usize {
+        self.workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|w| !matches!(w.state(), WorkerState::Closed))
+            .count()
+    }
+
+    fn prune_expired_claims(map: &mut BTreeMap<String, ResourceClaim>, now: Instant) {
+        map.retain(|_, c| c.expires_at > now);
+    }
+
+    /// Atomically acquires or renews a cooperative TTL resource claim for `owner_id` (displayed as `owner_label`).
+    pub fn claim_resource(
+        &self,
+        raw_key: &str,
+        owner_id: &str,
+        owner_label: &str,
+        ttl: Duration,
+        note: Option<String>,
+    ) -> std::result::Result<ResourceClaim, String> {
+        let key = sanitize_single_line(raw_key, MAX_CLAIM_KEY_LEN);
+        if key.is_empty() {
+            return Err("claim `key` must be non-empty printable text".into());
+        }
+        let clean_note = note
+            .map(|n| sanitize_single_line(&carnot_cas::redact_secrets(&n), MAX_CLAIM_NOTE_LEN))
+            .filter(|n| !n.is_empty());
+        let now = Instant::now();
+        let expires_at = now
+            + ttl.clamp(
+                Duration::from_secs(1),
+                Duration::from_secs(MAX_CLAIM_TTL_SECS),
+            );
+        let mut map = self
+            .claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::prune_expired_claims(&mut map, now);
+        if let Some(existing) = map.get(&key)
+            && existing.owner_id != owner_id
+        {
+            let rem = existing.expires_at.saturating_duration_since(now).as_secs();
+            return Err(format!(
+                "resource `{key}` is already claimed by `{}` (expires in {rem}s)",
+                existing.owner
+            ));
+        }
+        if !map.contains_key(&key) && map.len() >= MAX_ACTIVE_CLAIMS {
+            return Err(format!(
+                "active fleet claims limit ({MAX_ACTIVE_CLAIMS}) reached; release unused claims first"
+            ));
+        }
+        let claim = ResourceClaim {
+            key: key.clone(),
+            owner_id: owner_id.to_string(),
+            owner: owner_label.to_string(),
+            note: clean_note,
+            expires_at,
+        };
+        map.insert(key, claim.clone());
+        Ok(claim)
+    }
+
+    /// Releases a claim if owned by `owner_id` (or when `allow_force` is true for the coordinator).
+    pub fn release_resource(
+        &self,
+        raw_key: &str,
+        owner_id: &str,
+        allow_force: bool,
+    ) -> std::result::Result<bool, String> {
+        let key = sanitize_single_line(raw_key, MAX_CLAIM_KEY_LEN);
+        if key.is_empty() {
+            return Ok(false);
+        }
+        let now = Instant::now();
+        let mut map = self
+            .claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::prune_expired_claims(&mut map, now);
+        let Some(existing) = map.get(&key) else {
+            return Ok(false);
+        };
+        if existing.owner_id != owner_id && !allow_force {
+            return Err(format!(
+                "cannot release `{key}`: owned by `{}`",
+                existing.owner
+            ));
+        }
+        map.remove(&key);
+        Ok(true)
+    }
+
+    /// Releases every active claim held by `owner_id` (called automatically on worker close/drop).
+    pub fn release_owner_claims(&self, owner_id: &str) -> usize {
+        let now = Instant::now();
+        let mut map = self
+            .claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::prune_expired_claims(&mut map, now);
+        let before = map.len();
+        map.retain(|_, c| c.owner_id != owner_id);
+        before.saturating_sub(map.len())
+    }
+
+    /// Lists all active non-expired claims as `(key, owner, remaining_secs, note)`.
+    pub fn list_claims(&self) -> Vec<(String, String, u64, Option<String>)> {
+        let now = Instant::now();
+        let mut map = self
+            .claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::prune_expired_claims(&mut map, now);
+        map.values()
+            .map(|c| {
+                (
+                    c.key.clone(),
+                    c.owner.clone(),
+                    c.expires_at.saturating_duration_since(now).as_secs(),
+                    c.note.clone(),
+                )
+            })
+            .collect()
     }
 
     pub fn bump_epoch_and_notify(&self) {
@@ -471,20 +674,49 @@ impl Fleet {
         w.set_state(WorkerState::Closed);
         w.emit_status_event();
         w.drop_worktree_if_idle(false);
+        self.release_owner_claims(&w.claim_owner_id);
         self.bump_epoch_and_notify();
         Some((w, cost))
     }
 
-    pub fn push_coordinator_message(&self, from: String, message: String) {
+    pub fn push_coordinator_message(&self, from: String, message: &str) {
+        // Redact secrets once at ingress so inline push, digest previews, and on-demand pulls
+        // all enforce identical secret hygiene.
+        let safe_message = carnot_cas::redact_secrets(message);
         {
-            let mut q = self
+            let mut inbox = self
                 .coordinator_inbox
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if q.len() >= MAX_INBOX_MESSAGES {
-                q.pop_front();
+            if inbox.pending.len() >= MAX_INBOX_MESSAGES {
+                inbox.pending.pop_front();
             }
-            q.push_back(InboxMessage { from, message });
+            inbox.pending.push_back(InboxMessage {
+                from: from.clone(),
+                message: safe_message.clone(),
+            });
+            let active_senders: std::collections::HashSet<String> =
+                inbox.pending.iter().map(|m| m.from.clone()).collect();
+            // Match `pending` capacity (`MAX_INBOX_MESSAGES`) and never evict a sender that still
+            // has a message queued in `pending`, under the same lock so concurrent producers
+            // cannot observe a stale snapshot.
+            while !inbox.archived.contains_key(&from) && inbox.archived.len() >= MAX_INBOX_MESSAGES
+            {
+                let Some(evict) = inbox
+                    .archived
+                    .keys()
+                    .find(|k| !active_senders.contains(k.as_str()))
+                    .cloned()
+                else {
+                    break;
+                };
+                inbox.archived.remove(&evict);
+            }
+            let hist = inbox.archived.entry(from).or_default();
+            if hist.len() >= MAX_INBOX_MESSAGES {
+                hist.pop_front();
+            }
+            hist.push_back(safe_message);
         }
         self.bump_epoch_and_notify();
     }
@@ -494,6 +726,7 @@ impl Fleet {
             .coordinator_inbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending
             .is_empty()
     }
 
@@ -511,25 +744,36 @@ impl Fleet {
     /// Drains only pending worker -> coordinator `SendMessage` inbox items without touching
     /// worker reports or evicting workers (safe during active tool turns).
     pub fn drain_coordinator_inbox(&self) -> Vec<InboxMessage> {
-        let mut q = self
+        let mut inbox = self
             .coordinator_inbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        q.drain(..).collect()
+        inbox.pending.drain(..).collect()
     }
 
-    /// Drains all pending worker->coordinator messages AND newly completed unread worker reports.
-    /// Non-`keep_alive` workers whose reports are drained are cleaned up cleanly so memory stays bounded.
-    pub fn drain_coordinator_updates(&self) -> (Vec<InboxMessage>, Vec<WorkerReport>) {
+    /// Drains all pending worker->coordinator messages AND newly completed unread worker reports,
+    /// returning `(inbox, reports, use_digest, live_workers)`.
+    ///
+    /// When adaptive digest mode triggers (`updates >= DIGEST_UPDATE_THRESHOLD` or
+    /// `live_workers >= DIGEST_WORKERS_THRESHOLD`), finished non-`keep_alive` workers are kept
+    /// archived (bounded by `MAX_RETAINED_WORKERS`) so the coordinator can pull their full report
+    /// on demand via `Subagent{"job":"<name>"}`.
+    pub fn drain_coordinator_updates_adaptive(
+        &self,
+    ) -> (Vec<InboxMessage>, Vec<WorkerReport>, bool, usize) {
         let inbox = self.drain_coordinator_inbox();
 
         let mut reports = Vec::new();
-        let mut remove_oneshot = Vec::new();
-        {
+        let mut oneshot_candidates = Vec::new();
+        let live_workers = {
             let map = self
                 .workers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let live = map
+                .values()
+                .filter(|w| !matches!(w.state(), WorkerState::Closed))
+                .count();
             for (name, w) in map.iter() {
                 if w.report_unread.swap(false, Ordering::AcqRel)
                     && let Ok(guard) = w.last_report.lock()
@@ -537,16 +781,28 @@ impl Fleet {
                 {
                     reports.push(rep.clone());
                     if !w.keep_alive && !w.state().is_running() {
-                        remove_oneshot.push(name.clone());
+                        oneshot_candidates.push(name.clone());
                     }
                 }
             }
-        }
-        for name in remove_oneshot {
-            if let Some(w) = self.remove(&name) {
-                w.drop_worktree_if_idle(false);
+            live
+        };
+        let use_digest = inbox.len() + reports.len() >= DIGEST_UPDATE_THRESHOLD
+            || live_workers >= DIGEST_WORKERS_THRESHOLD;
+        if !use_digest {
+            for name in oneshot_candidates {
+                if let Some(w) = self.remove(&name) {
+                    w.drop_worktree_if_idle(false);
+                }
             }
         }
+        (inbox, reports, use_digest, live_workers)
+    }
+
+    /// Drains all pending worker->coordinator messages AND newly completed unread worker reports.
+    /// Non-`keep_alive` workers whose reports are drained are cleaned up cleanly so memory stays bounded.
+    pub fn drain_coordinator_updates(&self) -> (Vec<InboxMessage>, Vec<WorkerReport>) {
+        let (inbox, reports, _, _) = self.drain_coordinator_updates_adaptive();
         (inbox, reports)
     }
 
@@ -675,6 +931,10 @@ impl Fleet {
             w.emit_status_event();
             w.drop_worktree_if_idle(blocking_sync);
         }
+        self.claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         self.bump_epoch_and_notify();
     }
 }
@@ -794,6 +1054,7 @@ pub fn spawn_worker_turn(
                 worker.drop_worktree_bg();
                 worker.set_state(WorkerState::Closed);
                 if let Some(f) = fleet_weak.upgrade() {
+                    f.release_owner_claims(&worker.claim_owner_id);
                     f.bump_epoch_and_notify();
                 }
                 return;
@@ -830,7 +1091,9 @@ pub fn spawn_worker_turn(
 
             let (report, next_state) = match run_res {
                 Ok(outcome) => {
-                    let mut summary = outcome.final_text;
+                    // Redact secrets BEFORE truncating so multi-KB PEM keys never lose their END
+                    // marker before redaction runs.
+                    let mut summary = carnot_cas::redact_secrets(&outcome.final_text);
                     if summary.chars().count() > MAX_SUBAGENT_SUMMARY_CHARS {
                         summary = summary.chars().take(MAX_SUBAGENT_SUMMARY_CHARS).collect();
                         summary.push_str("\n[... subagent summary truncated ...]");
@@ -883,7 +1146,7 @@ pub fn spawn_worker_turn(
                     }
                     let rep = WorkerReport {
                         worker_name: worker.name.clone(),
-                        report: text,
+                        report: carnot_cas::redact_secrets(&text),
                         is_error: false,
                         halted_reason: outcome.halted_reason,
                         provider: worker.provider_id.clone(),
@@ -898,7 +1161,10 @@ pub fn spawn_worker_turn(
                     (rep, WorkerState::Idle)
                 }
                 Err(e) => {
-                    let msg = format!("Subagent `{}` failed: {e}", worker.name);
+                    let msg = carnot_cas::redact_secrets(&format!(
+                        "Subagent `{}` failed: {e}",
+                        worker.name
+                    ));
                     let rep = WorkerReport {
                         worker_name: worker.name.clone(),
                         report: msg.clone(),
@@ -922,6 +1188,7 @@ pub fn spawn_worker_turn(
                 worker.set_state(WorkerState::Closed);
                 worker.emit_status_event();
                 if let Some(f) = fleet_weak.upgrade() {
+                    f.release_owner_claims(&worker.claim_owner_id);
                     f.bump_epoch_and_notify();
                 }
                 return;
@@ -940,6 +1207,9 @@ pub fn spawn_worker_turn(
             }
             worker.emit_status_event();
             if let Some(f) = fleet_weak.upgrade() {
+                if !worker.keep_alive {
+                    f.release_owner_claims(&worker.claim_owner_id);
+                }
                 f.bump_epoch_and_notify();
             }
 
@@ -976,4 +1246,232 @@ pub fn report_to_details(rep: &WorkerReport) -> Value {
         "halted_reason": rep.halted_reason,
         "finished": true,
     })
+}
+
+/// Sanitizes untrusted strings into a single printable line bounded to `max_chars` characters.
+pub(crate) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars));
+    let mut prev_space = true;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if ch == '\r' || ch == '\n' || ch == '\t' || ch.is_control() {
+            if !prev_space && count < max_chars {
+                cleaned.push(' ');
+                count += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        prev_space = ch == ' ';
+        cleaned.push(ch);
+        count += 1;
+    }
+    cleaned.trim().to_string()
+}
+
+/// Formats coordinator inbox messages and finished worker reports using adaptive push/pull:
+/// below threshold, pushes full bodies inline; at scale (`updates >= DIGEST_UPDATE_THRESHOLD` or
+/// `live_workers >= DIGEST_WORKERS_THRESHOLD`), renders a compact 1-line-per-update untrusted
+/// digest pointing to `Subagent{"job":"<name>"}` so coordinator context stays bounded.
+pub fn format_coordinator_updates(
+    inbox: &[InboxMessage],
+    reports: &[WorkerReport],
+    use_digest: bool,
+    live_workers: usize,
+) -> Vec<String> {
+    if inbox.is_empty() && reports.is_empty() {
+        return Vec::new();
+    }
+    if !use_digest {
+        let mut blocks = Vec::with_capacity(inbox.len() + reports.len());
+        for msg in inbox {
+            blocks.push(format!(
+                "[worker-update untrusted]\n[message from worker `{}`]\n{}",
+                msg.from,
+                carnot_cas::redact_secrets(&msg.message)
+            ));
+        }
+        for rep in reports {
+            blocks.push(format!(
+                "[worker-update untrusted]\n{}",
+                carnot_cas::redact_secrets(&rep.report)
+            ));
+        }
+        return blocks;
+    }
+
+    let total = inbox.len() + reports.len();
+    let mut digest = format!(
+        "[worker-digest untrusted · {total} updates · {live_workers} workers]\n\
+         Compact summary (pull any full body with `Subagent{{\"job\":\"<name>\"}}`):"
+    );
+    for msg in inbox {
+        let preview = sanitize_single_line(&carnot_cas::redact_secrets(&msg.message), 140);
+        let _ = write!(
+            digest,
+            "\n- [msg] `{}`: {preview} (pull via Subagent{{\"job\":\"{}\"}})",
+            msg.from, msg.from
+        );
+    }
+    for rep in reports {
+        let status = if rep.is_error { "error" } else { "ok" };
+        let diff = rep.diff_handle.as_deref().unwrap_or("none");
+        let preview = sanitize_single_line(&carnot_cas::redact_secrets(&rep.report), 140);
+        let _ = write!(
+            digest,
+            "\n- [report] `{}` ({status}, turns={}, ${:.4}, diff={diff}): {preview} (pull via Subagent{{\"job\":\"{}\"}})",
+            rep.worker_name, rep.turns, rep.cost_usd, rep.worker_name
+        );
+    }
+    vec![digest]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fleet_claims_are_atomic_instance_scoped_and_guard_released() {
+        let fleet = Arc::new(Fleet::new(None));
+        let w1_run1 = fleet.next_claim_owner_id("worker-1");
+        let w1_run2 = fleet.next_claim_owner_id("worker-1");
+        let w2 = fleet.next_claim_owner_id("worker-2");
+
+        let c1 = fleet
+            .claim_resource(
+                "src/main.rs",
+                &w1_run1,
+                "worker-1",
+                Duration::from_secs(60),
+                Some("editing".into()),
+            )
+            .expect("worker-1#1 claims");
+        assert_eq!(c1.owner, "worker-1");
+
+        // Second execution with the SAME display name cannot steal or release the first run's lease!
+        let same_name_err = fleet
+            .claim_resource(
+                "src/main.rs",
+                &w1_run2,
+                "worker-1",
+                Duration::from_secs(60),
+                None,
+            )
+            .expect_err("distinct run with same display name must not steal lease");
+        assert!(same_name_err.contains("worker-1"), "{same_name_err}");
+
+        let rel_err = fleet
+            .release_resource("src/main.rs", &w1_run2, false)
+            .expect_err("distinct run must not release first run's lease");
+        assert!(rel_err.contains("worker-1"), "{rel_err}");
+
+        // Same execution can renew and release.
+        fleet
+            .claim_resource(
+                "src/main.rs",
+                &w1_run1,
+                "worker-1",
+                Duration::from_secs(120),
+                None,
+            )
+            .expect("renew");
+        assert!(
+            fleet
+                .release_resource("src/main.rs", &w1_run1, false)
+                .expect("release")
+        );
+
+        // RAII guard releases sync worker claims automatically on drop.
+        {
+            let _guard = ClaimOwnerGuard::new(Arc::downgrade(&fleet), w2.clone());
+            fleet
+                .claim_resource("port:8080", &w2, "worker-2", Duration::from_secs(60), None)
+                .expect("port claim");
+            assert_eq!(fleet.list_claims().len(), 1);
+        }
+        assert_eq!(fleet.list_claims().len(), 0);
+    }
+
+    #[test]
+    fn adaptive_coordinator_updates_keeps_archive_parity_and_redacts_secrets_everywhere() {
+        let fleet = Fleet::new(None);
+        for i in 0..9 {
+            fleet.push_coordinator_message(
+                "w-0".into(),
+                &format!("msg-{i} secret ghp_1234567890abcdefghij1234567890abcdef"),
+            );
+        }
+        let archived = fleet.recent_inbox_for("w-0");
+        assert_eq!(
+            archived.len(),
+            9,
+            "all 9 messages must remain pullable after digest"
+        );
+        assert!(
+            archived
+                .iter()
+                .all(|m| !m.contains("ghp_1234567890abcdefghij1234567890abcdef")),
+            "archived pull bodies must redact secrets"
+        );
+
+        let (inbox, reports, use_digest, live) = fleet.drain_coordinator_updates_adaptive();
+        assert!(use_digest);
+        assert_eq!(inbox.len(), 9);
+        assert!(reports.is_empty());
+
+        let inline = format_coordinator_updates(&inbox[..2], &[], false, 2);
+        assert!(
+            !inline[0].contains("ghp_1234567890abcdefghij1234567890abcdef"),
+            "inline push must also redact secrets"
+        );
+
+        let digest = format_coordinator_updates(&inbox, &[], true, live);
+        assert_eq!(digest.len(), 1);
+        assert!(digest[0].starts_with("[worker-digest untrusted · 9 updates"));
+        assert!(digest[0].contains("Subagent{\"job\":\"w-0\"}"));
+
+        // 33+ distinct senders up to MAX_INBOX_MESSAGES (64) must ALL remain pullable!
+        let fleet33 = Fleet::new(None);
+        for i in 0..40 {
+            fleet33.push_coordinator_message(format!("sender-{i:02}"), &format!("hello-{i}"));
+        }
+        for i in 0..40 {
+            let pulled = fleet33.recent_inbox_for(&format!("sender-{i:02}"));
+            assert_eq!(
+                pulled,
+                vec![format!("hello-{i}")],
+                "sender-{i:02} must not be evicted while queued in coordinator_inbox"
+            );
+        }
+
+        // 8 concurrent producers hammering >MAX_INBOX_MESSAGES distinct senders: every message
+        // still queued in `pending` MUST be present in `archived` with zero TOCTOU loss.
+        let conc_fleet = Arc::new(Fleet::new(None));
+        let mut threads = Vec::new();
+        for t in 0..8usize {
+            let f = Arc::clone(&conc_fleet);
+            threads.push(std::thread::spawn(move || {
+                for j in 0..24usize {
+                    let sender = format!("t{t}-s{j:02}");
+                    f.push_coordinator_message(sender.clone(), &format!("msg-{sender}"));
+                }
+            }));
+        }
+        for th in threads {
+            th.join().expect("producer thread");
+        }
+        let queued = conc_fleet.drain_coordinator_inbox();
+        assert_eq!(queued.len(), MAX_INBOX_MESSAGES);
+        for item in &queued {
+            let pulled = conc_fleet.recent_inbox_for(&item.from);
+            assert!(
+                pulled.contains(&item.message),
+                "queued message from `{}` missing from archive under concurrent push: {pulled:?}",
+                item.from
+            );
+        }
+    }
 }

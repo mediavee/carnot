@@ -20,8 +20,8 @@ use crate::catalog::ResolvedProviderSpec;
 use crate::compat::{can_replay_origin, is_retryable_status, sanitize_gemini_schema};
 use crate::registry::ApiAdapter;
 use crate::sse::{
-    Flow, HTTP_HEADERS_TIMEOUT, SseSink, SseUnit, drive_sse, http_error, send_done, send_error,
-    send_provider_error,
+    Flow, HTTP_HEADERS_TIMEOUT, SseOutcome, SseSink, SseUnit, drive_sse, http_error, send_done,
+    send_error, send_provider_error,
 };
 use crate::{BoxFuture, Provider, ProviderRequest, StreamEvent};
 use carnot_core::{
@@ -363,16 +363,24 @@ impl GoogleProvider {
         if !decls.is_empty() {
             tools_arr.push(json!({ "functionDeclarations": decls }));
         }
-        if req.native_web.search && compat.supports_native_web_search.unwrap_or(false) {
-            tools_arr.push(json!({ "googleSearch": {} }));
-        }
-        if req.native_web.fetch && compat.supports_native_web_fetch.unwrap_or(false) {
-            tools_arr.push(json!({ "urlContext": {} }));
+        if !req.disable_tool_use {
+            if req.native_web.search && compat.supports_native_web_search.unwrap_or(false) {
+                tools_arr.push(json!({ "googleSearch": {} }));
+            }
+            if req.native_web.fetch && compat.supports_native_web_fetch.unwrap_or(false) {
+                tools_arr.push(json!({ "urlContext": {} }));
+            }
         }
         if !tools_arr.is_empty()
             && let Some(obj) = inner.as_object_mut()
         {
             obj.insert("tools".into(), Value::Array(tools_arr));
+            if req.disable_tool_use {
+                obj.insert(
+                    "toolConfig".into(),
+                    json!({ "functionCallingConfig": { "mode": "NONE" } }),
+                );
+            }
         }
         inner
     }
@@ -532,8 +540,10 @@ impl Provider for GoogleProvider {
             };
 
             tokio::spawn(async move {
-                if drive_sse(resp, &cancel, &tx, SseUnit::Event, &mut sink).await {
-                    sink.finish(&tx, pricing).await;
+                match drive_sse(resp, &cancel, &tx, SseUnit::Event, &mut sink).await {
+                    SseOutcome::Finished => sink.finish(&tx, pricing).await,
+                    SseOutcome::Cancelled => send_error(&tx, "cancelled", false).await,
+                    SseOutcome::Aborted => {}
                 }
             });
 
@@ -766,6 +776,8 @@ mod tests {
             cache_diagnosis_beta: None,
             native_tool_search: false,
             compat: CompatFlags::default(),
+            base_compat: None,
+            model_routes: Vec::new(),
             usage_map: UsageMap::default(),
             body_patch: None,
             subprocess: None,
@@ -842,9 +854,11 @@ mod tests {
             effort: ReasoningEffort::High,
             cache_ttl: CacheTtl::Short,
             skip_tail_cache_write: false,
+            disable_tool_use: false,
             native_web: NativeWebConfig::default(),
             ephemeral_tail_notes: vec![],
             diagnosis_session_id: None,
+            sticky_turn_id: None,
         };
 
         let direct = GoogleProvider::from_spec(

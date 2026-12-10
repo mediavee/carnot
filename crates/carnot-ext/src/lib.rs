@@ -151,6 +151,16 @@ pub trait Module: Send + Sync + std::fmt::Debug {
         Box::pin(async { Ok(None) })
     }
 
+    /// Strictly side-effect-free Turn-1 preview used by `Agent::inspect_prompt()` /
+    /// `carnot prompt --inspect`. Defaults to `Ok(None)` (fail-closed) so modules with shell hooks,
+    /// external processes, network calls, or filesystem cleanup never run during inspection.
+    fn inspect_session_start(
+        &self,
+        _config: &CarnotConfig,
+    ) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Optional per-prompt append-only context / reminders injected before the model runs.
     fn before_prompt<'a>(
         &'a self,

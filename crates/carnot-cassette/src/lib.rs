@@ -98,9 +98,11 @@ mod tests {
             effort: ReasoningEffort::High,
             max_output_tokens: 1024,
             skip_tail_cache_write: false,
+            disable_tool_use: false,
             native_web: NativeWebConfig::default(),
             ephemeral_tail_notes: Vec::new(),
             diagnosis_session_id: None,
+            sticky_turn_id: None,
         }
     }
 

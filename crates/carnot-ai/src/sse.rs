@@ -57,27 +57,44 @@ pub(crate) async fn send_provider_error(
     let _ = tx.send(event).await;
 }
 
-/// Prices `usage` and sends the final assistant message.
-pub(crate) async fn send_done(
-    tx: &mpsc::Sender<StreamEvent>,
+/// Prices `usage` and builds the final assistant `StreamEvent::Done`.
+pub(crate) fn build_done_event(
     content: Vec<ContentBlock>,
     mut usage: Usage,
     pricing: ModelPricing,
     stop_reason: StopReason,
     rate_limits: Vec<RateLimitWindow>,
-) {
+) -> StreamEvent {
     usage.compute_cost(pricing);
     let message = Message {
         role: Role::Assistant,
         content,
     };
+    StreamEvent::Done {
+        message,
+        usage,
+        stop_reason,
+        rate_limits,
+    }
+}
+
+/// Prices `usage` and sends the final assistant message.
+pub(crate) async fn send_done(
+    tx: &mpsc::Sender<StreamEvent>,
+    content: Vec<ContentBlock>,
+    usage: Usage,
+    pricing: ModelPricing,
+    stop_reason: StopReason,
+    rate_limits: Vec<RateLimitWindow>,
+) {
     let _ = tx
-        .send(StreamEvent::Done {
-            message,
+        .send(build_done_event(
+            content,
             usage,
+            pricing,
             stop_reason,
             rate_limits,
-        })
+        ))
         .await;
 }
 
@@ -98,6 +115,20 @@ pub(crate) enum Flow {
     Stop,
     /// The sink already sent a terminal event.
     Abort,
+    /// Cancellation fired; unwind immediately without blocking on channel backpressure.
+    Cancelled,
+}
+
+/// Terminal outcome of [`drive_sse`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SseOutcome {
+    /// Stream reached EOF or `Flow::Stop` cleanly; caller may emit `Done`.
+    Finished,
+    /// Stream already sent a terminal error (timeout, read error, or sink `Flow::Abort`).
+    Aborted,
+    /// Cancellation fired; the HTTP response has already been dropped without awaiting `tx`
+    /// backpressure so callers can clean up state (e.g. sticky headers) before sending `"cancelled"`.
+    Cancelled,
 }
 
 /// The wire format of one adapter: consumes `data` payloads, emits deltas on `tx`.
@@ -109,53 +140,54 @@ pub(crate) trait SseSink: Send {
     ) -> impl Future<Output = Flow> + Send + 'a;
 }
 
-/// Reads `resp` to its end, feeding every payload to `sink`. Returns `false` when a terminal
-/// event was already sent (cancellation, idle timeout, read error, or the sink aborted) and the
-/// caller must send nothing more.
+/// Reads `resp` to its end, feeding every payload to `sink`.
 pub(crate) async fn drive_sse<S: SseSink>(
     resp: reqwest::Response,
     cancel: &CancellationToken,
     tx: &mpsc::Sender<StreamEvent>,
     unit: SseUnit,
     sink: &mut S,
-) -> bool {
+) -> SseOutcome {
     let mut stream = resp.bytes_stream();
     let mut decoder = SseDecoder::new();
     loop {
+        if cancel.is_cancelled() {
+            return SseOutcome::Cancelled;
+        }
         let next_chunk = tokio::select! {
-            () = cancel.cancelled() => {
-                send_error(tx, "cancelled", false).await;
-                return false;
-            }
+            biased;
+            () = cancel.cancelled() => return SseOutcome::Cancelled,
             res = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next()) => res,
         };
         let Ok(chunk) = next_chunk else {
             send_error(tx, "stream idle timeout (300s)", true).await;
-            return false;
+            return SseOutcome::Aborted;
         };
         let eof = match chunk {
             Some(Ok(bytes)) => {
                 if decoder.pending_len().saturating_add(bytes.len()) > MAX_SSE_EVENT_BYTES {
                     send_error(tx, "SSE stream buffer exceeded 16 MiB limit", true).await;
-                    return false;
+                    return SseOutcome::Aborted;
                 }
                 decoder.push(&bytes);
                 false
             }
             Some(Err(_)) => {
                 send_error(tx, "stream read error", true).await;
-                return false;
+                return SseOutcome::Aborted;
             }
             None => true,
         };
         let flow = match unit {
-            SseUnit::Event => feed_events(&mut decoder, eof, tx, sink).await,
-            SseUnit::Line => feed_lines(&mut decoder, eof, tx, sink).await,
+            SseUnit::Event => feed_events(&mut decoder, eof, cancel, tx, sink).await,
+            SseUnit::Line => feed_lines(&mut decoder, eof, cancel, tx, sink).await,
         };
         match flow {
-            Flow::Abort => return false,
-            Flow::Stop => return true,
-            Flow::Continue if eof => return true,
+            Flow::Abort => return SseOutcome::Aborted,
+            Flow::Cancelled => return SseOutcome::Cancelled,
+            Flow::Stop | Flow::Continue if cancel.is_cancelled() => return SseOutcome::Cancelled,
+            Flow::Stop => return SseOutcome::Finished,
+            Flow::Continue if eof => return SseOutcome::Finished,
             Flow::Continue => {}
         }
     }
@@ -164,12 +196,17 @@ pub(crate) async fn drive_sse<S: SseSink>(
 async fn feed_events<S: SseSink>(
     decoder: &mut SseDecoder,
     eof: bool,
+    cancel: &CancellationToken,
     tx: &mpsc::Sender<StreamEvent>,
     sink: &mut S,
 ) -> Flow {
     while let Some(event) = decoder.next_event() {
         if let Some(data) = event.data() {
-            let flow = sink.on_data(&data, tx).await;
+            let flow = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Flow::Cancelled,
+                f = sink.on_data(&data, tx) => f,
+            };
             if flow != Flow::Continue {
                 return flow;
             }
@@ -180,7 +217,11 @@ async fn feed_events<S: SseSink>(
         && let Some(event) = decoder.finish()
         && let Some(data) = event.data()
     {
-        return sink.on_data(&data, tx).await;
+        return tokio::select! {
+            biased;
+            () = cancel.cancelled() => Flow::Cancelled,
+            f = sink.on_data(&data, tx) => f,
+        };
     }
     Flow::Continue
 }
@@ -188,12 +229,17 @@ async fn feed_events<S: SseSink>(
 async fn feed_lines<S: SseSink>(
     decoder: &mut SseDecoder,
     eof: bool,
+    cancel: &CancellationToken,
     tx: &mpsc::Sender<StreamEvent>,
     sink: &mut S,
 ) -> Flow {
     while let Some(line) = decoder.next_line() {
         if let Some(data) = field_value(line.trim(), "data") {
-            let flow = sink.on_data(data.trim(), tx).await;
+            let flow = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Flow::Cancelled,
+                f = sink.on_data(data.trim(), tx) => f,
+            };
             if flow != Flow::Continue {
                 return flow;
             }
@@ -203,7 +249,11 @@ async fn feed_lines<S: SseSink>(
         && let Some(tail) = decoder.finish()
         && let Some(data) = field_value(tail.raw().trim(), "data")
     {
-        return sink.on_data(data.trim(), tx).await;
+        return tokio::select! {
+            biased;
+            () = cancel.cancelled() => Flow::Cancelled,
+            f = sink.on_data(data.trim(), tx) => f,
+        };
     }
     Flow::Continue
 }

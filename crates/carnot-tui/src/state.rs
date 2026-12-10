@@ -49,6 +49,11 @@ pub(crate) const SLASH_COMMANDS: &[SlashSpec] = &[
         desc: "List active & deferred tools",
     },
     SlashSpec {
+        name: "btw",
+        usage: "/btw <question>",
+        desc: "Ask a cache-warm ephemeral side question (no tools)",
+    },
+    SlashSpec {
         name: "compact",
         usage: "/compact [focus]",
         desc: "Run cache-warm semantic compaction",
@@ -115,6 +120,11 @@ pub(crate) enum UiMsg {
     Agent(AgentEvent),
     TurnFinished(carnot::Result<RunOutcome>),
     CompactionFinished(carnot::Result<(u64, u64, bool)>),
+    SideQuestionFinished {
+        req_id: u64,
+        question: String,
+        result: carnot::Result<carnot::SideQuestionOutcome>,
+    },
     PermissionReq {
         effective_tool: String,
         summary: String,
@@ -305,6 +315,10 @@ pub(crate) struct TuiApp {
     pub(crate) approve_enabled: bool,
     pub(crate) running: bool,
     pub(crate) compacting: bool,
+    /// Monotonic id for `/btw` requests so stale cancelled completions never clobber a newer one.
+    pub(crate) next_side_req_id: u64,
+    /// Active `(req_id, AbortHandle)` for an in-flight `/btw` side question.
+    pub(crate) side_task: Option<(u64, tokio::task::AbortHandle)>,
     pub(crate) turn_started_at: Option<Instant>,
     pub(crate) spinner_frame: usize,
     pub(crate) last_ctrl_c: Option<Instant>,
@@ -372,6 +386,8 @@ impl TuiApp {
             approve_enabled: false,
             running: false,
             compacting: false,
+            next_side_req_id: 0,
+            side_task: None,
             turn_started_at: None,
             spinner_frame: 0,
             last_ctrl_c: None,

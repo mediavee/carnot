@@ -562,9 +562,11 @@ pub(crate) async fn run_llm_verifier(
         effort,
         max_output_tokens: VERIFIER_MAX_OUTPUT_TOKENS,
         skip_tail_cache_write: true,
+        disable_tool_use: false,
         native_web: NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
         diagnosis_session_id: None,
+        sticky_turn_id: None,
     };
 
     let mut rx = provider.stream(req, cancel.clone()).await?;

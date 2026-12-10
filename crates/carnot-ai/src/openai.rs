@@ -21,8 +21,8 @@ use crate::compat::{
 };
 use crate::registry::ApiAdapter;
 use crate::sse::{
-    Flow, HTTP_HEADERS_TIMEOUT, SseSink, SseUnit, drive_sse, http_error, send_done, send_error,
-    send_provider_error,
+    Flow, HTTP_HEADERS_TIMEOUT, SseOutcome, SseSink, SseUnit, drive_sse, http_error, send_done,
+    send_error, send_provider_error,
 };
 use crate::{BoxFuture, Provider, ProviderRequest, StreamEvent};
 use carnot_core::{
@@ -345,6 +345,9 @@ impl OpenAiProvider {
             }
             if !tools.is_empty() {
                 m.insert("tools".into(), json!(tools));
+                if req.disable_tool_use {
+                    m.insert("tool_choice".into(), json!("none"));
+                }
             }
         }
 
@@ -414,8 +417,10 @@ impl Provider for OpenAiProvider {
             };
 
             tokio::spawn(async move {
-                if drive_sse(resp, &cancel, &tx, SseUnit::Line, &mut sink).await {
-                    sink.finish(&tx, &origin, pricing).await;
+                match drive_sse(resp, &cancel, &tx, SseUnit::Line, &mut sink).await {
+                    SseOutcome::Finished => sink.finish(&tx, &origin, pricing).await,
+                    SseOutcome::Cancelled => send_error(&tx, "cancelled", false).await,
+                    SseOutcome::Aborted => {}
                 }
             });
 
@@ -800,6 +805,8 @@ mod tests {
             cache_diagnosis_beta: None,
             native_tool_search: false,
             compat: entry.compat.clone(),
+            base_compat: Some(entry.compat.clone()),
+            model_routes: entry.model_routes.clone(),
             usage_map: entry.usage_map.clone(),
             body_patch: entry.body_patch.clone(),
             subprocess: None,
@@ -821,12 +828,14 @@ mod tests {
             prefix_hash: "abcdef0123456789".into(),
             session_id: "sess-1".into(),
             diagnosis_session_id: None,
+            sticky_turn_id: None,
             messages: messages.into_iter().map(Arc::new).collect(),
             checkpoint_index: cp,
             cache_ttl: CacheTtl::Hybrid,
             effort: ReasoningEffort::High,
             max_output_tokens: 4096,
             skip_tail_cache_write: skip_tail,
+            disable_tool_use: false,
             native_web: NativeWebConfig::default(),
             ephemeral_tail_notes: Vec::new(),
         }

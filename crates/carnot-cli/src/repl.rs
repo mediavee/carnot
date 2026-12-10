@@ -162,7 +162,13 @@ impl PermissionBroker for ReplPermissionBroker {
             };
             if matches!(
                 effective_tool.as_str(),
-                "Read" | "Grep" | "ToolSearch" | "AskUser" | "MemorySearch" | "LspQuery"
+                "Read"
+                    | "Grep"
+                    | "ToolSearch"
+                    | "AskUser"
+                    | "MemorySearch"
+                    | "LspQuery"
+                    | "ReadTranscript"
             ) || self.allowed_always.lock().await.contains(&effective_tool)
             {
                 return Ok(ToolGateDecision::Allow);
@@ -320,6 +326,7 @@ pub(crate) async fn run_repl(
                          \x20 /thinking           Toggle streaming reasoning text (currently {})\n\
                          \x20 /approve [on|off]   Toggle interactive tool approvals (currently {})\n\
                          \x20 /tools              List active & deferred tools\n\
+                         \x20 /btw <question>     Ask a cache-warm ephemeral side question (no tools, no history mutation)\n\
                          \x20 /compact [focus]    Run cache-warm semantic compaction\n\
                          \x20 /fork               Fork this session into a new branch JSONL\n\
                          \x20 /undo               Atomically revert last Edit/Write via CAS\n\
@@ -486,6 +493,40 @@ pub(crate) async fn run_repl(
                     Ok(None) => eprintln!("nothing to undo"),
                     Err(e) => eprintln!("{} {e}", theme.paint("31", "undo failed:")),
                 },
+                "btw" => {
+                    if rest.is_empty() {
+                        eprintln!("usage: /btw <question>");
+                    } else {
+                        let res = tokio::select! {
+                            out = agent.ask_side_question(rest) => out,
+                            _ = tokio::signal::ctrl_c() => Err(carnot::CarnotError::Cancelled),
+                        };
+                        match res {
+                            Ok(side) => {
+                                println!("{}", side.answer);
+                                eprintln!(
+                                    "{}",
+                                    theme.paint(
+                                        "2",
+                                        &format!(
+                                            "[btw · in:{} cached:{} out:{} · ${:.4} · session unchanged]",
+                                            fmt_tokens(side.usage.input_tokens),
+                                            fmt_tokens(side.usage.cache_read_tokens),
+                                            fmt_tokens(side.usage.output_tokens),
+                                            side.usage.cost_usd,
+                                        )
+                                    )
+                                );
+                            }
+                            Err(carnot::CarnotError::Cancelled) => {
+                                eprintln!("{}", theme.paint("2", "(side question cancelled)"));
+                            }
+                            Err(e) => {
+                                eprintln!("{} {e}", theme.paint("31", "side question failed:"));
+                            }
+                        }
+                    }
+                }
                 "compact" => {
                     let focus = (!rest.is_empty()).then_some(rest);
                     eprintln!(

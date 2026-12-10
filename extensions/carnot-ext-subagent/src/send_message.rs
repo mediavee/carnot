@@ -93,7 +93,7 @@ impl Tool for SendMessageTool {
                         "Workers may only message `coordinator` (hub-and-spoke topology).",
                     ));
                 }
-                fleet.push_coordinator_message(worker_name.clone(), message);
+                fleet.push_coordinator_message(worker_name.clone(), &message);
                 return Ok(ToolOutput::ok_text(format!(
                     "Delivered message to coordinator from `{worker_name}`."
                 )));

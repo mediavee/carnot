@@ -198,9 +198,11 @@ fn exhaustive_cache_control_invariants_never_violate_anthropic_rules() {
                             effort: ReasoningEffort::High,
                             max_output_tokens: 32_768,
                             skip_tail_cache_write: skip_tail,
+                            disable_tool_use: false,
                             native_web: native_web.clone(),
                             ephemeral_tail_notes: Vec::new(),
                             diagnosis_session_id: None,
+                            sticky_turn_id: None,
                         };
                         let body = p.build_body(&req);
 
@@ -694,9 +696,11 @@ fn server_call_request(messages: Vec<Message>) -> ProviderRequest {
         effort: ReasoningEffort::Medium,
         max_output_tokens: 32_768,
         skip_tail_cache_write: false,
+        disable_tool_use: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
         diagnosis_session_id: None,
+        sticky_turn_id: None,
     }
 }
 

@@ -56,9 +56,11 @@ fn sample_request(model: &str, messages: Vec<Message>) -> ProviderRequest {
         effort: ReasoningEffort::High,
         max_output_tokens: 4096,
         skip_tail_cache_write: false,
+        disable_tool_use: false,
         native_web: carnot_core::NativeWebConfig::default(),
         ephemeral_tail_notes: Vec::new(),
         diagnosis_session_id: None,
+        sticky_turn_id: None,
     }
 }
 
@@ -86,6 +88,8 @@ fn spec_for(
         cache_diagnosis_beta: entry.cache_diagnosis_beta.clone(),
         native_tool_search: entry.native_tool_search.unwrap_or(false),
         compat: entry.compat.clone(),
+        base_compat: Some(entry.compat.clone()),
+        model_routes: entry.model_routes.clone(),
         usage_map: entry.usage_map.clone(),
         body_patch: entry.body_patch.clone(),
         subprocess: entry.subprocess.clone(),
@@ -612,6 +616,8 @@ for line in sys.stdin:
         cache_diagnosis_beta: None,
         native_tool_search: false,
         compat: crate::catalog::CompatFlags::default(),
+        base_compat: None,
+        model_routes: Vec::new(),
         usage_map: crate::catalog::UsageMap::default(),
         body_patch: None,
         subprocess: Some(SubprocessProviderConfig {
@@ -856,6 +862,8 @@ async fn conformance_oauth_reactive_401_refresh_and_query_params() {
         cache_diagnosis_beta: None,
         native_tool_search: false,
         compat: crate::catalog::CompatFlags::default(),
+        base_compat: None,
+        model_routes: Vec::new(),
         usage_map: crate::catalog::UsageMap::default(),
         body_patch: None,
         subprocess: None,
@@ -1287,15 +1295,122 @@ async fn conformance_grok_4_7_responses_sticky_conv_header_and_muse_meta_respons
         310_000
     );
 
-    let oai_raw: Arc<dyn Provider> = Arc::new(OpenAiResponsesProvider::from_spec(spec_for(
-        &catalog,
-        "openai-responses",
-        "http://127.0.0.1:9".into(),
-    )));
+    let oai_raw: Arc<dyn Provider> =
+        Arc::new(OpenAiResponsesProvider::from_spec(resolve_spec_no_env(
+            &catalog,
+            "openai-responses",
+            "gpt-5.4",
+            Some("http://127.0.0.1:9"),
+        )));
     let oai_resilient = crate::retry::ResilientProvider::new(vec![oai_raw]);
     assert_eq!(
         oai_resilient.rolling_cache_ttl_ms("gpt-5.4", CacheTtl::Hybrid),
         86_410_000,
         "OpenAI 24h prompt_cache_retention must not be cold-pruned after 5m"
+    );
+    // Reusing the SAME default-resolved provider instance for a non-whitelisted model (`gpt-5.7`)
+    // must dynamically re-evaluate `model_routes` and NOT leak `gpt-5.4`'s 24h retention or TTL.
+    assert_eq!(
+        oai_resilient.rolling_cache_ttl_ms("gpt-5.7", CacheTtl::Hybrid),
+        310_000,
+        "reused openai-responses instance must not leak gpt-5.4 24h TTL to gpt-5.7"
+    );
+    let reused_oai = OpenAiResponsesProvider::from_spec(resolve_spec_no_env(
+        &catalog,
+        "openai-responses",
+        "gpt-5.4",
+        Some("http://127.0.0.1:9"),
+    ));
+    let body_54 = reused_oai.build_body(&sample_request("gpt-5.4", vec![Message::user_text("hi")]));
+    assert_eq!(body_54["prompt_cache_retention"], "24h");
+    let body_57 = reused_oai.build_body(&sample_request("gpt-5.7", vec![Message::user_text("hi")]));
+    assert!(
+        body_57.get("prompt_cache_retention").is_none(),
+        "reused openai-responses instance must omit prompt_cache_retention on gpt-5.7: {body_57}"
+    );
+    let body_62 = reused_oai.build_body(&sample_request(
+        "gpt-6.2-sol",
+        vec![Message::user_text("hi")],
+    ));
+    assert!(
+        body_62.get("prompt_cache_retention").is_none(),
+        "reused openai-responses instance must omit prompt_cache_retention on gpt-6.2-sol: {body_62}"
+    );
+}
+
+#[test]
+fn conformance_openai_routes_reasoning_models_to_responses_with_sticky_headers() {
+    let catalog = ProviderCatalog::embedded().expect("embedded catalog");
+    for model in [
+        "gpt-6.2-sol",
+        "gpt-5.7",
+        "gpt-5.6",
+        "gpt-5.4",
+        "o3",
+        "o4-mini",
+        "codex-mini-latest",
+    ] {
+        assert_eq!(
+            catalog.effective_api("openai", model).as_deref(),
+            Some("openai-responses"),
+            "openai/{model} must route to stateless openai-responses"
+        );
+        let spec = resolve_spec_no_env(&catalog, "openai", model, None);
+        assert_eq!(spec.api, "openai-responses");
+        assert_eq!(spec.compat.session_id_header.as_deref(), Some("session_id"));
+        assert_eq!(
+            spec.compat.sticky_response_header.as_deref(),
+            Some("x-codex-turn-state")
+        );
+        assert_eq!(spec.compat.include_encrypted_reasoning, Some(true));
+
+        let prov = OpenAiResponsesProvider::from_spec(spec);
+        let mut req = sample_request(model, Vec::new());
+        req.native_web.search = true;
+        req.disable_tool_use = true;
+        let body = prov.build_body(&req);
+        if model == "gpt-5.4" {
+            assert_eq!(
+                body.get("prompt_cache_retention").and_then(Value::as_str),
+                Some("24h"),
+                "gpt-5.4 supports 24h prompt_cache_retention"
+            );
+        } else {
+            assert!(
+                body.get("prompt_cache_retention").is_none(),
+                "{model} must not emit incompatible prompt_cache_retention: {body}"
+            );
+        }
+        assert_eq!(
+            body.get("tool_choice").and_then(Value::as_str),
+            Some("none"),
+            "disable_tool_use must emit tool_choice=none even when native web_search is present"
+        );
+    }
+    assert_eq!(
+        catalog.effective_api("openai", "gpt-4o").as_deref(),
+        Some("openai-completions"),
+        "legacy GPT-4.x models must stay on openai-completions"
+    );
+    let mut anth_spec = spec_for(&catalog, "anthropic", "http://127.0.0.1:9".into());
+    anth_spec.compat.session_id_header = Some("x-session-affinity".into());
+    let anth = AnthropicProvider::from_spec(anth_spec);
+    let mut req = sample_request("claude-sonnet-5-5", Vec::new());
+    req.session_id = "sess-42".into();
+    req.native_web.search = true;
+    req.disable_tool_use = true;
+    let hdrs = anth.request_headers(&req);
+    assert!(
+        hdrs.iter()
+            .any(|(k, v)| k == "x-session-affinity" && v.starts_with("carnot-")),
+        "AnthropicProvider must honor compat.session_id_header when configured: {hdrs:?}"
+    );
+    let anth_body = anth.build_body(&req);
+    assert_eq!(
+        anth_body
+            .pointer("/tool_choice/type")
+            .and_then(Value::as_str),
+        Some("none"),
+        "AnthropicProvider must emit tool_choice.type=none when disable_tool_use is true"
     );
 }

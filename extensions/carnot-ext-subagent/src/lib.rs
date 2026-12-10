@@ -25,12 +25,16 @@
 //!     sync and background workers).
 
 pub mod budget;
+mod claim_tool;
 pub mod fleet;
 mod send_message;
 mod subagent_tool;
 
 use self::budget::FleetBudget;
-use self::fleet::Fleet;
+use self::claim_tool::FleetClaimTool;
+use self::fleet::{
+    DIGEST_UPDATE_THRESHOLD, DIGEST_WORKERS_THRESHOLD, Fleet, format_coordinator_updates,
+};
 use self::send_message::SendMessageTool;
 use self::subagent_tool::{SubagentTool, non_empty_jobs, non_empty_str};
 use carnot_agent::Agent;
@@ -106,6 +110,7 @@ pub struct SubagentModule {
     budget: Arc<FleetBudget>,
     subagent_tool: Arc<SubagentTool>,
     send_msg_tool: Arc<SendMessageTool>,
+    claim_tool: Arc<FleetClaimTool>,
 }
 
 impl SubagentModule {
@@ -161,6 +166,10 @@ impl SubagentModule {
             fleet: fleet_ref.clone(),
             parent_agent: Arc::clone(&parent_agent),
         });
+        let claim_tool = Arc::new(FleetClaimTool {
+            owner: None,
+            fleet: fleet_ref.clone(),
+        });
         Self {
             depth,
             max_depth,
@@ -173,6 +182,7 @@ impl SubagentModule {
             budget,
             subagent_tool,
             send_msg_tool,
+            claim_tool,
         }
     }
 
@@ -184,6 +194,7 @@ impl SubagentModule {
     )]
     fn for_worker(
         worker_name: String,
+        claim_owner_id: String,
         config: CarnotConfig,
         provider: Arc<dyn Provider>,
         provider_configs: Vec<PathBuf>,
@@ -209,6 +220,10 @@ impl SubagentModule {
             fleet: fleet_ref.clone(),
             parent_agent: Arc::clone(&parent_agent),
         });
+        let claim_tool = Arc::new(FleetClaimTool {
+            owner: Some((claim_owner_id, worker_name.clone())),
+            fleet: fleet_ref.clone(),
+        });
         Self {
             depth,
             max_depth,
@@ -221,6 +236,7 @@ impl SubagentModule {
             budget,
             subagent_tool,
             send_msg_tool,
+            claim_tool,
         }
     }
 
@@ -244,6 +260,36 @@ impl SubagentModule {
             f.kill_all();
         }
     }
+
+    /// Pure read-only Turn-1 available-models summary (no filesystem pruning or background tasks).
+    fn format_available_subagent_models(&self) -> Option<String> {
+        if self.depth > 0 || self.provider_name == "faux" {
+            return None;
+        }
+        let reg = match self.provider_catalog.clone() {
+            Some(cat) => ProviderRegistry::from_catalog_arc(cat),
+            None => ProviderRegistry::load_default(&self.provider_configs).ok()?,
+        };
+        let models = reg.available_models(true);
+        if models.is_empty() {
+            return None;
+        }
+        let mut by_provider: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for m in models {
+            let list = by_provider.entry(m.provider).or_default();
+            if list.len() < 8 {
+                list.push(m.id);
+            }
+        }
+        let mut lines = vec![
+            "[available-subagent-models]".to_string(),
+            "`Subagent` supports `name`, `keep_alive`, `fork`, `role`, `isolated_worktree`, `land`, `provider`, `model`, `effort`; use `SendMessage` to follow up with named workers. Configured providers & models:".to_string(),
+        ];
+        for (prov, ids) in by_provider {
+            lines.push(format!("- {prov}: {}", ids.join(", ")));
+        }
+        Some(lines.join("\n"))
+    }
 }
 
 impl Module for SubagentModule {
@@ -255,15 +301,15 @@ impl Module for SubagentModule {
         vec![
             Arc::clone(&self.subagent_tool) as Arc<dyn Tool>,
             Arc::clone(&self.send_msg_tool) as Arc<dyn Tool>,
+            Arc::clone(&self.claim_tool) as Arc<dyn Tool>,
         ]
     }
 
     fn on_session_start(&self, cfg: &CarnotConfig) -> ExtFuture<'_, Result<Option<String>>> {
         let depth = self.depth;
         let is_faux = self.provider_name == "faux";
-        let configs = self.provider_configs.clone();
-        let cached_catalog = self.provider_catalog.clone();
         let ws_root = cfg.workspace_root.clone();
+        let preview = self.format_available_subagent_models();
         Box::pin(async move {
             if depth == 0 && !is_faux && IsolatedForkWorktree::has_stale_fork_candidates() {
                 // Opportunistically prune any orphaned fork worktrees from a prior SIGKILL'd run
@@ -272,36 +318,13 @@ impl Module for SubagentModule {
                     let _ = IsolatedForkWorktree::prune_stale_forks(&ws_root);
                 });
             }
-            if depth > 0 || is_faux {
-                return Ok(None);
-            }
-            let reg = match cached_catalog {
-                Some(cat) => ProviderRegistry::from_catalog_arc(cat),
-                None => match ProviderRegistry::load_default(&configs) {
-                    Ok(r) => r,
-                    Err(_) => return Ok(None),
-                },
-            };
-            let models = reg.available_models(true);
-            if models.is_empty() {
-                return Ok(None);
-            }
-            let mut by_provider: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for m in models {
-                let list = by_provider.entry(m.provider).or_default();
-                if list.len() < 8 {
-                    list.push(m.id);
-                }
-            }
-            let mut lines = vec![
-                "[available-subagent-models]".to_string(),
-                "`Subagent` supports `name`, `keep_alive`, `fork`, `role`, `isolated_worktree`, `land`, `provider`, `model`, `effort`; use `SendMessage` to follow up with named workers. Configured providers & models:".to_string(),
-            ];
-            for (prov, ids) in by_provider {
-                lines.push(format!("- {prov}: {}", ids.join(", ")));
-            }
-            Ok(Some(lines.join("\n")))
+            Ok(preview)
         })
+    }
+
+    fn inspect_session_start(&self, _cfg: &CarnotConfig) -> ExtFuture<'_, Result<Option<String>>> {
+        let preview = self.format_available_subagent_models();
+        Box::pin(async move { Ok(preview) })
     }
 
     fn before_tool_call(
@@ -402,15 +425,10 @@ impl Module for SubagentModule {
             if had_tools {
                 let inbox = fleet.drain_coordinator_inbox();
                 if !inbox.is_empty() {
-                    let blocks: Vec<String> = inbox
-                        .into_iter()
-                        .map(|msg| {
-                            format!(
-                                "[worker-update untrusted]\n[message from worker `{}`]\n{}",
-                                msg.from, msg.message
-                            )
-                        })
-                        .collect();
+                    let live_workers = fleet.live_worker_count();
+                    let use_digest = inbox.len() >= DIGEST_UPDATE_THRESHOLD
+                        || live_workers >= DIGEST_WORKERS_THRESHOLD;
+                    let blocks = format_coordinator_updates(&inbox, &[], use_digest, live_workers);
                     parent.queue_system_note(blocks.join("\n\n")).await;
                 }
                 return Ok(BoundaryAction::Continue);
@@ -483,17 +501,10 @@ impl Module for SubagentModule {
                 });
             }
 
-            let (inbox, reports) = fleet.drain_coordinator_updates();
-            let mut update_blocks = Vec::new();
-            for msg in inbox {
-                update_blocks.push(format!(
-                    "[worker-update untrusted]\n[message from worker `{}`]\n{}",
-                    msg.from, msg.message
-                ));
-            }
-            for rep in reports {
-                update_blocks.push(format!("[worker-update untrusted]\n{}", rep.report));
-            }
+            let (inbox, reports, use_digest, live_workers) =
+                fleet.drain_coordinator_updates_adaptive();
+            let mut update_blocks =
+                format_coordinator_updates(&inbox, &reports, use_digest, live_workers);
             if update_blocks.is_empty() && fleet.has_running_workers() {
                 let (rows, total_cost, running) = fleet.list_overview();
                 update_blocks.push(format!(
