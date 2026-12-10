@@ -1269,4 +1269,65 @@ mod tests {
         let recorded = seen_sticky.lock().expect("lock").clone();
         assert_eq!(recorded, vec![None, None]);
     }
+
+    #[tokio::test]
+    async fn cancelling_while_on_data_waits_on_full_channel_delivers_cancelled_not_provider_error()
+    {
+        use crate::test_support::stream_request;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let srv = tokio::spawn(async move {
+            let mut full_sse = String::new();
+            for _ in 0..64 {
+                full_sse.push_str(
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n",
+                );
+            }
+            full_sse.push_str(
+                "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}}\n\n",
+            );
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 8192];
+            let _ = sock.read(&mut buf).await.expect("read");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{full_sse}",
+                full_sse.len()
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+        });
+
+        let spec = make_responses_spec(&format!("http://{addr}/v1"));
+        let provider = OpenAiResponsesProvider::from_spec(spec);
+        let req = stream_request("gpt-6.2-sol", "prefix-bp-fail");
+
+        let cancel = CancellationToken::new();
+        let mut rx = provider
+            .stream(req, cancel.clone())
+            .await
+            .expect("stream headers");
+        for _ in 0..50 {
+            if rx.len() == 64 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(rx.len(), 64);
+
+        cancel.cancel();
+        let mut errors = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let StreamEvent::Error {
+                message, retryable, ..
+            } = ev
+            {
+                errors.push((message, retryable));
+            }
+        }
+        srv.await.expect("server");
+        assert_eq!(errors, vec![("cancelled".to_string(), false)]);
+    }
 }

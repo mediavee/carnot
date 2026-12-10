@@ -171,8 +171,8 @@ pub(crate) async fn drive_sse<S: SseSink>(
             None => true,
         };
         let flow = match unit {
-            SseUnit::Event => feed_events(&mut decoder, eof, tx, sink).await,
-            SseUnit::Line => feed_lines(&mut decoder, eof, tx, sink).await,
+            SseUnit::Event => feed_events(&mut decoder, eof, cancel, tx, sink).await,
+            SseUnit::Line => feed_lines(&mut decoder, eof, cancel, tx, sink).await,
         };
         match flow {
             Flow::Abort => return false,
@@ -190,12 +190,20 @@ pub(crate) async fn drive_sse<S: SseSink>(
 async fn feed_events<S: SseSink>(
     decoder: &mut SseDecoder,
     eof: bool,
+    cancel: &CancellationToken,
     tx: &mpsc::Sender<StreamEvent>,
     sink: &mut S,
 ) -> Flow {
     while let Some(event) = decoder.next_event() {
         if let Some(data) = event.data() {
-            let flow = sink.on_data(&data, tx).await;
+            let flow = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    send_error(tx, "cancelled", false).await;
+                    return Flow::Abort;
+                }
+                f = sink.on_data(&data, tx) => f,
+            };
             if flow != Flow::Continue {
                 return flow;
             }
@@ -206,7 +214,14 @@ async fn feed_events<S: SseSink>(
         && let Some(event) = decoder.finish()
         && let Some(data) = event.data()
     {
-        return sink.on_data(&data, tx).await;
+        return tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                send_error(tx, "cancelled", false).await;
+                Flow::Abort
+            }
+            f = sink.on_data(&data, tx) => f,
+        };
     }
     Flow::Continue
 }
@@ -214,12 +229,20 @@ async fn feed_events<S: SseSink>(
 async fn feed_lines<S: SseSink>(
     decoder: &mut SseDecoder,
     eof: bool,
+    cancel: &CancellationToken,
     tx: &mpsc::Sender<StreamEvent>,
     sink: &mut S,
 ) -> Flow {
     while let Some(line) = decoder.next_line() {
         if let Some(data) = field_value(line.trim(), "data") {
-            let flow = sink.on_data(data.trim(), tx).await;
+            let flow = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    send_error(tx, "cancelled", false).await;
+                    return Flow::Abort;
+                }
+                f = sink.on_data(data.trim(), tx) => f,
+            };
             if flow != Flow::Continue {
                 return flow;
             }
@@ -229,7 +252,14 @@ async fn feed_lines<S: SseSink>(
         && let Some(tail) = decoder.finish()
         && let Some(data) = field_value(tail.raw().trim(), "data")
     {
-        return sink.on_data(data.trim(), tx).await;
+        return tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                send_error(tx, "cancelled", false).await;
+                Flow::Abort
+            }
+            f = sink.on_data(data.trim(), tx) => f,
+        };
     }
     Flow::Continue
 }
