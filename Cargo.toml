@@ -148,6 +148,16 @@ carnot-ext-codemode = { version = "0.1.4", path = "extensions/carnot-ext-codemod
 carnot-ext-goal = { version = "0.1.4", path = "extensions/carnot-ext-goal" }
 carnot-ext-repl = { version = "0.1.4", path = "extensions/carnot-ext-repl" }
 
+[profile.dev]
+# Keep full file:line backtraces while cutting DWARF debug-info I/O and link time.
+debug = "line-tables-only"
+
+[profile.fast-release]
+inherits = "release"
+opt-level = 2
+lto = "thin"
+codegen-units = 16
+
 [profile.release]
 opt-level = "z"
 lto = "fat"
