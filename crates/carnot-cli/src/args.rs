@@ -230,6 +230,14 @@ pub(crate) struct Cli {
     #[arg(long = "no-codemode")]
     pub(crate) no_codemode: bool,
 
+    /// Enable opt-in OS-sandboxed persistent `PythonRepl` extension (requires `--features ext-repl` / `all-ext`)
+    #[arg(long)]
+    pub(crate) repl: bool,
+
+    /// Disable persistent `PythonRepl` extension
+    #[arg(long = "no-repl")]
+    pub(crate) no_repl: bool,
+
     /// Natural-language goal criterion evaluated by an independent virgin-context verifier (`carnot-ext-goal`)
     #[cfg(feature = "ext-goal")]
     #[arg(long = "goal")]
@@ -489,6 +497,8 @@ pub(crate) fn compiled_extensions() -> Vec<&'static str> {
         "carnot-ext-codemode",
         #[cfg(feature = "ext-goal")]
         "carnot-ext-goal",
+        #[cfg(feature = "ext-repl")]
+        "carnot-ext-repl",
     ];
     items.to_vec()
 }
@@ -515,6 +525,10 @@ pub(crate) fn active_extension_badges(cli: &Cli) -> Vec<String> {
     #[cfg(feature = "ext-codemode")]
     if cli.codemode_enabled() {
         out.push("codemode".to_string());
+    }
+    #[cfg(feature = "ext-repl")]
+    if cli.repl_enabled() {
+        out.push("repl".to_string());
     }
     #[cfg(feature = "ext-goal")]
     if cli.goal.is_some() || !cli.goal_cmds.is_empty() {
@@ -674,6 +688,11 @@ impl Cli {
             Some(true) if !self.no_codemode => self.codemode = true,
             _ => {}
         }
+        match cfg.extensions.repl {
+            Some(false) if !self.repl => self.no_repl = true,
+            Some(true) if !self.no_repl => self.repl = true,
+            _ => {}
+        }
         Ok(())
     }
 
@@ -724,6 +743,11 @@ impl Cli {
     #[cfg(feature = "ext-codemode")]
     pub(crate) fn codemode_enabled(&self) -> bool {
         !self.no_codemode && (self.codemode || self.default_batteries())
+    }
+
+    #[cfg(feature = "ext-repl")]
+    pub(crate) fn repl_enabled(&self) -> bool {
+        !self.no_repl && self.repl
     }
 
     #[cfg(feature = "ext-claude-sub")]

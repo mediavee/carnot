@@ -220,6 +220,13 @@ pub trait Module: Send + Sync + std::fmt::Debug {
     ) -> BoxFuture<'a, Result<CompactionHookAction>> {
         Box::pin(async { Ok(CompactionHookAction::Continue) })
     }
+
+    /// Optional compact summary of live in-session runtime state (e.g. persistent REPL variables
+    /// or `CodeMode` bindings) preserved inside `[carnot:verified-workspace-state]` across
+    /// compaction. Returned text is neutralized and secret-redacted before inclusion.
+    fn compaction_state_note(&self) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Lightweight runtime control bridge for goal-driven verification (`carnot-ext-goal`).

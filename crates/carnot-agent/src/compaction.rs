@@ -864,6 +864,7 @@ pub(crate) async fn execute_compaction(
     // Tier 0: Gather sacred verbatim user objective & follow-up instructions
     let captured_goal = raw_user_goal.lock().await.clone();
     let followups = user_instructions.lock().await.clone();
+    let module_state_notes = collect_module_state_notes(modules, config.redact_cas_secrets).await;
     let targets = snippet_targets(tools, &config.workspace_root, &[]);
     let snippets = collect_snippets(
         &targets,
@@ -886,6 +887,7 @@ pub(crate) async fn execute_compaction(
         &git_facts,
         seg,
         (EDIT_SNIPPETS_HEADER, &snippets),
+        &module_state_notes,
     );
 
     let last_is_fresh_user_prompt = s
@@ -943,6 +945,31 @@ enum HandoffSource<'a> {
     Carried,
 }
 
+const MAX_MODULE_STATE_NOTE_CHARS: usize = 2_048;
+
+async fn collect_module_state_notes(
+    modules: &[Arc<dyn Module>],
+    redact_secrets: bool,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    for m in modules {
+        if let Ok(Some(raw)) = m.compaction_state_note().await {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let safe = if redact_secrets {
+                carnot_cas::redact_secrets_cow(trimmed)
+            } else {
+                std::borrow::Cow::Borrowed(trimmed)
+            };
+            let clipped = clip_anchor_text(&safe, MAX_MODULE_STATE_NOTE_CHARS);
+            notes.push(neutralize_harness_markers(&clipped));
+        }
+    }
+    notes
+}
+
 /// Assembles the compacted-state message from the Tier-0 anchors, the handoff and the verified
 /// workspace footer. Returns it with the number of leading messages to keep verbatim.
 #[expect(
@@ -958,6 +985,7 @@ fn draft_summary(
     git_facts: &WorkspaceGitFacts,
     seg: &SegmentTracker,
     (snippets_header, snippets): (&str, &[EditSnippet]),
+    module_state_notes: &[String],
 ) -> (String, usize) {
     let (hydrated_goal, _) = hydrate_anchors_from_session(s.active_messages());
     let orig_goal = captured_goal
@@ -1124,6 +1152,12 @@ fn draft_summary(
             }
         }
     }
+    if !module_state_notes.is_empty() {
+        summary.push_str("Live persistent runtime state (survives compaction in memory):\n");
+        for note in module_state_notes {
+            let _ = writeln!(summary, "- {note}");
+        }
+    }
     let _ = write!(
         summary,
         "Continue immediately from [carnot:task-handoff] without redundantly re-reading already-summarized files.\n[date: {} UTC]",
@@ -1240,6 +1274,7 @@ pub(crate) async fn execute_model_compaction(
     let git_facts = collect_git_facts(config.workspace_root.clone()).await;
     let captured_goal = raw_user_goal.lock().await.clone();
     let followups = user_instructions.lock().await.clone();
+    let module_state_notes = collect_module_state_notes(modules, config.redact_cas_secrets).await;
     let header = if args.keep_files.is_empty() {
         EDIT_SNIPPETS_HEADER
     } else {
@@ -1267,6 +1302,7 @@ pub(crate) async fn execute_model_compaction(
         &git_facts,
         seg,
         (header, &snippets),
+        &module_state_notes,
     );
 
     let proj = s.project_context();

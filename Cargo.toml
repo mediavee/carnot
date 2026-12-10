@@ -24,6 +24,7 @@ members = [
     "extensions/carnot-ext-memory",
     "extensions/carnot-ext-codemode",
     "extensions/carnot-ext-goal",
+    "extensions/carnot-ext-repl",
 ]
 
 [workspace.package]
@@ -145,6 +146,7 @@ carnot-ext-claude-sub = { version = "0.1.4", path = "extensions/carnot-ext-claud
 carnot-ext-memory = { version = "0.1.4", path = "extensions/carnot-ext-memory" }
 carnot-ext-codemode = { version = "0.1.4", path = "extensions/carnot-ext-codemode" }
 carnot-ext-goal = { version = "0.1.4", path = "extensions/carnot-ext-goal" }
+carnot-ext-repl = { version = "0.1.4", path = "extensions/carnot-ext-repl" }
 
 [profile.release]
 opt-level = "z"

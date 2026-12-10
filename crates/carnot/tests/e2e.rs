@@ -4166,3 +4166,81 @@ async fn e2e_shell_only_keeps_bash_and_drops_file_tools() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(feature = "ext-repl")]
+#[tokio::test]
+async fn e2e_python_repl_persists_across_compaction_and_preserves_prefix_invariance() {
+    let dir1 = workspace("repl-e2e-1");
+    let dir2 = workspace("repl-e2e-2");
+
+    let faux1 = Arc::new(FauxProvider::new(vec![
+        ScriptedTurn::tool_calls(vec![(
+            "py1",
+            "PythonRepl",
+            json!({"code": "coeff = 7\nvals = [2, 3, 5]\nsum(v * coeff for v in vals)"}),
+        )]),
+        ScriptedTurn::text("initial calculation done"),
+        // Compaction semantic handoff turn:
+        ScriptedTurn::text("## 1. Exact Constraints & Edge Cases\nKeep coeff and vals live."),
+        // Post-compaction turn reads persistent Python variables directly:
+        ScriptedTurn::tool_calls(vec![(
+            "py2",
+            "PythonRepl",
+            json!({"code": "coeff * len(vals)"}),
+        )]),
+        ScriptedTurn::text("post-compaction result ready"),
+    ]));
+
+    let agent1 = CarnotBuilder::new(dir1.clone())
+        .config(offline_config(&dir1))
+        .provider(Arc::clone(&faux1) as Arc<dyn carnot::Provider>)
+        .persist_session(false)
+        .repl(true)
+        .build()
+        .expect("build repl agent 1");
+
+    let out1 = agent1.prompt("Compute coeff * vals").await.expect("run 1");
+    assert!(out1.final_text.contains("initial"), "{}", out1.final_text);
+
+    // Compact conversation: PythonRepl live variables must be injected into verified state.
+    let _ = agent1.compact_now().await.expect("compact");
+    let after_compact_msgs = msgs_json(&agent1.active_messages().await);
+    assert!(
+        after_compact_msgs.contains("PythonRepl live variables:")
+            && after_compact_msgs.contains("coeff: int=7")
+            && after_compact_msgs.contains("vals: list(len=3)"),
+        "compaction must preserve live PythonRepl state summary:\n{after_compact_msgs}"
+    );
+
+    let out2 = agent1
+        .prompt("Reuse live coeff after compaction")
+        .await
+        .expect("run 2");
+    assert!(
+        out2.final_text.contains("post-compaction"),
+        "{}",
+        out2.final_text
+    );
+    let last_req = msgs_json(&faux1.recorded_requests().last().expect("last req").messages);
+    assert!(
+        last_req.contains("21"),
+        "persistent PythonRepl variable must stay live after compaction:\n{last_req}"
+    );
+
+    // Cross-CWD static prefix hash with `.repl(true)` must be byte-identical.
+    let agent2 = CarnotBuilder::new(dir2.clone())
+        .config(offline_config(&dir2))
+        .provider(Arc::new(FauxProvider::new(vec![ScriptedTurn::text("ok")])))
+        .persist_session(false)
+        .repl(true)
+        .build()
+        .expect("build repl agent 2");
+    assert_eq!(
+        agent1.prefix_hash().await,
+        agent2.prefix_hash().await,
+        "PythonRepl must preserve cross-CWD static prefix invariance"
+    );
+
+    let _ = fs::remove_dir_all(&dir1);
+    let _ = fs::remove_dir_all(&dir2);
+}

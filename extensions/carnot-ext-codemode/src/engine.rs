@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 const MAX_STORE_ENTRY_BYTES: usize = 256 * 1024;
+const MAX_USER_GLOBAL_ENTRIES: usize = 32;
 const EXIT_SENTINEL: &str = "__CARNOT_CODEMODE_EXIT__";
 
 const PRELUDE: &str = r#"
@@ -422,6 +423,25 @@ const PRELUDE: &str = r#"
     }
     toString() { return this.href; }
   };
+
+  const baseline = new Set(Object.getOwnPropertyNames(globalThis));
+  baseline.add("__carnotUserGlobals");
+  globalThis.__carnotUserGlobals = () => {
+    const out = [];
+    for (const k of Object.getOwnPropertyNames(globalThis)) {
+      if (baseline.has(k) || k.startsWith("__")) continue;
+      let kind = "unknown";
+      try {
+        const v = globalThis[k];
+        if (Array.isArray(v)) kind = `array(${v.length})`;
+        else if (v === null) kind = "null";
+        else kind = typeof v;
+      } catch (_) {}
+      out.push(`${k}: ${kind}`);
+      if (out.length >= 32) break;
+    }
+    return JSON.stringify(out);
+  };
 })();
 "#;
 
@@ -437,6 +457,8 @@ pub(crate) struct RunOutput {
     pub(crate) error: Option<String>,
     pub(crate) duration_ms: u64,
     pub(crate) next_store: Option<BTreeMap<String, Value>>,
+    pub(crate) user_globals: Vec<String>,
+    pub(crate) runtime_reset: bool,
 }
 
 /// Converts a tool name (e.g. `mcp__dev-radius__search`) into a valid JS identifier
@@ -687,600 +709,783 @@ fn format_caught_error(err: CaughtError<'_>) -> String {
     }
 }
 
-fn run_on_worker_thread(
-    code: &str,
-    shared: &Arc<SharedState>,
+struct WorkerJob {
+    code: String,
+    shared: Arc<SharedState>,
     deadline: Instant,
-) -> std::result::Result<(), String> {
-    let rt_tokio = tokio::runtime::Builder::new_current_thread()
+    reply: tokio::sync::oneshot::Sender<WorkerOutcome>,
+}
+
+struct WorkerOutcome {
+    result: std::result::Result<(), String>,
+    user_globals: Vec<String>,
+    poisoned: bool,
+}
+
+struct ActiveCallGuard<'a>(&'a Mutex<Option<Arc<SharedState>>>);
+
+impl Drop for ActiveCallGuard<'_> {
+    fn drop(&mut self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+/// Long-lived dedicated worker thread hosting a persistent `QuickJS` `AsyncRuntime` +
+/// `AsyncContext` across `CodeMode` calls. Lazily spawned on first invocation and cleanly
+/// shut down on `Drop` (closing the channel exits the thread immediately).
+#[derive(Debug)]
+pub(crate) struct PersistentWorker {
+    tx: tokio::sync::mpsc::UnboundedSender<WorkerJob>,
+}
+
+impl PersistentWorker {
+    async fn spawn(config: &CodeModeConfig) -> std::result::Result<Self, String> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (ready_tx, ready_rx) =
+            tokio::sync::oneshot::channel::<std::result::Result<(), String>>();
+        let mem_limit = config.memory_limit_bytes;
+        let stack_limit = config.max_stack_size_bytes;
+
+        std::thread::Builder::new()
+            .name("carnot-codemode".into())
+            .spawn(move || {
+                run_persistent_worker(mem_limit, stack_limit, rx, ready_tx);
+            })
+            .map_err(|e| format!("failed to spawn CodeMode worker thread: {e}"))?;
+
+        match ready_rx.await {
+            Ok(Ok(())) => Ok(Self { tx }),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("CodeMode worker thread exited during startup".into()),
+        }
+    }
+}
+
+fn current_shared(slot: &Mutex<Option<Arc<SharedState>>>) -> Option<Arc<SharedState>> {
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn run_persistent_worker(
+    memory_limit_bytes: usize,
+    max_stack_size_bytes: usize,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<WorkerJob>,
+    ready_tx: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
+) {
+    let rt_tokio = match tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
-        .map_err(|e| format!("failed to build CodeMode local runtime: {e}"))?;
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("failed to build CodeMode local runtime: {e}")));
+            return;
+        }
+    };
 
     rt_tokio.block_on(async move {
-        let js_rt = AsyncRuntime::new()
-            .map_err(|e| format!("failed to create QuickJS runtime: {e}"))?;
-        js_rt
-            .set_memory_limit(shared.config.memory_limit_bytes)
-            .await;
-        js_rt
-            .set_max_stack_size(shared.config.max_stack_size_bytes)
-            .await;
-
-        let cancel_flag = Arc::clone(&shared.cancelled_flag);
-        let timed_out_flag = Arc::clone(&shared.timed_out);
-        let exited_flag = Arc::clone(&shared.exited);
-        js_rt
-            .set_interrupt_handler(Some(Box::new(move || {
-                if exited_flag.load(Ordering::Relaxed) || cancel_flag.load(Ordering::Relaxed) {
-                    return true;
-                }
-                if Instant::now() >= deadline {
-                    timed_out_flag.store(true, Ordering::Relaxed);
-                    return true;
-                }
-                false
-            })))
-            .await;
-
-        let js_ctx = AsyncContext::full(&js_rt)
-            .await
-            .map_err(|e| format!("failed to create QuickJS context: {e}"))?;
-
-        let eval_res: std::result::Result<(), String> = tokio::select! {
-            biased;
-            () = shared.child_cancel.cancelled() => {
-                Err(if shared.timed_out.load(Ordering::Relaxed) {
-                    format!("CodeMode timed out after {}ms", shared.timeout.as_millis())
-                } else {
-                    "CodeMode cancelled".to_string()
-                })
+        let js_rt = match AsyncRuntime::new() {
+            Ok(rt) => rt,
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("failed to create QuickJS runtime: {e}")));
+                return;
             }
-            res = js_ctx.async_with(async |ctx| {
-            let globals = ctx.globals();
+        };
+        js_rt.set_memory_limit(memory_limit_bytes).await;
+        js_rt.set_max_stack_size(max_stack_size_bytes).await;
 
-            // __exit(): marks clean early termination so even `try { exit(); } catch {}` cannot swallow it.
-            let s_exit = Arc::clone(shared);
-            globals
-                .set(
-                    "__exit",
-                    Function::new(ctx.clone(), move || {
-                        s_exit.exited.store(true, Ordering::SeqCst);
-                    })
-                    .map_err(|e| format!("bind __exit: {e}"))?,
-                )
-                .map_err(|e| format!("set __exit: {e}"))?;
+        let js_ctx = match AsyncContext::full(&js_rt).await {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("failed to create QuickJS context: {e}")));
+                return;
+            }
+        };
 
-            // __log(level, msg)
-            let s_log = Arc::clone(shared);
-            globals
-                .set(
-                    "__log",
-                    Function::new(ctx.clone(), move |level: String, msg: String| {
-                        s_log.push_log(&level, msg);
-                    })
-                    .map_err(|e| format!("bind __log: {e}"))?,
-                )
-                .map_err(|e| format!("set __log: {e}"))?;
+        let active: Arc<Mutex<Option<Arc<SharedState>>>> = Arc::new(Mutex::new(None));
+        let init_res: std::result::Result<(), String> = js_ctx
+            .async_with(async |ctx| {
+                let globals = ctx.globals();
 
-            // __text(msg)
-            let s_text = Arc::clone(shared);
-            globals
-                .set(
-                    "__text",
-                    Function::new(ctx.clone(), move |msg: String| {
-                        s_text.push_text(msg);
-                    })
-                    .map_err(|e| format!("bind __text: {e}"))?,
-                )
-                .map_err(|e| format!("set __text: {e}"))?;
-
-            // __setReturn(msg)
-            let s_ret = Arc::clone(shared);
-            globals
-                .set(
-                    "__setReturn",
-                    Function::new(ctx.clone(), move |msg: String| {
-                        *s_ret
-                            .return_value
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(msg);
-                    })
-                    .map_err(|e| format!("bind __setReturn: {e}"))?,
-                )
-                .map_err(|e| format!("set __setReturn: {e}"))?;
-
-            // __hasTool(name)
-            let s_has = Arc::clone(shared);
-            globals
-                .set(
-                    "__hasTool",
-                    Function::new(ctx.clone(), move |name: String| -> bool {
-                        s_has.resolve_tool_name(&name).is_some()
-                    })
-                    .map_err(|e| format!("bind __hasTool: {e}"))?,
-                )
-                .map_err(|e| format!("set __hasTool: {e}"))?;
-
-            // __listTools()
-            let list_json = serde_json::to_string(
-                &shared
-                    .specs
-                    .iter()
-                    .map(|s| {
-                        json!({
-                            "name": s.name,
-                            "js_name": sanitize_js_ident(&s.name),
-                            "description": s.description,
-                            "deferred": s.defer_loading,
+                // __exit(): marks clean early termination so even `try { exit(); } catch {}` cannot swallow it.
+                let slot = Arc::clone(&active);
+                globals
+                    .set(
+                        "__exit",
+                        Function::new(ctx.clone(), move || {
+                            if let Some(s) = current_shared(&slot) {
+                                s.exited.store(true, Ordering::SeqCst);
+                            }
                         })
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap_or_else(|_| "[]".to_string());
-            globals
-                .set(
-                    "__listTools",
-                    Function::new(ctx.clone(), move || list_json.clone())
+                        .map_err(|e| format!("bind __exit: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __exit: {e}"))?;
+
+                // __log(level, msg)
+                let slot = Arc::clone(&active);
+                globals
+                    .set(
+                        "__log",
+                        Function::new(ctx.clone(), move |level: String, msg: String| {
+                            if let Some(s) = current_shared(&slot) {
+                                s.push_log(&level, msg);
+                            }
+                        })
+                        .map_err(|e| format!("bind __log: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __log: {e}"))?;
+
+                // __text(msg)
+                let slot = Arc::clone(&active);
+                globals
+                    .set(
+                        "__text",
+                        Function::new(ctx.clone(), move |msg: String| {
+                            if let Some(s) = current_shared(&slot) {
+                                s.push_text(msg);
+                            }
+                        })
+                        .map_err(|e| format!("bind __text: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __text: {e}"))?;
+
+                // __setReturn(msg)
+                let slot = Arc::clone(&active);
+                globals
+                    .set(
+                        "__setReturn",
+                        Function::new(ctx.clone(), move |msg: String| {
+                            if let Some(s) = current_shared(&slot) {
+                                *s.return_value
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(msg);
+                            }
+                        })
+                        .map_err(|e| format!("bind __setReturn: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __setReturn: {e}"))?;
+
+                // __hasTool(name)
+                let slot = Arc::clone(&active);
+                globals
+                    .set(
+                        "__hasTool",
+                        Function::new(ctx.clone(), move |name: String| -> bool {
+                            current_shared(&slot)
+                                .is_some_and(|s| s.resolve_tool_name(&name).is_some())
+                        })
+                        .map_err(|e| format!("bind __hasTool: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __hasTool: {e}"))?;
+
+                // __listTools()
+                let slot = Arc::clone(&active);
+                globals
+                    .set(
+                        "__listTools",
+                        Function::new(ctx.clone(), move || -> String {
+                            let Some(s) = current_shared(&slot) else {
+                                return "[]".to_string();
+                            };
+                            serde_json::to_string(
+                                &s.specs
+                                    .iter()
+                                    .map(|sp| {
+                                        json!({
+                                            "name": sp.name,
+                                            "js_name": sanitize_js_ident(&sp.name),
+                                            "description": sp.description,
+                                            "deferred": sp.defer_loading,
+                                        })
+                                    })
+                                    .collect::<Vec<_>>(),
+                            )
+                            .unwrap_or_else(|_| "[]".to_string())
+                        })
                         .map_err(|e| format!("bind __listTools: {e}"))?,
-                )
-                .map_err(|e| format!("set __listTools: {e}"))?;
+                    )
+                    .map_err(|e| format!("set __listTools: {e}"))?;
 
-            // __searchTools(query, limit)
-            let s_search = Arc::clone(shared);
-            globals
-                .set(
-                    "__searchTools",
-                    Function::new(ctx.clone(), move |query: String, limit: usize| -> String {
-                        let ranked = rank_tools(&s_search.specs, &query, limit);
-                        serde_json::to_string(&ranked).unwrap_or_else(|_| "[]".to_string())
-                    })
-                    .map_err(|e| format!("bind __searchTools: {e}"))?,
-                )
-                .map_err(|e| format!("set __searchTools: {e}"))?;
+                // __searchTools(query, limit)
+                let slot = Arc::clone(&active);
+                globals
+                    .set(
+                        "__searchTools",
+                        Function::new(
+                            ctx.clone(),
+                            move |query: String, limit: usize| -> String {
+                                let Some(s) = current_shared(&slot) else {
+                                    return "[]".to_string();
+                                };
+                                let ranked = rank_tools(&s.specs, &query, limit);
+                                serde_json::to_string(&ranked).unwrap_or_else(|_| "[]".to_string())
+                            },
+                        )
+                        .map_err(|e| format!("bind __searchTools: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __searchTools: {e}"))?;
 
-            // __describeTool(name)
-            let s_desc = Arc::clone(shared);
-            globals
-                .set(
-                    "__describeTool",
-                    Function::new(ctx.clone(), move |name: String| -> String {
-                        let Some(canon) = s_desc.resolve_tool_name(&name) else {
-                            return String::new();
-                        };
-                        let Some(spec) = s_desc.specs.iter().find(|s| s.name == canon) else {
-                            return String::new();
-                        };
-                        json!({
-                            "name": spec.name,
-                            "js_name": sanitize_js_ident(&spec.name),
-                            "description": spec.description,
-                            "input_schema": spec.input_schema,
-                            "deferred": spec.defer_loading,
+                // __describeTool(name)
+                let slot = Arc::clone(&active);
+                globals
+                    .set(
+                        "__describeTool",
+                        Function::new(ctx.clone(), move |name: String| -> String {
+                            let Some(s) = current_shared(&slot) else {
+                                return String::new();
+                            };
+                            let Some(canon) = s.resolve_tool_name(&name) else {
+                                return String::new();
+                            };
+                            let Some(spec) = s.specs.iter().find(|sp| sp.name == canon) else {
+                                return String::new();
+                            };
+                            json!({
+                                "name": spec.name,
+                                "js_name": sanitize_js_ident(&spec.name),
+                                "description": spec.description,
+                                "input_schema": spec.input_schema,
+                                "deferred": spec.defer_loading,
+                            })
+                            .to_string()
                         })
-                        .to_string()
-                    })
-                    .map_err(|e| format!("bind __describeTool: {e}"))?,
-                )
-                .map_err(|e| format!("set __describeTool: {e}"))?;
+                        .map_err(|e| format!("bind __describeTool: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __describeTool: {e}"))?;
 
-            // __storeSet(key, val_json, is_delete) -> "" on ok, error string on cap violation
-            let s_sset = Arc::clone(shared);
-            globals
-                .set(
-                    "__storeSet",
-                    Function::new(
-                        ctx.clone(),
-                        move |key: String, val_json: String, is_delete: bool| -> String {
-                            let mut st = s_sset
+                // __storeSet(key, val_json, is_delete) -> "" on ok, error string on cap violation
+                let slot = Arc::clone(&active);
+                globals
+                    .set(
+                        "__storeSet",
+                        Function::new(
+                            ctx.clone(),
+                            move |key: String, val_json: String, is_delete: bool| -> String {
+                                let Some(s) = current_shared(&slot) else {
+                                    return "CodeMode session inactive".to_string();
+                                };
+                                let mut st = s
+                                    .store
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if is_delete {
+                                    st.remove(&key);
+                                    return String::new();
+                                }
+                                if val_json.len() > MAX_STORE_ENTRY_BYTES {
+                                    return format!(
+                                        "store('{key}') value exceeds {MAX_STORE_ENTRY_BYTES} bytes limit"
+                                    );
+                                }
+                                let Ok(parsed) = serde_json::from_str::<Value>(&val_json) else {
+                                    return format!("store('{key}') value is not valid JSON");
+                                };
+                                let current_total: usize = st
+                                    .iter()
+                                    .filter(|(k, _)| k.as_str() != key.as_str())
+                                    .map(|(k, v)| k.len() + v.to_string().len())
+                                    .sum();
+                                if current_total + key.len() + val_json.len()
+                                    > s.config.max_store_bytes
+                                {
+                                    return format!(
+                                        "store exceeds total session cap ({} bytes)",
+                                        s.config.max_store_bytes
+                                    );
+                                }
+                                st.insert(key, parsed);
+                                String::new()
+                            },
+                        )
+                        .map_err(|e| format!("bind __storeSet: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __storeSet: {e}"))?;
+
+                // __storeGet(key) -> json string or ""
+                let slot = Arc::clone(&active);
+                globals
+                    .set(
+                        "__storeGet",
+                        Function::new(ctx.clone(), move |key: String| -> String {
+                            let Some(s) = current_shared(&slot) else {
+                                return String::new();
+                            };
+                            s.store
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .get(&key)
+                                .map(Value::to_string)
+                                .unwrap_or_default()
+                        })
+                        .map_err(|e| format!("bind __storeGet: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __storeGet: {e}"))?;
+
+                // __storeKeys() -> json array
+                let slot = Arc::clone(&active);
+                globals
+                    .set(
+                        "__storeKeys",
+                        Function::new(ctx.clone(), move || -> String {
+                            let Some(s) = current_shared(&slot) else {
+                                return "[]".to_string();
+                            };
+                            let keys: Vec<String> = s
                                 .store
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if is_delete {
-                                st.remove(&key);
-                                return String::new();
-                            }
-                            if val_json.len() > MAX_STORE_ENTRY_BYTES {
-                                return format!(
-                                    "store('{key}') value exceeds {MAX_STORE_ENTRY_BYTES} bytes limit"
-                                );
-                            }
-                            let Ok(parsed) = serde_json::from_str::<Value>(&val_json) else {
-                                return format!("store('{key}') value is not valid JSON");
-                            };
-                            let current_total: usize = st
-                                .iter()
-                                .filter(|(k, _)| k.as_str() != key.as_str())
-                                .map(|(k, v)| k.len() + v.to_string().len())
-                                .sum();
-                            if current_total + key.len() + val_json.len()
-                                > s_sset.config.max_store_bytes
-                            {
-                                return format!(
-                                    "store exceeds total session cap ({} bytes)",
-                                    s_sset.config.max_store_bytes
-                                );
-                            }
-                            st.insert(key, parsed);
-                            String::new()
-                        },
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .keys()
+                                .cloned()
+                                .collect();
+                            serde_json::to_string(&keys).unwrap_or_else(|_| "[]".to_string())
+                        })
+                        .map_err(|e| format!("bind __storeKeys: {e}"))?,
                     )
-                    .map_err(|e| format!("bind __storeSet: {e}"))?,
-                )
-                .map_err(|e| format!("set __storeSet: {e}"))?;
+                    .map_err(|e| format!("set __storeKeys: {e}"))?;
 
-            // __storeGet(key) -> json string or ""
-            let s_sget = Arc::clone(shared);
-            globals
-                .set(
-                    "__storeGet",
-                    Function::new(ctx.clone(), move |key: String| -> String {
-                        s_sget
-                            .store
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .get(&key)
-                            .map(Value::to_string)
-                            .unwrap_or_default()
-                    })
-                    .map_err(|e| format!("bind __storeGet: {e}"))?,
-                )
-                .map_err(|e| format!("set __storeGet: {e}"))?;
+                // __base64Encode / __base64Decode / __blake3 (native safe stdlib helpers)
+                globals
+                    .set(
+                        "__base64Encode",
+                        Function::new(ctx.clone(), |s: String| -> String {
+                            use base64::Engine as _;
+                            base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
+                        })
+                        .map_err(|e| format!("bind __base64Encode: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __base64Encode: {e}"))?;
 
-            // __storeKeys() -> json array
-            let s_skeys = Arc::clone(shared);
-            globals
-                .set(
-                    "__storeKeys",
-                    Function::new(ctx.clone(), move || -> String {
-                        let keys: Vec<String> = s_skeys
-                            .store
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .keys()
-                            .cloned()
-                            .collect();
-                        serde_json::to_string(&keys).unwrap_or_else(|_| "[]".to_string())
-                    })
-                    .map_err(|e| format!("bind __storeKeys: {e}"))?,
-                )
-                .map_err(|e| format!("set __storeKeys: {e}"))?;
+                globals
+                    .set(
+                        "__base64Decode",
+                        Function::new(ctx.clone(), |s: String| -> String {
+                            use base64::Engine as _;
+                            match base64::engine::general_purpose::STANDARD.decode(s.trim()) {
+                                Ok(bytes) => match String::from_utf8(bytes) {
+                                    Ok(text) => json!({ "ok": true, "value": text }).to_string(),
+                                    Err(e) => json!({
+                                        "ok": false,
+                                        "error": format!("invalid UTF-8: {e}")
+                                    })
+                                    .to_string(),
+                                },
+                                Err(e) => json!({
+                                    "ok": false,
+                                    "error": format!("invalid base64: {e}")
+                                })
+                                .to_string(),
+                            }
+                        })
+                        .map_err(|e| format!("bind __base64Decode: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __base64Decode: {e}"))?;
 
-            // __base64Encode / __base64Decode / __blake3 (native safe stdlib helpers)
-            globals
-                .set(
-                    "__base64Encode",
-                    Function::new(ctx.clone(), |s: String| -> String {
-                        use base64::Engine as _;
-                        base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
-                    })
-                    .map_err(|e| format!("bind __base64Encode: {e}"))?,
-                )
-                .map_err(|e| format!("set __base64Encode: {e}"))?;
+                globals
+                    .set(
+                        "__blake3",
+                        Function::new(ctx.clone(), |s: String| -> String {
+                            blake3::hash(s.as_bytes()).to_hex().to_string()
+                        })
+                        .map_err(|e| format!("bind __blake3: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __blake3: {e}"))?;
 
-            globals
-                .set(
-                    "__base64Decode",
-                    Function::new(ctx.clone(), |s: String| -> String {
-                        use base64::Engine as _;
-                        match base64::engine::general_purpose::STANDARD.decode(s.trim()) {
-                            Ok(bytes) => match String::from_utf8(bytes) {
-                                Ok(text) => json!({ "ok": true, "value": text }).to_string(),
+                globals
+                    .set(
+                        "__randomUUID",
+                        Function::new(ctx.clone(), || -> String {
+                            uuid::Uuid::new_v4().to_string()
+                        })
+                        .map_err(|e| format!("bind __randomUUID: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __randomUUID: {e}"))?;
+
+                globals
+                    .set(
+                        "__btoaLatin1",
+                        Function::new(ctx.clone(), |s: String| -> String {
+                            use base64::Engine as _;
+                            let mut bytes = Vec::with_capacity(s.len());
+                            for ch in s.chars() {
+                                let cp = ch as u32;
+                                if cp > 0xFF {
+                                    return json!({
+                                        "ok": false,
+                                        "error": format!("InvalidCharacterError: btoa() only accepts Latin-1 characters (got U+{cp:04X})")
+                                    })
+                                    .to_string();
+                                }
+                                bytes.push(cp as u8);
+                            }
+                            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            json!({ "ok": true, "value": encoded }).to_string()
+                        })
+                        .map_err(|e| format!("bind __btoaLatin1: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __btoaLatin1: {e}"))?;
+
+                globals
+                    .set(
+                        "__atobLatin1",
+                        Function::new(ctx.clone(), |s: String| -> String {
+                            use base64::Engine as _;
+                            // Per WHATWG forgiving-base64, strip ASCII whitespace before decoding.
+                            let compact: String = s
+                                .chars()
+                                .filter(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C'))
+                                .collect();
+                            match base64::engine::general_purpose::STANDARD.decode(&compact) {
+                                Ok(bytes) => {
+                                    let latin1: String = bytes.into_iter().map(char::from).collect();
+                                    json!({ "ok": true, "value": latin1 }).to_string()
+                                }
+                                Err(e) => json!({
+                                    "ok": false,
+                                    "error": format!("InvalidCharacterError: invalid base64: {e}")
+                                })
+                                .to_string(),
+                            }
+                        })
+                        .map_err(|e| format!("bind __atobLatin1: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __atobLatin1: {e}"))?;
+
+                globals
+                    .set(
+                        "__utf8Encode",
+                        Function::new(ctx.clone(), |s: String| -> Vec<u8> { s.into_bytes() })
+                            .map_err(|e| format!("bind __utf8Encode: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __utf8Encode: {e}"))?;
+
+                globals
+                    .set(
+                        "__utf8Decode",
+                        Function::new(ctx.clone(), |bytes: Vec<u8>| -> String {
+                            String::from_utf8_lossy(&bytes).into_owned()
+                        })
+                        .map_err(|e| format!("bind __utf8Decode: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __utf8Decode: {e}"))?;
+
+                globals
+                    .set(
+                        "__parseUrl",
+                        Function::new(ctx.clone(), |input: String, base: String| -> String {
+                            let parsed = if base.is_empty() {
+                                url::Url::parse(&input)
+                            } else {
+                                url::Url::parse(&base).and_then(|b| b.join(&input))
+                            };
+                            match parsed {
+                                Ok(u) => {
+                                    let protocol = format!("{}:", u.scheme());
+                                    let hostname = u.host_str().unwrap_or("").to_string();
+                                    let port =
+                                        u.port().map_or_else(String::new, |p| p.to_string());
+                                    let host = if port.is_empty() {
+                                        hostname.clone()
+                                    } else {
+                                        format!("{hostname}:{port}")
+                                    };
+                                    let origin = u.origin().ascii_serialization();
+                                    let search = u
+                                        .query()
+                                        .map_or_else(String::new, |q| format!("?{q}"));
+                                    let hash = u
+                                        .fragment()
+                                        .map_or_else(String::new, |f| format!("#{f}"));
+                                    let params: Vec<(String, String)> = u
+                                        .query_pairs()
+                                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                                        .collect();
+                                    json!({
+                                        "ok": true,
+                                        "href": u.as_str(),
+                                        "origin": origin,
+                                        "protocol": protocol,
+                                        "username": u.username(),
+                                        "password": u.password().unwrap_or(""),
+                                        "host": host,
+                                        "hostname": hostname,
+                                        "port": port,
+                                        "pathname": u.path(),
+                                        "search": search,
+                                        "hash": hash,
+                                        "params": params,
+                                    })
+                                    .to_string()
+                                }
                                 Err(e) => {
-                                    json!({ "ok": false, "error": format!("invalid UTF-8: {e}") })
+                                    json!({ "ok": false, "error": format!("Invalid URL: {e}") })
                                         .to_string()
                                 }
-                            },
-                            Err(e) => {
-                                json!({ "ok": false, "error": format!("invalid base64: {e}") })
-                                    .to_string()
                             }
-                        }
-                    })
-                    .map_err(|e| format!("bind __base64Decode: {e}"))?,
-                )
-                .map_err(|e| format!("set __base64Decode: {e}"))?;
+                        })
+                        .map_err(|e| format!("bind __parseUrl: {e}"))?,
+                    )
+                    .map_err(|e| format!("set __parseUrl: {e}"))?;
 
-            globals
-                .set(
-                    "__blake3",
-                    Function::new(ctx.clone(), |s: String| -> String {
-                        blake3::hash(s.as_bytes()).to_hex().to_string()
-                    })
-                    .map_err(|e| format!("bind __blake3: {e}"))?,
-                )
-                .map_err(|e| format!("set __blake3: {e}"))?;
-
-            globals
-                .set(
-                    "__randomUUID",
-                    Function::new(ctx.clone(), || -> String {
-                        uuid::Uuid::new_v4().to_string()
-                    })
-                    .map_err(|e| format!("bind __randomUUID: {e}"))?,
-                )
-                .map_err(|e| format!("set __randomUUID: {e}"))?;
-
-            globals
-                .set(
-                    "__btoaLatin1",
-                    Function::new(ctx.clone(), |s: String| -> String {
-                        use base64::Engine as _;
-                        let mut bytes = Vec::with_capacity(s.len());
-                        for ch in s.chars() {
-                            let cp = ch as u32;
-                            if cp > 0xFF {
-                                return json!({
-                                    "ok": false,
-                                    "error": format!("InvalidCharacterError: btoa() only accepts Latin-1 characters (got U+{cp:04X})")
-                                })
-                                .to_string();
-                            }
-                            bytes.push(cp as u8);
-                        }
-                        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                        json!({ "ok": true, "value": encoded }).to_string()
-                    })
-                    .map_err(|e| format!("bind __btoaLatin1: {e}"))?,
-                )
-                .map_err(|e| format!("set __btoaLatin1: {e}"))?;
-
-            globals
-                .set(
-                    "__atobLatin1",
-                    Function::new(ctx.clone(), |s: String| -> String {
-                        use base64::Engine as _;
-                        // Per WHATWG forgiving-base64, strip ASCII whitespace before decoding.
-                        let compact: String = s
-                            .chars()
-                            .filter(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C'))
-                            .collect();
-                        match base64::engine::general_purpose::STANDARD.decode(&compact) {
-                            Ok(bytes) => {
-                                let latin1: String = bytes.into_iter().map(char::from).collect();
-                                json!({ "ok": true, "value": latin1 }).to_string()
-                            }
-                            Err(e) => json!({
-                                "ok": false,
-                                "error": format!("InvalidCharacterError: invalid base64: {e}")
-                            })
-                            .to_string(),
-                        }
-                    })
-                    .map_err(|e| format!("bind __atobLatin1: {e}"))?,
-                )
-                .map_err(|e| format!("set __atobLatin1: {e}"))?;
-
-            globals
-                .set(
-                    "__utf8Encode",
-                    Function::new(ctx.clone(), |s: String| -> Vec<u8> { s.into_bytes() })
-                        .map_err(|e| format!("bind __utf8Encode: {e}"))?,
-                )
-                .map_err(|e| format!("set __utf8Encode: {e}"))?;
-
-            globals
-                .set(
-                    "__utf8Decode",
-                    Function::new(ctx.clone(), |bytes: Vec<u8>| -> String {
-                        String::from_utf8_lossy(&bytes).into_owned()
-                    })
-                    .map_err(|e| format!("bind __utf8Decode: {e}"))?,
-                )
-                .map_err(|e| format!("set __utf8Decode: {e}"))?;
-
-            globals
-                .set(
-                    "__parseUrl",
-                    Function::new(ctx.clone(), |input: String, base: String| -> String {
-                        let parsed = if base.is_empty() {
-                            url::Url::parse(&input)
-                        } else {
-                            url::Url::parse(&base).and_then(|b| b.join(&input))
-                        };
-                        match parsed {
-                            Ok(u) => {
-                                let protocol = format!("{}:", u.scheme());
-                                let hostname = u.host_str().unwrap_or("").to_string();
-                                let port = u.port().map_or_else(String::new, |p| p.to_string());
-                                let host = if port.is_empty() {
-                                    hostname.clone()
-                                } else {
-                                    format!("{hostname}:{port}")
-                                };
-                                let origin = u.origin().ascii_serialization();
-                                let search = u
-                                    .query()
-                                    .map_or_else(String::new, |q| format!("?{q}"));
-                                let hash = u
-                                    .fragment()
-                                    .map_or_else(String::new, |f| format!("#{f}"));
-                                let params: Vec<(String, String)> = u
-                                    .query_pairs()
-                                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                                    .collect();
-                                json!({
-                                    "ok": true,
-                                    "href": u.as_str(),
-                                    "origin": origin,
-                                    "protocol": protocol,
-                                    "username": u.username(),
-                                    "password": u.password().unwrap_or(""),
-                                    "host": host,
-                                    "hostname": hostname,
-                                    "port": port,
-                                    "pathname": u.path(),
-                                    "search": search,
-                                    "hash": hash,
-                                    "params": params,
-                                })
-                                .to_string()
-                            }
-                            Err(e) => {
-                                json!({ "ok": false, "error": format!("Invalid URL: {e}") })
-                                    .to_string()
-                            }
-                        }
-                    })
-                    .map_err(|e| format!("bind __parseUrl: {e}"))?,
-                )
-                .map_err(|e| format!("set __parseUrl: {e}"))?;
-
-            // async __callTool(name, args_json) -> json `{ ok, value | error }`
-            let s_call = Arc::clone(shared);
-            globals
-                .set(
-                    "__callTool",
-                    Function::new(
-                        ctx.clone(),
-                        Async(move |name: String, args_json: String| {
-                            let s = Arc::clone(&s_call);
-                            async move {
-                                if s.cancelled_flag.load(Ordering::Relaxed)
-                                    || s.child_cancel.is_cancelled()
-                                {
-                                    return json!({
-                                        "ok": false,
-                                        "error": "CodeMode execution cancelled or timed out"
-                                    })
-                                    .to_string();
-                                }
-                                if is_forbidden_inner_tool(&name) {
-                                    return json!({
-                                        "ok": false,
-                                        "error": format!("cannot invoke `{name}` recursively inside CodeMode")
-                                    })
-                                    .to_string();
-                                }
-                                let Some(canon) = s.resolve_tool_name(&name) else {
-                                    let suggestions = s.suggest_tool_names(&name, 4);
-                                    let hint = if suggestions.is_empty() {
-                                        "call listTools() or searchTools(query) to inspect available tools".to_string()
-                                    } else {
-                                        format!(
-                                            "did you mean: {}? (or call listTools() / searchTools(query))",
-                                            suggestions.join(", ")
-                                        )
-                                    };
-                                    return json!({
-                                        "ok": false,
-                                        "error": format!("unknown tool `{name}`; {hint}"),
-                                        "suggestions": suggestions,
-                                    })
-                                    .to_string();
-                                };
-                                let seq = s.tool_calls.fetch_add(1, Ordering::SeqCst) + 1;
-                                if seq > s.config.max_tool_calls {
-                                    s.tool_calls.fetch_sub(1, Ordering::SeqCst);
-                                    return json!({
-                                        "ok": false,
-                                        "error": format!(
-                                            "CodeMode exceeded max_tool_calls limit ({})",
-                                            s.config.max_tool_calls
-                                        )
-                                    })
-                                    .to_string();
-                                }
-                                let args: Value = match serde_json::from_str(&args_json) {
-                                    Ok(v) => v,
-                                    Err(e) => {
+                // async __callTool(name, args_json) -> json `{ ok, value | error }`
+                let slot = Arc::clone(&active);
+                globals
+                    .set(
+                        "__callTool",
+                        Function::new(
+                            ctx.clone(),
+                            Async(move |name: String, args_json: String| {
+                                let maybe_s = current_shared(&slot);
+                                async move {
+                                    let Some(s) = maybe_s else {
                                         return json!({
                                             "ok": false,
-                                            "error": format!("invalid JSON arguments for `{canon}`: {e}")
+                                            "error": "CodeMode session inactive"
+                                        })
+                                        .to_string();
+                                    };
+                                    if s.cancelled_flag.load(Ordering::Relaxed)
+                                        || s.child_cancel.is_cancelled()
+                                    {
+                                        return json!({
+                                            "ok": false,
+                                            "error": "CodeMode execution cancelled or timed out"
                                         })
                                         .to_string();
                                     }
-                                };
-                                {
-                                    let mut names = s
-                                        .tool_names_called
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    names.push(canon.clone());
-                                }
-                                let inner_call_id =
-                                    format!("{}:cm:{seq}", s.parent_call_id);
-                                let host = Arc::clone(&s.host);
-                                let cancel = s.child_cancel.clone();
-                                let sem = Arc::clone(&s.concurrency);
-                                let target_name = canon.clone();
-                                // Dispatch on the outer multi-threaded Tokio runtime with bounded
-                                // concurrency so `Promise.all([...])` runs tools in parallel
-                                // without flooding the host or permission broker.
-                                let jh = s.outer.spawn(async move {
-                                    let _permit = tokio::select! {
-                                        biased;
-                                        () = cancel.cancelled() => {
-                                            return Err(carnot_core::CarnotError::Cancelled);
-                                        }
-                                        p = sem.acquire_owned() => match p {
-                                            Ok(p) => p,
-                                            Err(_) => return Err(carnot_core::CarnotError::Cancelled),
+                                    if is_forbidden_inner_tool(&name) {
+                                        return json!({
+                                            "ok": false,
+                                            "error": format!("cannot invoke `{name}` recursively inside CodeMode")
+                                        })
+                                        .to_string();
+                                    }
+                                    let Some(canon) = s.resolve_tool_name(&name) else {
+                                        let suggestions = s.suggest_tool_names(&name, 4);
+                                        let hint = if suggestions.is_empty() {
+                                            "call listTools() or searchTools(query) to inspect available tools".to_string()
+                                        } else {
+                                            format!(
+                                                "did you mean: {}? (or call listTools() / searchTools(query))",
+                                                suggestions.join(", ")
+                                            )
+                                        };
+                                        return json!({
+                                            "ok": false,
+                                            "error": format!("unknown tool `{name}`; {hint}"),
+                                            "suggestions": suggestions,
+                                        })
+                                        .to_string();
+                                    };
+                                    let seq = s.tool_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                                    if seq > s.config.max_tool_calls {
+                                        s.tool_calls.fetch_sub(1, Ordering::SeqCst);
+                                        return json!({
+                                            "ok": false,
+                                            "error": format!(
+                                                "CodeMode exceeded max_tool_calls limit ({})",
+                                                s.config.max_tool_calls
+                                            )
+                                        })
+                                        .to_string();
+                                    }
+                                    let args: Value = match serde_json::from_str(&args_json) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            return json!({
+                                                "ok": false,
+                                                "error": format!("invalid JSON arguments for `{canon}`: {e}")
+                                            })
+                                            .to_string();
                                         }
                                     };
-                                    host.call_tool(inner_call_id, target_name, args, cancel)
-                                        .await
-                                });
-                                match jh.await {
-                                    Ok(Ok(out)) => encode_tool_output_for_js(&canon, &out),
-                                    Ok(Err(e)) => json!({
-                                        "ok": false,
-                                        "error": e.to_string()
-                                    })
-                                    .to_string(),
-                                    Err(e) => json!({
-                                        "ok": false,
-                                        "error": format!("inner tool task panicked: {e}")
-                                    })
-                                    .to_string(),
+                                    {
+                                        let mut names = s
+                                            .tool_names_called
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        names.push(canon.clone());
+                                    }
+                                    let inner_call_id =
+                                        format!("{}:cm:{seq}", s.parent_call_id);
+                                    let host = Arc::clone(&s.host);
+                                    let cancel = s.child_cancel.clone();
+                                    let sem = Arc::clone(&s.concurrency);
+                                    let target_name = canon.clone();
+                                    let jh = s.outer.spawn(async move {
+                                        let _permit = tokio::select! {
+                                            biased;
+                                            () = cancel.cancelled() => {
+                                                return Err(carnot_core::CarnotError::Cancelled);
+                                            }
+                                            p = sem.acquire_owned() => match p {
+                                                Ok(p) => p,
+                                                Err(_) => return Err(carnot_core::CarnotError::Cancelled),
+                                            }
+                                        };
+                                        host.call_tool(inner_call_id, target_name, args, cancel)
+                                            .await
+                                    });
+                                    match jh.await {
+                                        Ok(Ok(out)) => encode_tool_output_for_js(&canon, &out),
+                                        Ok(Err(e)) => json!({
+                                            "ok": false,
+                                            "error": e.to_string()
+                                        })
+                                        .to_string(),
+                                        Err(e) => json!({
+                                            "ok": false,
+                                            "error": format!("inner tool task panicked: {e}")
+                                        })
+                                        .to_string(),
+                                    }
                                 }
-                            }
-                        }),
+                            }),
+                        )
+                        .map_err(|e| format!("bind __callTool: {e}"))?,
                     )
-                    .map_err(|e| format!("bind __callTool: {e}"))?,
-                )
-                .map_err(|e| format!("set __callTool: {e}"))?;
+                    .map_err(|e| format!("set __callTool: {e}"))?;
 
-            // Install JS prelude
-            ctx.eval::<(), _>(PRELUDE.as_bytes())
-                .catch(&ctx)
-                .map_err(|e| format!("CodeMode prelude error: {}", format_caught_error(e)))?;
+                // Install JS prelude ONCE for the lifetime of this persistent QuickJS context.
+                ctx.eval::<(), _>(PRELUDE.as_bytes())
+                    .catch(&ctx)
+                    .map_err(|e| format!("CodeMode prelude error: {}", format_caught_error(e)))?;
+                Ok(())
+            })
+            .await;
 
-            // Execute user async snippet
-            let body = strip_outer_code_fence(code);
-            let wrapped = format!(
-                "(async () => {{\n{body}\n}})().then(\n\
-                 (v) => {{ if (v !== undefined) __setReturn(globalThis.__carnotFmt(v)); }},\n\
-                 (e) => {{ if (e && e.message === \"{EXIT_SENTINEL}\") return; throw e; }}\n\
-                 )"
-            );
-            let promise: Promise<'_> = ctx
-                .eval(wrapped.as_bytes())
-                .catch(&ctx)
-                .map_err(format_caught_error)?;
-
-            promise
-                .into_future::<()>()
-                .await
-                .catch(&ctx)
-                .map_err(format_caught_error)?;
-
-            Ok(())
-            }) => res,
-        };
-
-        if !shared.child_cancel.is_cancelled() && !shared.exited.load(Ordering::Relaxed) {
-            let _ = tokio::time::timeout(Duration::from_millis(50), js_rt.idle()).await;
+        if let Err(e) = init_res {
+            let _ = ready_tx.send(Err(e));
+            return;
         }
-        if shared.exited.load(Ordering::Relaxed) {
-            Ok(())
-        } else {
-            eval_res
+        if ready_tx.send(Ok(())).is_err() {
+            return;
         }
-    })
+
+        while let Some(job) = rx.recv().await {
+            let WorkerJob {
+                code,
+                shared,
+                deadline,
+                reply,
+            } = job;
+            *active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&shared));
+            let active_guard = ActiveCallGuard(&active);
+
+            let cancel_flag = Arc::clone(&shared.cancelled_flag);
+            let timed_out_flag = Arc::clone(&shared.timed_out);
+            let exited_flag = Arc::clone(&shared.exited);
+            js_rt
+                .set_interrupt_handler(Some(Box::new(move || {
+                    if exited_flag.load(Ordering::Relaxed) || cancel_flag.load(Ordering::Relaxed) {
+                        return true;
+                    }
+                    if Instant::now() >= deadline {
+                        timed_out_flag.store(true, Ordering::Relaxed);
+                        return true;
+                    }
+                    false
+                })))
+                .await;
+
+            let eval_res: std::result::Result<(), String> = tokio::select! {
+                biased;
+                () = shared.child_cancel.cancelled() => {
+                    Err(if shared.timed_out.load(Ordering::Relaxed) {
+                        format!("CodeMode timed out after {}ms", shared.timeout.as_millis())
+                    } else {
+                        "CodeMode cancelled".to_string()
+                    })
+                }
+                res = js_ctx.async_with(async |ctx| {
+                    let body = strip_outer_code_fence(&code);
+                    let wrapped = format!(
+                        "(async () => {{\n{body}\n}})().then(\n\
+                         (v) => {{ if (v !== undefined) __setReturn(globalThis.__carnotFmt(v)); }},\n\
+                         (e) => {{ if (e && e.message === \"{EXIT_SENTINEL}\") return; throw e; }}\n\
+                         )"
+                    );
+                    let promise: Promise<'_> = ctx
+                        .eval(wrapped.as_bytes())
+                        .catch(&ctx)
+                        .map_err(format_caught_error)?;
+
+                    promise
+                        .into_future::<()>()
+                        .await
+                        .catch(&ctx)
+                        .map_err(format_caught_error)?;
+
+                    Ok(())
+                }) => res,
+            };
+
+            // Disarm interrupt handler before probing/snapshotting globals or idling.
+            js_rt.set_interrupt_handler(None).await;
+
+            let exited = shared.exited.load(Ordering::Relaxed);
+            if !shared.child_cancel.is_cancelled() && !exited {
+                let _ = tokio::time::timeout(Duration::from_millis(50), js_rt.idle()).await;
+            }
+
+            let final_res = if exited { Ok(()) } else { eval_res };
+            let mut poisoned = shared.child_cancel.is_cancelled()
+                || shared.timed_out.load(Ordering::Relaxed)
+                || final_res.as_ref().is_err_and(|msg| {
+                    let low = msg.to_ascii_lowercase();
+                    low.contains("out of memory")
+                        || low.contains("stack overflow")
+                        || low.contains("interrupted")
+                });
+
+            let user_globals = if poisoned {
+                Vec::new()
+            } else {
+                // Probe runtime health and snapshot persistent user-defined `globalThis` keys.
+                let snapshot_res = js_ctx
+                    .async_with(async |ctx| {
+                        let raw: String = ctx
+                            .eval("globalThis.__carnotUserGlobals()")
+                            .catch(&ctx)
+                            .map_err(format_caught_error)?;
+                        serde_json::from_str::<Vec<String>>(&raw)
+                            .map_err(|e| format!("invalid user globals json: {e}"))
+                    })
+                    .await;
+                if let Ok(mut vars) = snapshot_res {
+                    vars.truncate(MAX_USER_GLOBAL_ENTRIES);
+                    vars
+                } else {
+                    poisoned = true;
+                    Vec::new()
+                }
+            };
+
+            drop(active_guard);
+            let _ = reply.send(WorkerOutcome {
+                result: final_res,
+                user_globals,
+                poisoned,
+            });
+            if poisoned {
+                break;
+            }
+        }
+    });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit inputs for persistent CodeMode execution"
+)]
 pub(crate) async fn execute_script(
+    worker_slot: &mut Option<PersistentWorker>,
     code: String,
     parent_call_id: String,
     host: Arc<dyn CodeModeHost>,
@@ -1331,8 +1536,31 @@ pub(crate) async fn execute_script(
         return_value: Mutex::new(None),
         tool_calls: AtomicUsize::new(0),
         tool_names_called: Mutex::new(Vec::new()),
-        config,
+        config: config.clone(),
     });
+
+    // Lazily start (or respawn after a prior reset/poison) the persistent QuickJS worker.
+    if worker_slot.is_none() {
+        match PersistentWorker::spawn(&config).await {
+            Ok(w) => *worker_slot = Some(w),
+            Err(err) => {
+                return RunOutput {
+                    ok: false,
+                    return_value: None,
+                    text_items: Vec::new(),
+                    console_lines: Vec::new(),
+                    logs_truncated: false,
+                    tool_calls: 0,
+                    tool_names_called: Vec::new(),
+                    error: Some(err),
+                    duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    next_store: None,
+                    user_globals: Vec::new(),
+                    runtime_reset: true,
+                };
+            }
+        }
+    }
 
     // Watchdog cancels QuickJS interrupt handler + worker select! + in-flight inner tool calls.
     let wd_done = CancellationToken::new();
@@ -1357,32 +1585,73 @@ pub(crate) async fn execute_script(
     });
 
     let (tx, mut rx) = tokio::sync::oneshot::channel();
-    let worker_shared = Arc::clone(&shared);
-    let spawn_res = std::thread::Builder::new()
-        .name("carnot-codemode".into())
-        .spawn(move || {
-            let res = run_on_worker_thread(&code, &worker_shared, deadline);
-            let _ = tx.send(res);
-        });
+    let sent_ok = worker_slot.as_ref().is_some_and(|w| {
+        w.tx.send(WorkerJob {
+            code: code.clone(),
+            shared: Arc::clone(&shared),
+            deadline,
+            reply: tx,
+        })
+        .is_ok()
+    });
+    // If the cached worker channel was closed (e.g. previous worker died), respawn once cleanly.
+    let sent_ok = if sent_ok {
+        true
+    } else {
+        *worker_slot = None;
+        match PersistentWorker::spawn(&config).await {
+            Ok(w) => {
+                let (retry_tx, retry_rx) = tokio::sync::oneshot::channel();
+                rx = retry_rx;
+                let ok =
+                    w.tx.send(WorkerJob {
+                        code,
+                        shared: Arc::clone(&shared),
+                        deadline,
+                        reply: retry_tx,
+                    })
+                    .is_ok();
+                *worker_slot = Some(w);
+                ok
+            }
+            Err(_) => false,
+        }
+    };
 
-    let run_result = match spawn_res {
-        Ok(_handle) => tokio::select! {
-            res = &mut rx => res.unwrap_or_else(|_| {
-                Err("CodeMode worker thread terminated unexpectedly".into())
+    let outcome = if sent_ok {
+        tokio::select! {
+            res = &mut rx => res.unwrap_or_else(|_| WorkerOutcome {
+                result: Err("CodeMode worker thread terminated unexpectedly".into()),
+                user_globals: Vec::new(),
+                poisoned: true,
             }),
             () = child_cancel.cancelled() => {
-                // Give the worker thread a short grace window to drop QuickJS cleanly after wakeup.
-                if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_millis(250), rx).await {
-                    res
-                } else if timed_out.load(Ordering::Relaxed) {
-                    Err(format!("CodeMode timed out after {}ms", timeout.as_millis()))
+                if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_millis(250), rx).await {
+                    out
                 } else {
-                    Err("CodeMode cancelled".into())
+                    WorkerOutcome {
+                        result: Err(if timed_out.load(Ordering::Relaxed) {
+                            format!("CodeMode timed out after {}ms", timeout.as_millis())
+                        } else {
+                            "CodeMode cancelled".into()
+                        }),
+                        user_globals: Vec::new(),
+                        poisoned: true,
+                    }
                 }
             }
-        },
-        Err(e) => Err(format!("failed to spawn CodeMode worker thread: {e}")),
+        }
+    } else {
+        WorkerOutcome {
+            result: Err("failed to dispatch job to CodeMode worker".into()),
+            user_globals: Vec::new(),
+            poisoned: true,
+        }
     };
+
+    if outcome.poisoned {
+        *worker_slot = None;
+    }
 
     // Stop watchdog and cancel any unawaited in-flight inner tool calls.
     wd_done.cancel();
@@ -1420,7 +1689,7 @@ pub(crate) async fn execute_script(
         std::mem::take(&mut *g)
     };
 
-    match run_result {
+    match outcome.result {
         Ok(()) => {
             let next_store = shared
                 .store
@@ -1438,6 +1707,8 @@ pub(crate) async fn execute_script(
                 error: None,
                 duration_ms,
                 next_store: Some(next_store),
+                user_globals: outcome.user_globals,
+                runtime_reset: outcome.poisoned,
             }
         }
         Err(err) => {
@@ -1459,6 +1730,8 @@ pub(crate) async fn execute_script(
                 error: Some(error_msg),
                 duration_ms,
                 next_store: None,
+                user_globals: outcome.user_globals,
+                runtime_reset: outcome.poisoned,
             }
         }
     }

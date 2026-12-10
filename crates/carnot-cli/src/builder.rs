@@ -202,6 +202,17 @@ pub(crate) async fn build_agent_full(
             message: "this `carnot` binary was compiled without the optional `ext-codemode` (QuickJS) feature; rebuild with `--features ext-codemode` or `--features all-ext`".into(),
         });
     }
+    #[cfg(feature = "ext-repl")]
+    if cli.repl_enabled() {
+        b = b.repl_config(carnot::PythonReplConfig::default());
+    }
+    #[cfg(not(feature = "ext-repl"))]
+    if cli.repl && !cli.no_repl {
+        return Err(carnot::CarnotError::Extension {
+            extension: "repl".into(),
+            message: "this `carnot` binary was compiled without the optional `ext-repl` (PythonRepl) feature; rebuild with `--features ext-repl` or `--features all-ext`".into(),
+        });
+    }
     #[cfg(feature = "ext-goal")]
     {
         let mut gc = carnot::GoalConfig::default();

@@ -24,6 +24,7 @@ ext-claude-sub = ["dep:carnot-ext-claude-sub"]
 ext-memory = ["dep:carnot-ext-memory"]
 ext-codemode = ["dep:carnot-ext-codemode"]
 ext-goal = ["dep:carnot-ext-goal"]
+ext-repl = ["dep:carnot-ext-repl"]
 all-ext = [
     "ext-web",
     "ext-lsp",
@@ -34,6 +35,7 @@ all-ext = [
     "ext-memory",
     "ext-codemode",
     "ext-goal",
+    "ext-repl",
 ]
 
 [dependencies]
@@ -50,6 +52,7 @@ carnot-ext-goal = { workspace = true, optional = true }
 carnot-ext-hooks = { workspace = true, optional = true }
 carnot-ext-lsp = { workspace = true, optional = true }
 carnot-ext-memory = { workspace = true, optional = true }
+carnot-ext-repl = { workspace = true, optional = true }
 carnot-ext-subagent = { workspace = true, optional = true }
 carnot-ext-web = { workspace = true, optional = true }
 carnot-mcp.workspace = true

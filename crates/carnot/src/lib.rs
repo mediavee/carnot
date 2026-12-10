@@ -91,6 +91,8 @@ pub use carnot_ext_hooks::{
 pub use carnot_ext_lsp::{LspDiagnosticsModule, LspLang};
 #[cfg(feature = "ext-memory")]
 pub use carnot_ext_memory::{MemoryConfig, MemoryEntry, MemoryKind, MemoryModule, MemoryScope};
+#[cfg(feature = "ext-repl")]
+pub use carnot_ext_repl::{PythonReplConfig, PythonReplModule, PythonReplTool};
 #[cfg(feature = "ext-subagent")]
 pub use carnot_ext_subagent::SubagentModule;
 #[cfg(feature = "ext-web")]
@@ -167,6 +169,8 @@ pub struct CarnotBuilder {
     memory_config: Option<MemoryConfig>,
     #[cfg(feature = "ext-codemode")]
     codemode_config: Option<CodeModeConfig>,
+    #[cfg(feature = "ext-repl")]
+    repl_config: Option<PythonReplConfig>,
     #[cfg(feature = "ext-goal")]
     goal_config: Option<GoalConfig>,
     #[cfg(feature = "ext-goal")]
@@ -209,6 +213,8 @@ impl CarnotBuilder {
             memory_config: None,
             #[cfg(feature = "ext-codemode")]
             codemode_config: None,
+            #[cfg(feature = "ext-repl")]
+            repl_config: None,
             #[cfg(feature = "ext-goal")]
             goal_config: None,
             #[cfg(feature = "ext-goal")]
@@ -439,6 +445,20 @@ impl CarnotBuilder {
     #[cfg(feature = "ext-codemode")]
     pub fn codemode_config(mut self, cfg: CodeModeConfig) -> Self {
         self.codemode_config = Some(cfg);
+        self
+    }
+
+    /// Enables or disables the opt-in OS-sandboxed persistent `PythonRepl` extension with default limits.
+    #[cfg(feature = "ext-repl")]
+    pub fn repl(mut self, enabled: bool) -> Self {
+        self.repl_config = enabled.then(PythonReplConfig::default);
+        self
+    }
+
+    /// Configures the opt-in OS-sandboxed persistent `PythonRepl` extension (`PythonReplModule`).
+    #[cfg(feature = "ext-repl")]
+    pub fn repl_config(mut self, cfg: PythonReplConfig) -> Self {
+        self.repl_config = Some(cfg);
         self
     }
 
@@ -952,7 +972,7 @@ impl CarnotBuilder {
             inherited_for_child.extend(
                 self.extra_modules
                     .iter()
-                    .filter(|m| !matches!(m.name(), "codemode" | "goal"))
+                    .filter(|m| !matches!(m.name(), "codemode" | "goal" | "repl"))
                     .cloned(),
             );
             if let Some(ref pm) = policy_mod {
@@ -984,6 +1004,35 @@ impl CarnotBuilder {
                 modules.push(Arc::clone(&cm) as Arc<dyn Module>);
                 cm
             });
+        #[cfg(feature = "ext-repl")]
+        if let Some(mut repl_cfg) = self.repl_config.clone() {
+            for (k, v) in &self.config.extra_env {
+                repl_cfg
+                    .extra_env
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
+            }
+            let repl_sandbox = carnot_sandbox::SandboxPolicy::for_workspace(
+                self.config.workspace_root.clone(),
+                sw.sandbox,
+                sw.sandbox_network,
+            )
+            .with_extra_writable_roots(self.config.extra_writable_roots.clone())
+            .with_scrubbed_env_vars(self.config.scrubbed_env_vars.clone())
+            .with_deny_workspace_paths(self.config.deny_workspace_paths.clone())
+            .with_egress_proxy(self.config.egress_proxy.clone());
+            let rm = Arc::new(PythonReplModule::new(
+                self.config.workspace_root.clone(),
+                repl_sandbox,
+                Arc::clone(cas),
+                sw.cas_handles,
+                self.config.cas_spill_threshold_bytes,
+                self.config.cas_preview_max_bytes,
+                self.config.redact_cas_secrets,
+                repl_cfg,
+            ));
+            modules.push(rm as Arc<dyn Module>);
+        }
         #[cfg(feature = "ext-goal")]
         let goal_mod: Option<Arc<GoalModule>> = {
             let mut gm_opt = if let Some(handle) = self.goal_handle.take() {

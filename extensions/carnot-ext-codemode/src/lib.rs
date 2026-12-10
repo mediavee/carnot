@@ -135,6 +135,8 @@ pub struct CodeModeTool {
     redact_secrets: bool,
     config: CodeModeConfig,
     session_store: Arc<Mutex<BTreeMap<String, Value>>>,
+    user_globals: Arc<Mutex<Vec<String>>>,
+    worker: tokio::sync::Mutex<Option<engine::PersistentWorker>>,
 }
 
 impl CodeModeTool {
@@ -153,7 +155,37 @@ impl CodeModeTool {
             redact_secrets,
             config,
             session_store: Arc::new(Mutex::new(BTreeMap::new())),
+            user_globals: Arc::new(Mutex::new(Vec::new())),
+            worker: tokio::sync::Mutex::new(None),
         }
+    }
+
+    /// Returns a compact summary of live `store()` keys and persistent `globalThis` bindings, or
+    /// `None` when no state has been defined yet.
+    pub fn state_summary(&self) -> Option<String> {
+        let store_keys: Vec<String> = self
+            .session_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        let globals: Vec<String> = self
+            .user_globals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if store_keys.is_empty() && globals.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if !store_keys.is_empty() {
+            parts.push(format!("store keys=[{}]", store_keys.join(", ")));
+        }
+        if !globals.is_empty() {
+            parts.push(format!("globalThis=[{}]", globals.join(", ")));
+        }
+        Some(format!("CodeMode (QuickJS): {}", parts.join("; ")))
     }
 
     fn format_output(&self, out: &engine::RunOutput) -> String {
@@ -240,7 +272,7 @@ impl Tool for CodeModeTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "CodeMode".into(),
-            description: "Run an async JS script in QuickJS with all session tools on `tools.<ExactToolName>(args)` plus built-ins (`Promise.all`, `text()`, `exit()`, `store`/`load`, `searchTools`, `describeTool`, `path`, `base64Encode`/`base64Decode`, `blake3`, `parseCsv`/`parseTsv`, `globMatch`, `readJson`, `readLines`). Prefer CodeMode for 4+ parallel/chained tool or MCP calls or filtering large payloads in JS before returning a compact result. For 1-3 simple Read/Edit/Grep/Bash calls, call those tools directly.".into(),
+            description: "Run an async JS script in a persistent QuickJS runtime with all session tools on `tools.<ExactToolName>(args)` plus built-ins (`Promise.all`, `text()`, `exit()`, `store`/`load`, `searchTools`, `describeTool`, `path`, `base64Encode`/`base64Decode`, `blake3`, `parseCsv`/`parseTsv`, `globMatch`, `readJson`, `readLines`). Values assigned to `globalThis.*` and `store()` persist across calls (`reset: true` clears the JS heap). Prefer CodeMode for 4+ parallel/chained tool or MCP calls or filtering large payloads in JS before returning a compact result. For 1-3 simple Read/Edit/Grep/Bash calls, call those tools directly.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -251,6 +283,10 @@ impl Tool for CodeModeTool {
                     "timeout_ms": {
                         "type": "integer",
                         "description": "Optional timeout in milliseconds (default 60000, max 300000)."
+                    },
+                    "reset": {
+                        "type": "boolean",
+                        "description": "Reset the persistent QuickJS heap before executing `code`."
                     }
                 },
                 "required": ["code"]
@@ -293,6 +329,7 @@ impl Tool for CodeModeTool {
                 .map_or(self.config.timeout_ms, |v| {
                     v.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
                 });
+            let reset = input.get("reset").and_then(Value::as_bool).unwrap_or(false);
 
             let initial_store = self
                 .session_store
@@ -300,7 +337,17 @@ impl Tool for CodeModeTool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
 
+            let mut worker_guard = self.worker.lock().await;
+            if reset {
+                *worker_guard = None;
+                self.user_globals
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+            }
+
             let run_out = engine::execute_script(
+                &mut worker_guard,
                 code.to_string(),
                 call_id,
                 Arc::clone(&self.host),
@@ -310,6 +357,7 @@ impl Tool for CodeModeTool {
                 cancel,
             )
             .await;
+            drop(worker_guard);
 
             // Commit store updates transactionally only on successful script completion.
             if run_out.ok
@@ -321,6 +369,17 @@ impl Tool for CodeModeTool {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 g.clone_from(next_store);
             }
+            {
+                let mut g = self
+                    .user_globals
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if run_out.runtime_reset {
+                    g.clear();
+                } else {
+                    g.clone_from(&run_out.user_globals);
+                }
+            }
 
             let rendered = self.format_output(&run_out);
             let details = json!({
@@ -328,6 +387,7 @@ impl Tool for CodeModeTool {
                 "tool_calls": run_out.tool_calls,
                 "tools_called": run_out.tool_names_called,
                 "duration_ms": run_out.duration_ms,
+                "runtime_reset": run_out.runtime_reset,
             });
             if run_out.ok {
                 Ok(ToolOutput::ok_text(rendered).with_details(details))
@@ -376,6 +436,11 @@ impl Module for CodeModeModule {
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         vec![Arc::clone(&self.tool) as Arc<dyn Tool>]
+    }
+
+    fn compaction_state_note(&self) -> carnot_ext::BoxFuture<'_, Result<Option<String>>> {
+        let note = self.tool.state_summary();
+        Box::pin(async move { Ok(note) })
     }
 }
 
@@ -933,6 +998,110 @@ mod tests {
         assert!(
             err.contains("did you mean") && err.contains("Read"),
             "expected fuzzy suggestion for `tools.read`, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persistent_runtime_keeps_globals_recovers_after_timeout_and_reports_compaction_state()
+    {
+        let (tool, dir) = make_tool_with_host(CodeModeConfig::default(), Arc::new(MockHost::new()));
+        assert!(
+            tool.state_summary().is_none(),
+            "unused CodeMode must emit no compaction state note"
+        );
+
+        // 1. Define persistent helper + data on globalThis and a session store key.
+        let out1 = tool
+            .execute(
+                json!({
+                    "code": "globalThis.scale = (x) => x * 3; globalThis.items = [1, 2, 3]; store('tag', 'v1'); return 'init';"
+                }),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("call 1");
+        assert!(!out1.is_error, "call 1 failed: {}", out1.text_only());
+        let summary = tool
+            .state_summary()
+            .expect("state summary must be populated");
+        assert!(
+            summary.contains("store keys=[tag]")
+                && summary.contains("scale: function")
+                && summary.contains("items: array(3)"),
+            "unexpected compaction state summary: {summary}"
+        );
+
+        // 2. Subsequent call reuses persistent globalThis helper & array without redefining them.
+        let out2 = tool
+            .execute(
+                json!({
+                    "code": "return { sum: globalThis.items.reduce((a, b) => a + globalThis.scale(b), 0), tag: load('tag') };"
+                }),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("call 2");
+        assert!(!out2.is_error, "call 2 failed: {}", out2.text_only());
+        assert!(
+            out2.text_only().contains("\"sum\":18") && out2.text_only().contains("\"tag\":\"v1\""),
+            "persistent globals must survive across calls: {}",
+            out2.text_only()
+        );
+
+        // 3. Timeout poisons and auto-resets the QuickJS worker while preserving `store()`.
+        let out3 = tool
+            .execute(
+                json!({
+                    "code": "while (true) {}",
+                    "timeout_ms": 120
+                }),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("call 3 timeout");
+        assert!(out3.is_error, "infinite loop must time out");
+        assert_eq!(out3.details["runtime_reset"], true);
+
+        // 4. Next call automatically spawns a fresh healthy worker; `store('tag')` survived.
+        let out4 = tool
+            .execute(
+                json!({
+                    "code": "return { hadOldGlobal: typeof globalThis.scale, tag: load('tag') };"
+                }),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("call 4 recovery");
+        assert!(!out4.is_error, "call 4 failed: {}", out4.text_only());
+        assert!(
+            out4.text_only().contains("\"hadOldGlobal\":\"undefined\"")
+                && out4.text_only().contains("\"tag\":\"v1\""),
+            "fresh worker after timeout must clear poisoned heap but keep store: {}",
+            out4.text_only()
+        );
+
+        // 5. Explicit `reset: true` clears persistent globals cleanly.
+        let _ = tool
+            .execute(
+                json!({ "code": "globalThis.ephemeral = 99;" }),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("seed ephemeral");
+        let out5 = tool
+            .execute(
+                json!({ "code": "return typeof globalThis.ephemeral;", "reset": true }),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("explicit reset");
+        assert!(!out5.is_error, "call 5 failed: {}", out5.text_only());
+        assert!(
+            out5.text_only().contains("undefined"),
+            "reset: true must clear previous globalThis bindings: {}",
+            out5.text_only()
         );
 
         let _ = std::fs::remove_dir_all(&dir);
