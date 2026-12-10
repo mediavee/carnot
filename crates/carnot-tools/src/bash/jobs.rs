@@ -6,9 +6,10 @@ use portable_pty::MasterPty;
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const MAX_JOB_BUFFER_BYTES: usize = 8 * 1024 * 1024;
@@ -26,12 +27,21 @@ pub(super) struct BoundedOutput {
     omitted_bytes: usize,
     /// Small rolling tail used solely for live progress previews (never drained by `take_delta`).
     live_tail: std::collections::VecDeque<u8>,
+    /// Once sealed at exit publication, late bytes from lingering blocking readers are ignored.
+    sealed: bool,
 }
 
 const LIVE_TAIL_CAP_BYTES: usize = 4096;
 
 impl BoundedOutput {
+    pub(super) fn seal(&mut self) {
+        self.sealed = true;
+    }
+
     fn push_bytes(&mut self, chunk: &[u8]) {
+        if self.sealed {
+            return;
+        }
         self.pending_bytes.extend(chunk);
         if self.pending_bytes.len() > MAX_JOB_BUFFER_BYTES {
             let excess = self.pending_bytes.len() - MAX_JOB_BUFFER_BYTES;
@@ -200,6 +210,7 @@ pub(super) struct BackgroundJob {
     pub(super) command: String,
     pub(super) exec_dir: PathBuf,
     pub(super) is_pty: bool,
+    pub(super) detached: bool,
     pub(super) redact_secrets: bool,
     pub(super) started: Instant,
     pub(super) output: Mutex<BoundedOutput>,
@@ -210,6 +221,22 @@ pub(super) struct BackgroundJob {
     pub(super) pty: Option<Mutex<Option<PtyHandle>>>,
     pub(super) exit_rx: watch::Receiver<Option<i32>>,
     pub(super) cancel: CancellationToken,
+    /// Set once the model explicitly collects or kills this job via `Bash{"job":"..."}`, or once
+    /// a post-turn wake-up has already delivered its completion notice.
+    pub(super) consumed: AtomicBool,
+}
+
+/// Snapshot of a yielded background `Bash` job that finished without being manually collected.
+#[derive(Debug, Clone)]
+pub struct CompletedBashJob {
+    pub job_id: String,
+    pub command: String,
+    pub exec_dir: PathBuf,
+    pub is_pty: bool,
+    pub exit_code: i32,
+    pub elapsed_s: f64,
+    pub delta_raw: String,
+    pub combined_raw: String,
 }
 
 impl std::fmt::Debug for BackgroundJob {
@@ -351,17 +378,130 @@ impl BackgroundJob {
                 .take();
         }
     }
+
+    pub(super) fn mark_consumed(&self) {
+        self.consumed.store(true, Ordering::Release);
+    }
+
+    /// Atomically claims sole delivery of this job's final result (`true` on first claim only).
+    pub(super) fn claim_consumed(&self) -> bool {
+        !self.consumed.swap(true, Ordering::AcqRel)
+    }
+
+    pub(super) fn is_consumed(&self) -> bool {
+        self.consumed.load(Ordering::Acquire)
+    }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct JobRegistry {
     jobs: Mutex<HashMap<String, Arc<BackgroundJob>>>,
     counter: Mutex<u64>,
+    notify: Arc<Notify>,
+}
+
+impl Default for JobRegistry {
+    fn default() -> Self {
+        Self {
+            jobs: Mutex::new(HashMap::new()),
+            counter: Mutex::new(0),
+            notify: Arc::new(Notify::new()),
+        }
+    }
 }
 
 impl JobRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Notification triggered whenever any background `Bash` job exits.
+    pub fn notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+
+    pub(super) fn notify_completion(&self) {
+        self.notify.notify_waiters();
+    }
+
+    /// True if at least one non-detached, non-consumed yielded job is still running.
+    pub fn has_pending_wake_jobs(&self) -> bool {
+        let map = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.values()
+            .any(|j| !j.detached && !j.is_consumed() && j.exit_rx.borrow().is_none())
+    }
+
+    /// True if at least one non-detached, non-consumed yielded job has already exited.
+    pub fn has_completed_unconsumed(&self) -> bool {
+        let map = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.values()
+            .any(|j| !j.detached && !j.is_consumed() && j.exit_rx.borrow().is_some())
+    }
+
+    /// Atomically claims and removes all completed, non-detached, unconsumed background jobs in
+    /// deterministic `job-N` order so each completion is delivered at most once.
+    pub fn take_completed_unconsumed(&self) -> Vec<CompletedBashJob> {
+        let claimed: Vec<(String, Arc<BackgroundJob>, i32)> = {
+            let mut map = self
+                .jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut ready: Vec<(String, i32)> = map
+                .iter()
+                .filter_map(|(id, j)| {
+                    if j.detached || j.is_consumed() {
+                        return None;
+                    }
+                    (*j.exit_rx.borrow()).map(|code| (id.clone(), code))
+                })
+                .collect();
+            ready.sort_by_key(|(id, _)| {
+                id.strip_prefix("job-")
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .unwrap_or(u64::MAX)
+            });
+            ready
+                .into_iter()
+                .filter_map(|(id, code)| {
+                    let job = map.remove(&id)?;
+                    if job.consumed.swap(true, Ordering::AcqRel) {
+                        return None;
+                    }
+                    Some((id, job, code))
+                })
+                .collect()
+        };
+
+        claimed
+            .into_iter()
+            .map(|(job_id, job, exit_code)| {
+                let (delta_raw, combined_raw) = {
+                    let mut out_guard = job
+                        .output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let delta = out_guard.take_delta();
+                    let combined = job.take_combined_raw(&delta);
+                    (delta, combined)
+                };
+                CompletedBashJob {
+                    job_id,
+                    command: job.command.clone(),
+                    exec_dir: job.exec_dir.clone(),
+                    is_pty: job.is_pty,
+                    exit_code,
+                    elapsed_s: job.started.elapsed().as_secs_f64(),
+                    delta_raw,
+                    combined_raw,
+                }
+            })
+            .collect()
     }
 
     pub(super) fn insert(&self, job: Arc<BackgroundJob>) -> String {

@@ -23,7 +23,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 
-[target.'cfg(target_vendor = "apple")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
 # Fallback roots for Linux images without a CA bundle; Apple and Windows use the system store.

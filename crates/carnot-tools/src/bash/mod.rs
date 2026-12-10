@@ -34,10 +34,17 @@ use tokio_util::sync::CancellationToken;
 
 mod diagnostics;
 mod jobs;
+mod orphan_journal;
 #[cfg(test)]
 mod tests;
 
-pub use jobs::JobRegistry;
+pub use jobs::{CompletedBashJob, JobRegistry};
+
+/// Reaps any orphaned `Bash` child process groups left behind by a `SIGKILL`-terminated Carnot
+/// parent (PID-recycling-safe: requires both dead parent AND matching child start-time id).
+pub fn reap_orphans() -> usize {
+    orphan_journal::reap_orphans()
+}
 
 #[cfg(unix)]
 use self::jobs::signal_process_group;
@@ -210,10 +217,49 @@ impl BashTool {
         })
     }
 
+    /// Formats a completed yielded background job for reactive post-turn delivery, preserving
+    /// CAS spilling, secret redaction, sandbox-denial notes, `[carnot:delta]`, and diagnostic context.
+    pub fn format_completed_job(&self, done: &CompletedBashJob) -> Result<String> {
+        let FormattedBashOutput {
+            text: mut shaped, ..
+        } = self.format_output(&done.command, &done.delta_raw, true)?;
+        if done.exit_code != 0
+            && let Some(note) = annotate_sandbox_denial(&done.delta_raw, &self.sandbox)
+        {
+            shaped.push_str(&note);
+        }
+        let (delta_line, context) = self.failure_followups(
+            &done.command,
+            &done.exec_dir,
+            done.exit_code,
+            &done.combined_raw,
+        );
+        let mut body = String::with_capacity(shaped.len() + 128);
+        for part in [
+            delta_line.as_deref(),
+            Some(shaped.as_str()),
+            context.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|p| !p.is_empty())
+        {
+            body.push_str(part);
+            body.push('\n');
+        }
+        let _ = write!(
+            body,
+            "[{} finished exit={} in {:.2}s: `{}`]",
+            done.job_id, done.exit_code, done.elapsed_s, done.command
+        );
+        Ok(body)
+    }
+
     fn spawn_pty_job(
         &self,
         command: &str,
         exec_dir: &std::path::Path,
+        detached: bool,
         hard_timeout_ms: u64,
         cancel: &CancellationToken,
         progress: Option<ToolProgressSink>,
@@ -280,10 +326,17 @@ impl BashTool {
 
         let job_cancel = cancel.child_token();
         let (exit_tx, exit_rx) = watch::channel::<Option<i32>>(None);
+        #[cfg(unix)]
+        let child_reaped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(unix)]
+        if let Some(pid) = child_pid {
+            orphan_journal::spawn_orphan_tracker(pid, Arc::clone(&child_reaped), exit_rx.clone());
+        }
         let job = Arc::new(BackgroundJob {
             command: command.to_string(),
             exec_dir: exec_dir.to_path_buf(),
             is_pty: true,
+            detached,
             redact_secrets: self.redact_cas_secrets,
             started: Instant::now(),
             output: Mutex::new(BoundedOutput::default()),
@@ -295,6 +348,7 @@ impl BashTool {
             }))),
             exit_rx: exit_rx.clone(),
             cancel: job_cancel.clone(),
+            consumed: std::sync::atomic::AtomicBool::new(false),
         });
 
         // Blocking PTY reader thread -> pushes chunks into ring buffer & live progress sink.
@@ -311,15 +365,20 @@ impl BashTool {
 
         // Blocking child wait thread.
         let (wait_tx, wait_rx) = tokio::sync::oneshot::channel::<i32>();
+        #[cfg(unix)]
+        let child_reaped_wait = Arc::clone(&child_reaped);
         tokio::task::spawn_blocking(move || {
             let code = match child.wait() {
                 Ok(status) => pty_exit_status_to_code(&status),
                 Err(_) => -1,
             };
+            #[cfg(unix)]
+            child_reaped_wait.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = wait_tx.send(code);
         });
 
         let job_bg = Arc::clone(&job);
+        let jobs_reg = Arc::clone(&self.jobs);
         tokio::spawn(async move {
             let exit = tokio::select! {
                 () = job_cancel.cancelled() => {
@@ -330,6 +389,8 @@ impl BashTool {
                         signal_process_group(pid, rustix::process::Signal::KILL);
                     }
                     let _ = killer.kill();
+                    #[cfg(unix)]
+                    child_reaped.store(true, std::sync::atomic::Ordering::SeqCst);
                     137
                 }
                 () = tokio::time::sleep(Duration::from_millis(hard_timeout_ms)) => {
@@ -340,6 +401,8 @@ impl BashTool {
                         signal_process_group(pid, rustix::process::Signal::KILL);
                     }
                     let _ = killer.kill();
+                    #[cfg(unix)]
+                    child_reaped.store(true, std::sync::atomic::Ordering::SeqCst);
                     124
                 }
                 res = wait_rx => {
@@ -357,7 +420,18 @@ impl BashTool {
             // Drop PTY master + writer immediately on exit so no stale fd/reader lingers.
             job_bg.close_pty();
             job_bg.flush_progress();
-            let _ = exit_tx.send(Some(exit));
+            // Seal output and publish final exit status under the same `output` lock so neither
+            // a lingering `spawn_blocking` PTY reader nor a concurrent manual poll can race with
+            // final exit collection.
+            {
+                let mut out_guard = job_bg
+                    .output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                out_guard.seal();
+                let _ = exit_tx.send(Some(exit));
+            }
+            jobs_reg.notify_completion();
         });
 
         Ok((job, exit_rx))
@@ -380,8 +454,9 @@ impl BashTool {
                 return Ok(ToolOutput::err_text(format!("Unknown job id: {job_id}")));
             };
             if input.get("kill").and_then(Value::as_bool).unwrap_or(false) {
-                job.cancel.cancel();
+                job.mark_consumed();
                 self.jobs.remove(job_id);
+                job.cancel.cancel();
                 return Ok(ToolOutput::ok_text(format!(
                     "Killed {job_id} ({})",
                     job.command
@@ -424,12 +499,36 @@ impl BashTool {
             }
             job.attach_progress(None);
 
-            let exit = *rx.borrow();
-            let delta = job
-                .output
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take_delta();
+            // Atomically observe exit status, claim final completion ownership (if finished), and
+            // drain buffered output under `job.output` lock so a concurrent exit + reactive wake-up
+            // can never race to emit a duplicate empty/partial completion.
+            let (exit, delta, combined_raw, already_collected) = {
+                let mut out_guard = job
+                    .output
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let exit = *rx.borrow();
+                if exit.is_some() {
+                    if job.claim_consumed() {
+                        let d = out_guard.take_delta();
+                        let combined = job.take_combined_raw(&d);
+                        (exit, d, combined, false)
+                    } else {
+                        (exit, String::new(), String::new(), true)
+                    }
+                } else {
+                    let d = out_guard.take_delta();
+                    job.append_yielded_raw(&d);
+                    (None, d, String::new(), false)
+                }
+            };
+            if already_collected {
+                self.jobs.remove(job_id);
+                return Ok(ToolOutput::ok_text(format!("[{job_id} already collected]")));
+            }
+            if exit.is_some() {
+                self.jobs.remove(job_id);
+            }
             let FormattedBashOutput {
                 text: mut shaped,
                 handle,
@@ -443,13 +542,8 @@ impl BashTool {
                 {
                     shaped.push_str(&note);
                 }
-                let combined_raw = job.take_combined_raw(&delta);
-                let followups =
-                    self.failure_followups(&job.command, &job.exec_dir, code, &combined_raw);
-                self.jobs.remove(job_id);
-                followups
+                self.failure_followups(&job.command, &job.exec_dir, code, &combined_raw)
             } else {
-                job.append_yielded_raw(&delta);
                 (None, None)
             };
             let status = match exit {
@@ -498,6 +592,10 @@ impl BashTool {
             return Ok(ToolOutput::err_text("Bash requires `command` or `job`"));
         };
         let use_pty = input.get("pty").and_then(Value::as_bool).unwrap_or(false);
+        let detached = input
+            .get("detached")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let initial_stdin = input.get("stdin").and_then(Value::as_str);
         if initial_stdin.is_some_and(|s| !s.is_empty()) && !use_pty {
             return Ok(ToolOutput::err_text(
@@ -553,8 +651,14 @@ impl BashTool {
         };
 
         let (job, exit_rx) = if use_pty {
-            let (pty_job, pty_exit_rx) =
-                self.spawn_pty_job(command, &exec_dir, hard_timeout_ms, &cancel, progress)?;
+            let (pty_job, pty_exit_rx) = self.spawn_pty_job(
+                command,
+                &exec_dir,
+                detached,
+                hard_timeout_ms,
+                &cancel,
+                progress,
+            )?;
             if let Some(input_text) = initial_stdin
                 && !input_text.is_empty()
                 && let Err(e) = pty_job
@@ -581,15 +685,28 @@ impl BashTool {
                     self.workspace_root.display()
                 ),
             })?;
+            #[cfg(unix)]
+            let child_pid = child.id();
 
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
             let job_cancel = cancel.child_token();
             let (exit_tx, exit_rx) = watch::channel::<Option<i32>>(None);
+            #[cfg(unix)]
+            let child_reaped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            #[cfg(unix)]
+            if let Some(pid) = child_pid {
+                orphan_journal::spawn_orphan_tracker(
+                    pid,
+                    Arc::clone(&child_reaped),
+                    exit_rx.clone(),
+                );
+            }
             let job = Arc::new(BackgroundJob {
                 command: command.to_string(),
                 exec_dir: exec_dir.clone(),
                 is_pty: false,
+                detached,
                 redact_secrets: self.redact_cas_secrets,
                 started: Instant::now(),
                 output: Mutex::new(BoundedOutput::default()),
@@ -598,10 +715,15 @@ impl BashTool {
                 pty: None,
                 exit_rx: exit_rx.clone(),
                 cancel: job_cancel.clone(),
+                consumed: std::sync::atomic::AtomicBool::new(false),
             });
 
-            // Background pump: live chunked readers + native process-group kill + 500ms pipe drain grace!
+            // Background pump: live chunked readers + native process-group kill + bounded pipe
+            // drain grace (500 ms normally, scaled below `yield_ms` so an already-exited shell
+            // with a backgrounded grandchild never falsely yields as "still running").
             let job_bg = Arc::clone(&job);
+            let jobs_reg = Arc::clone(&self.jobs);
+            let drain_grace_ms = 500u64.min((yield_ms / 4).max(25));
             tokio::spawn(async move {
                 let job_out = Arc::clone(&job_bg);
                 let out_task = tokio::spawn(async move {
@@ -642,15 +764,17 @@ impl BashTool {
                         res.map_or(-1, status_to_exit_code)
                     }
                 };
+                #[cfg(unix)]
+                child_reaped.store(true, std::sync::atomic::Ordering::SeqCst);
 
-                // Drain stdout/stderr up to 500 ms so backgrounded grandchildren never hang Bash.
+                // Drain stdout/stderr up to `drain_grace_ms` so backgrounded grandchildren never hang Bash.
                 let out_abort = out_task.abort_handle();
                 let err_abort = err_task.abort_handle();
                 let drain = async {
                     let _ = out_task.await;
                     let _ = err_task.await;
                 };
-                if tokio::time::timeout(Duration::from_millis(500), drain)
+                if tokio::time::timeout(Duration::from_millis(drain_grace_ms), drain)
                     .await
                     .is_err()
                 {
@@ -659,7 +783,15 @@ impl BashTool {
                 }
 
                 job_bg.flush_progress();
-                let _ = exit_tx.send(Some(exit));
+                {
+                    let mut out_guard = job_bg
+                        .output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    out_guard.seal();
+                    let _ = exit_tx.send(Some(exit));
+                }
+                jobs_reg.notify_completion();
             });
 
             (job, exit_rx)
@@ -743,11 +875,15 @@ impl BashTool {
             };
             let hint = if use_pty {
                 format!(
-                    "call Bash{{\"job\":\"{job_id}\"}} to collect, {{\"job\":\"{job_id}\",\"stdin\":\"...\"}} to send input, or {{\"job\":\"{job_id}\",\"kill\":true}} to stop"
+                    "auto-wakes when done if you stop calling tools; or call Bash{{\"job\":\"{job_id}\"}} to collect, {{\"job\":\"{job_id}\",\"stdin\":\"...\"}} to send input, or {{\"job\":\"{job_id}\",\"kill\":true}} to stop"
+                )
+            } else if detached {
+                format!(
+                    "detached background job; call Bash{{\"job\":\"{job_id}\"}} to inspect or {{\"job\":\"{job_id}\",\"kill\":true}} to stop"
                 )
             } else {
                 format!(
-                    "call Bash{{\"job\":\"{job_id}\"}} to collect or {{\"job\":\"{job_id}\",\"kill\":true}} to stop"
+                    "auto-wakes when done if you stop calling tools; or call Bash{{\"job\":\"{job_id}\"}} to collect or {{\"job\":\"{job_id}\",\"kill\":true}} to stop"
                 )
             };
             Ok(ToolOutput::ok_text(format!(

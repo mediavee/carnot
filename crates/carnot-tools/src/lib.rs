@@ -97,6 +97,7 @@ pub struct ToolRegistry {
     pub path_locks: Arc<tracker::PathLockPool>,
     pub seen_cas_hashes: Arc<Mutex<HashSet<String>>>,
     pub job_registry: Arc<bash::JobRegistry>,
+    bash_tool: Option<Arc<bash::BashTool>>,
     pub undo_stack: Arc<Mutex<Vec<UndoEntry>>>,
     cas: Option<Arc<CasStore>>,
     wrappers: Vec<Arc<dyn ToolWrapper>>,
@@ -124,25 +125,12 @@ impl ToolRegistry {
         .with_deny_workspace_paths(config.deny_workspace_paths.clone())
         .with_egress_proxy(config.egress_proxy.clone());
 
-        let mut reg = Self {
-            tools: HashMap::new(),
-            order: Vec::new(),
-            read_tracker: Arc::clone(&read_tracker),
-            path_locks: Arc::clone(&path_locks),
-            seen_cas_hashes: Arc::clone(&seen_cas_hashes),
-            job_registry: Arc::clone(&job_registry),
-            undo_stack: Arc::clone(&undo_stack),
-            cas: Some(Arc::clone(&cas)),
-            wrappers: Vec::new(),
-            specs_cache: OnceLock::new(),
-        };
-
-        reg.register(Arc::new(
+        let bash_tool = Arc::new(
             bash::BashTool::new(
                 config.workspace_root.clone(),
                 sandbox,
                 Arc::clone(&cas),
-                job_registry,
+                Arc::clone(&job_registry),
                 config.modules.cas_handles,
                 config.cas_spill_threshold_bytes,
                 config.cas_preview_max_bytes,
@@ -155,9 +143,25 @@ impl ToolRegistry {
                 config.extra_env.clone(),
             )
             .with_redact_cas_secrets(config.redact_cas_secrets)
-            .with_seen_cas_hashes(seen_cas_hashes)
+            .with_seen_cas_hashes(Arc::clone(&seen_cas_hashes))
             .with_read_tracker(Arc::clone(&read_tracker)),
-        ));
+        );
+
+        let mut reg = Self {
+            tools: HashMap::new(),
+            order: Vec::new(),
+            read_tracker: Arc::clone(&read_tracker),
+            path_locks: Arc::clone(&path_locks),
+            seen_cas_hashes: Arc::clone(&seen_cas_hashes),
+            job_registry,
+            bash_tool: Some(Arc::clone(&bash_tool)),
+            undo_stack: Arc::clone(&undo_stack),
+            cas: Some(Arc::clone(&cas)),
+            wrappers: Vec::new(),
+            specs_cache: OnceLock::new(),
+        };
+
+        reg.register(bash_tool);
 
         // Allow read-only access to configured `--skills-dir` and global `~/.carnot/skills`
         // without granting write access to Edit/Write/Bash sandbox.
@@ -303,10 +307,26 @@ impl ToolRegistry {
         if let Some(k) = key {
             self.tools.remove(&k);
             self.order.retain(|n| n != &k);
+            if k.eq_ignore_ascii_case("Bash") {
+                self.bash_tool = None;
+            }
             self.specs_cache.take();
             true
         } else {
             false
+        }
+    }
+
+    /// Formats a completed yielded `Bash` job through `BashTool`'s CAS, secret-redaction, delta,
+    /// and diagnostic-context pipeline.
+    pub fn format_completed_bash_job(&self, done: &bash::CompletedBashJob) -> Result<String> {
+        if let Some(ref bash) = self.bash_tool {
+            bash.format_completed_job(done)
+        } else {
+            Ok(format!(
+                "{}\n[{} finished exit={} in {:.2}s: `{}`]",
+                done.delta_raw, done.job_id, done.exit_code, done.elapsed_s, done.command
+            ))
         }
     }
 
@@ -413,13 +433,14 @@ fn build_canonical_tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "Bash".into(),
-            description: "Run sandboxed shell command (auto-yields long jobs; supports `pty` + `stdin`).".into(),
+            description: "Run sandboxed shell command (auto-yields long jobs and auto-wakes on completion unless `detached`; supports `pty` + `stdin`).".into(),
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "command": { "type": "string" },
                     "cwd": { "type": "string", "description": "Workspace subdir" },
+                    "detached": { "type": "boolean" },
                     "job": { "type": "string", "description": "Yielded job ID" },
                     "kill": { "type": "boolean" },
                     "pty": { "type": "boolean" },
