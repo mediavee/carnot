@@ -57,27 +57,44 @@ pub(crate) async fn send_provider_error(
     let _ = tx.send(event).await;
 }
 
-/// Prices `usage` and sends the final assistant message.
-pub(crate) async fn send_done(
-    tx: &mpsc::Sender<StreamEvent>,
+/// Prices `usage` and builds the final assistant `StreamEvent::Done`.
+pub(crate) fn build_done_event(
     content: Vec<ContentBlock>,
     mut usage: Usage,
     pricing: ModelPricing,
     stop_reason: StopReason,
     rate_limits: Vec<RateLimitWindow>,
-) {
+) -> StreamEvent {
     usage.compute_cost(pricing);
     let message = Message {
         role: Role::Assistant,
         content,
     };
+    StreamEvent::Done {
+        message,
+        usage,
+        stop_reason,
+        rate_limits,
+    }
+}
+
+/// Prices `usage` and sends the final assistant message.
+pub(crate) async fn send_done(
+    tx: &mpsc::Sender<StreamEvent>,
+    content: Vec<ContentBlock>,
+    usage: Usage,
+    pricing: ModelPricing,
+    stop_reason: StopReason,
+    rate_limits: Vec<RateLimitWindow>,
+) {
     let _ = tx
-        .send(StreamEvent::Done {
-            message,
+        .send(build_done_event(
+            content,
             usage,
+            pricing,
             stop_reason,
             rate_limits,
-        })
+        ))
         .await;
 }
 

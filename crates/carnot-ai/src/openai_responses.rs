@@ -11,8 +11,8 @@ use crate::catalog::ResolvedProviderSpec;
 use crate::compat::{can_replay_origin, openai_effort_label, parse_tool_args, session_cache_key};
 use crate::registry::ApiAdapter;
 use crate::sse::{
-    Flow, HTTP_HEADERS_TIMEOUT, SseSink, SseUnit, drive_sse, http_error, send_done, send_error,
-    send_provider_error,
+    Flow, HTTP_HEADERS_TIMEOUT, SseSink, SseUnit, build_done_event, drive_sse, http_error,
+    send_error, send_provider_error,
 };
 use crate::{BoxFuture, Provider, ProviderRequest, StreamEvent};
 use carnot_core::{
@@ -428,22 +428,46 @@ impl Provider for OpenAiResponsesProvider {
             tokio::spawn(async move {
                 let mut sink = ResponsesSink::default();
                 let sse_ok = drive_sse(resp, &cancel, &tx, SseUnit::Event, &mut sink).await;
-                let cancelled = cancel.is_cancelled();
-                let completed = sse_ok && sink.saw_completed && !cancelled;
-                if let Some((turn_id, maybe_val)) = pending_sticky {
-                    if completed {
-                        if let Some(val) = maybe_val {
-                            record_sticky_value(&sticky_map, turn_id, &val);
-                        }
-                    } else if let Ok(mut g) = sticky_map.lock() {
+                let clear_sticky = |pending: Option<(String, Option<String>)>| {
+                    if let Some((turn_id, _)) = pending
+                        && let Ok(mut g) = sticky_map.lock()
+                    {
                         g.remove(&turn_id);
                     }
+                };
+                if !sse_ok {
+                    clear_sticky(pending_sticky);
+                    return;
                 }
-                if sse_ok {
-                    if cancelled {
-                        send_error(&tx, "cancelled", false).await;
-                    } else {
-                        sink.finish(&tx, &origin, pricing).await;
+                let Some(done_ev) = sink.into_done_event(&origin, pricing) else {
+                    clear_sticky(pending_sticky);
+                    send_error(
+                        &tx,
+                        "responses stream terminated before response.completed",
+                        true,
+                    )
+                    .await;
+                    return;
+                };
+                // Wait for channel capacity while observing cancellation so a full channel
+                // cancelled under backpressure can never emit `Done` or commit `x-codex-turn-state`.
+                let permit = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => None,
+                    res = tx.reserve() => res.ok(),
+                };
+                match permit {
+                    Some(permit) if !cancel.is_cancelled() => {
+                        if let Some((turn_id, Some(val))) = pending_sticky {
+                            record_sticky_value(&sticky_map, turn_id, &val);
+                        }
+                        permit.send(done_ev);
+                    }
+                    _ => {
+                        clear_sticky(pending_sticky);
+                        if cancel.is_cancelled() {
+                            send_error(&tx, "cancelled", false).await;
+                        }
                     }
                 }
             });
@@ -527,16 +551,13 @@ impl ResponsesSink {
         }
     }
 
-    async fn finish(
+    fn into_done_event(
         mut self,
-        tx: &mpsc::Sender<StreamEvent>,
         origin: &ContentOrigin,
         pricing: carnot_core::ModelPricing,
-    ) {
+    ) -> Option<StreamEvent> {
         if !self.saw_completed {
-            let message = "responses stream terminated before response.completed";
-            send_error(tx, message, true).await;
-            return;
+            return None;
         }
 
         let mut blocks: Vec<ContentBlock> = Vec::new();
@@ -570,15 +591,13 @@ impl ResponsesSink {
                 origin: Some(origin.clone()),
             });
         }
-        send_done(
-            tx,
+        Some(build_done_event(
             blocks,
             self.usage,
             pricing,
             self.stop_reason,
             Vec::new(),
-        )
-        .await;
+        ))
     }
 }
 
@@ -1130,6 +1149,114 @@ mod tests {
         assert!(!saw_done, "cancelled SSE stream must never emit Done");
 
         // Follow-up request in the same turn must NOT echo the cancelled stream's sticky token.
+        let _ = collect_stream(
+            provider
+                .stream(req, CancellationToken::new())
+                .await
+                .expect("step 1"),
+        )
+        .await;
+        srv.await.expect("server");
+
+        let recorded = seen_sticky.lock().expect("lock").clone();
+        assert_eq!(recorded, vec![None, None]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_done_waits_on_full_channel_never_emits_done_or_commits_sticky() {
+        use crate::test_support::{collect_stream, stream_request};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen_sticky: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_sticky);
+
+        let srv = tokio::spawn(async move {
+            let mut full_sse = String::new();
+            for _ in 0..64 {
+                full_sse.push_str(
+                    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n",
+                );
+            }
+            full_sse.push_str(
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":64}}}\n\n",
+            );
+            let short_sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n";
+
+            for step in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.expect("read");
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let sticky = req_str.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("x-codex-turn-state")
+                        .then(|| v.trim().to_string())
+                });
+                seen_srv.lock().expect("lock").push(sticky);
+                let (sticky_out, body) = if step == 0 {
+                    (
+                        "x-codex-turn-state: backpressure-token\r\n",
+                        full_sse.as_str(),
+                    )
+                } else {
+                    ("", short_sse)
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{sticky_out}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let mut spec = make_responses_spec(&format!("http://{addr}/v1"));
+        spec.compat.sticky_response_header = Some("x-codex-turn-state".into());
+        let provider = OpenAiResponsesProvider::from_spec(spec);
+
+        let mut req = stream_request("gpt-6.2-sol", "prefix-bp");
+        req.session_id = "sess-bp".into();
+        req.sticky_turn_id = Some("turn-bp".into());
+
+        let cancel = CancellationToken::new();
+        let mut rx = provider
+            .stream(req.clone(), cancel.clone())
+            .await
+            .expect("stream headers");
+
+        // Let the producer fill all 64 slots and block waiting for capacity to send `Done`.
+        for _ in 0..50 {
+            if rx.len() == 64 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(rx.len(), 64, "producer should fill the 64-event channel");
+
+        // Cancel while `Done` is blocked on backpressure, then drain the channel.
+        cancel.cancel();
+        let mut saw_done = false;
+        let mut saw_cancelled_err = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::Done { .. } => saw_done = true,
+                StreamEvent::Error { message, .. } if message == "cancelled" => {
+                    saw_cancelled_err = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            !saw_done,
+            "cancelled backpressured stream must never emit Done"
+        );
+        assert!(
+            saw_cancelled_err,
+            "cancelled backpressured stream must end with cancelled error"
+        );
+
         let _ = collect_stream(
             provider
                 .stream(req, CancellationToken::new())
