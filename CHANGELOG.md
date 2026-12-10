@@ -2,7 +2,10 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-10
+
 ### Features
+- Include pure-Rust `ext-hooks`, `ext-claude-plugins`, and opt-in detached `ext-claude-sub` in default `carnot-cli` builds (`default-ext`) while keeping official `anthropic` pure API-key/gateway traffic, and eliminate remaining CI wall-clock test flakes (#40).
 - Add Wave-3 long-horizon & hybrid-REPL upgrades (#35, #36, #37):
   - Add frontier model catalog entries (`gpt-6.2-sol`, `gpt-6.2-astra`, `gemini-4-carbon`/`neon`/`hydrogen`, `claude-opus-5-5` 128K output), URL-gated gateway `x-session-affinity` headers with same-origin redirect policy, and Harbor Gemini/Anthropic/OpenAI runtime parity (#35).
   - Emit `<harness_notice kind="bash-running" untrusted="true">` progress check-ins instead of prematurely settling when `bash_wake_wait_ms` expires, reserve the final turn for `bash-done`, hold back unterminated lines and unclosed PEM blocks across running deltas, persist redacted live background jobs in the compaction footer, and harden truncated-line `Read`/`Edit` guards plus `--resume` validation (#36).
