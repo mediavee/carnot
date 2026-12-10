@@ -452,7 +452,7 @@ impl SessionStore {
         if truncated_tail && !readonly {
             let f = OpenOptions::new().write(true).open(path)?;
             f.set_len(valid_end as u64)?;
-            f.sync_data()?;
+            carnot_core::fast_fsync(&f)?;
         }
 
         let Some(SessionEntry::Header {
@@ -1145,7 +1145,7 @@ impl SessionStore {
             buf.push(b'\n');
             f.write_all(&buf)?;
             if sync {
-                f.sync_data()?;
+                carnot_core::fast_fsync(f)?;
             }
         }
         self.apply_in_memory(&entry);
