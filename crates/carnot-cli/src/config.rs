@@ -166,5 +166,10 @@ mod tests {
             Some(Path::new("local-memory"))
         );
         assert_eq!(cfg.extensions.codemode, None);
+
+        let empty: UserConfig = toml::from_str("").expect("empty config must parse with defaults");
+        assert!(
+            empty.model.is_none() && empty.provider.is_none() && empty.extensions.web.is_none()
+        );
     }
 }

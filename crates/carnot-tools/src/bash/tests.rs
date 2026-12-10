@@ -237,7 +237,7 @@ async fn pty_mode_provides_real_tty_and_accepts_interactive_stdin() {
 #[cfg(unix)]
 #[tokio::test]
 async fn timeout_kills_process_group_via_native_syscall() {
-    use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+    use rustix::process::{Pid, test_kill_process};
     let dir = std::env::temp_dir().join(format!("carnot-bash-kill-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     let mut cfg = carnot_core::CarnotConfig::new(dir.clone());
@@ -279,9 +279,14 @@ async fn timeout_kills_process_group_via_native_syscall() {
             pid
         }
     );
-    let state = test_kill_process(pid);
-    if state.is_ok() {
-        let _ = kill_process(pid, Signal::KILL);
+    // Poll briefly for ESRCH in case the descendant is briefly a zombie awaiting init reaping.
+    let mut state = test_kill_process(pid);
+    for _ in 0..75 {
+        if state == Err(rustix::io::Errno::SRCH) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state = test_kill_process(pid);
     }
     let out = out.expect("timeout run");
     assert!(out.is_error, "timeout must mark error");

@@ -387,14 +387,18 @@ mod tests {
     #[derive(Debug)]
     struct MockHost {
         specs: Vec<ToolSpec>,
-        fetches: tokio::sync::Barrier,
+        fetches: Option<tokio::sync::Barrier>,
         read_started: tokio::sync::Notify,
     }
 
     impl MockHost {
         fn new() -> Self {
+            Self::with_fetch_barrier(None)
+        }
+
+        fn with_fetch_barrier(fetches: Option<tokio::sync::Barrier>) -> Self {
             Self {
-                fetches: tokio::sync::Barrier::new(3),
+                fetches,
                 read_started: tokio::sync::Notify::new(),
                 specs: vec![
                     ToolSpec {
@@ -456,7 +460,9 @@ mod tests {
                         ))
                     }
                     "mcp__slow__fetch" => {
-                        self.fetches.wait().await;
+                        if let Some(ref barrier) = self.fetches {
+                            barrier.wait().await;
+                        }
                         let id = args.get("id").and_then(Value::as_i64).unwrap_or(0);
                         Ok(ToolOutput::ok_text(
                             json!({"id": id, "ok": true}).to_string(),
@@ -486,7 +492,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn parallel_promise_all_sanitized_mcp_names_and_discovery_work() {
-        let (tool, dir) = make_tool(CodeModeConfig::default());
+        let host = Arc::new(MockHost::with_fetch_barrier(Some(
+            tokio::sync::Barrier::new(3),
+        )));
+        let (tool, dir) = make_tool_with_host(CodeModeConfig::default(), host);
 
         let out = tool
             .execute(

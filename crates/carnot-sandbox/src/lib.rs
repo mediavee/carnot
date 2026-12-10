@@ -1332,7 +1332,8 @@ mod tests {
         };
         let out = cmd.output().await.expect("run");
         assert!(out.status.success(), "{out:?}");
-        let isolated = dir.join(".carnot/tmp/zdotdir");
+        let canon_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        let isolated = canon_dir.join(".carnot/tmp/zdotdir");
         let zdotdir = if use_sandbox {
             isolated.to_str().expect("UTF-8")
         } else {
