@@ -96,7 +96,8 @@ pub use carnot_ext_lsp::{LspDiagnosticsModule, LspLang};
 pub use carnot_ext_memory::{MemoryConfig, MemoryEntry, MemoryKind, MemoryModule, MemoryScope};
 #[cfg(feature = "ext-repl")]
 pub use carnot_ext_repl::{
-    PythonReplConfig, PythonReplModule, PythonReplTool, is_python_available_in,
+    PythonReplConfig, PythonReplModule, PythonReplTool, is_python_available_for_sandbox,
+    is_python_available_in,
 };
 #[cfg(feature = "ext-subagent")]
 pub use carnot_ext_subagent::SubagentModule;

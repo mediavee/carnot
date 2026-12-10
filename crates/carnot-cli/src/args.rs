@@ -521,7 +521,7 @@ pub(crate) fn compiled_extensions() -> Vec<&'static str> {
 }
 
 #[cfg(feature = "tui")]
-pub(crate) fn active_extension_badges(cli: &Cli) -> Vec<String> {
+pub(crate) fn active_extension_badges(cli: &Cli, cwd: &std::path::Path) -> Vec<String> {
     let mut out = Vec::new();
     #[cfg(feature = "ext-web")]
     if cli.web_enabled() {
@@ -544,9 +544,13 @@ pub(crate) fn active_extension_badges(cli: &Cli) -> Vec<String> {
         out.push("codemode".to_string());
     }
     #[cfg(feature = "ext-repl")]
-    if cli.repl_enabled() {
+    if cli.repl_enabled()
+        && carnot::is_python_available_in(cwd, &carnot::PythonReplConfig::default())
+    {
         out.push("repl".to_string());
     }
+    #[cfg(not(feature = "ext-repl"))]
+    let _ = cwd;
     #[cfg(feature = "ext-goal")]
     if cli.goal.is_some() || !cli.goal_cmds.is_empty() {
         out.push("goal".to_string());
@@ -831,5 +835,47 @@ impl Cli {
             }
         }
         "anthropic".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_warm_cache_and_repl_flags_override_user_config() {
+        let mut cfg = config::UserConfig {
+            keep_warm_cache: Some(false),
+            extensions: config::ExtensionsConfig {
+                repl: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. User config disables both when CLI omits flags.
+        let mut cli = Cli::try_parse_from(["carnot"]).expect("parse default");
+        cli.apply_user_config(&cfg).expect("apply config");
+        assert!(!cli.keep_warm_cache_enabled());
+        #[cfg(feature = "ext-repl")]
+        assert!(!cli.repl_enabled());
+
+        // 2. Explicit positive CLI flags override config `false`.
+        let mut cli_pos =
+            Cli::try_parse_from(["carnot", "--keep-warm-cache", "--repl"]).expect("parse pos");
+        cli_pos.apply_user_config(&cfg).expect("apply config");
+        assert!(cli_pos.keep_warm_cache_enabled());
+        #[cfg(feature = "ext-repl")]
+        assert!(cli_pos.repl_enabled());
+
+        // 3. Explicit negative CLI flags override default `true` and config `true`.
+        cfg.keep_warm_cache = Some(true);
+        cfg.extensions.repl = Some(true);
+        let mut cli_neg = Cli::try_parse_from(["carnot", "--no-keep-warm-cache", "--no-repl"])
+            .expect("parse neg");
+        cli_neg.apply_user_config(&cfg).expect("apply config");
+        assert!(!cli_neg.keep_warm_cache_enabled());
+        #[cfg(feature = "ext-repl")]
+        assert!(!cli_neg.repl_enabled());
     }
 }

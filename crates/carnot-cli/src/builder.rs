@@ -310,10 +310,19 @@ pub(crate) async fn build_agent_full(
     if cli.repl_enabled() {
         // Defer `PythonRepl` behind `ToolSearch` when enabled implicitly by default standalone
         // batteries (0 eager schema tokens); load eagerly when `--repl` is explicitly requested.
-        b = b.repl_config(carnot::PythonReplConfig {
+        let repl_cfg = carnot::PythonReplConfig {
             defer_loading: !cli.repl,
             ..Default::default()
-        });
+        };
+        if cli.repl
+            && override_provider.is_none()
+            && !carnot::is_python_available_in(&cwd, &repl_cfg)
+        {
+            eprintln!(
+                "warning: --repl requested, but no executable python3 was found; PythonRepl omitted"
+            );
+        }
+        b = b.repl_config(repl_cfg);
     }
     #[cfg(not(feature = "ext-repl"))]
     if cli.repl && !cli.no_repl {

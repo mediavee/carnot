@@ -1224,7 +1224,9 @@ fn cli_hybrid_python_repl_and_keep_warm_cache_flags() {
             .as_nanos()
     ));
     let fake_bin = dir.join("bin");
+    let empty_bin = dir.join("empty-bin");
     std::fs::create_dir_all(&fake_bin).expect("mkdir");
+    std::fs::create_dir_all(&empty_bin).expect("mkdir empty");
     let fake_py = fake_bin.join("python3");
     std::fs::write(&fake_py, "#!/bin/sh\n").expect("write fake py");
     #[cfg(unix)]
@@ -1236,7 +1238,9 @@ fn cli_hybrid_python_repl_and_keep_warm_cache_flags() {
 
     let inspect_tools = |extra_args: &[&str], path_env: &str| -> (Vec<String>, Vec<String>) {
         let mut cmd = carnot_bin();
-        cmd.env("PATH", path_env)
+        cmd.env("HOME", &dir)
+            .env_remove("CARNOT_CONFIG")
+            .env("PATH", path_env)
             .env("VIRTUAL_ENV", "")
             .args(["-C", dir.to_str().expect("utf8")])
             .args(extra_args)
@@ -1265,6 +1269,7 @@ fn cli_hybrid_python_repl_and_keep_warm_cache_flags() {
     };
 
     let with_py = fake_bin.to_string_lossy().into_owned();
+    let without_py = empty_bin.to_string_lossy().into_owned();
 
     // 1. Default standalone profile: PythonRepl is deferred when python3 is present, omitted when absent.
     let (eager_def, deferred_def) = inspect_tools(&["--keep-warm-cache"], &with_py);
@@ -1277,7 +1282,7 @@ fn cli_hybrid_python_repl_and_keep_warm_cache_flags() {
         "expected deferred PythonRepl when python3 is on PATH: {deferred_def:?}"
     );
 
-    let (eager_bare, deferred_bare) = inspect_tools(&["--no-keep-warm-cache"], "");
+    let (eager_bare, deferred_bare) = inspect_tools(&["--no-keep-warm-cache"], &without_py);
     assert!(
         !eager_bare.iter().any(|t| t == "PythonRepl")
             && !deferred_bare.iter().any(|t| t == "PythonRepl"),
@@ -1292,7 +1297,7 @@ fn cli_hybrid_python_repl_and_keep_warm_cache_flags() {
     );
 
     let (eager_repl_bare, deferred_repl_bare) =
-        inspect_tools(&["--profile", "minimal", "--repl"], "");
+        inspect_tools(&["--profile", "minimal", "--repl"], &without_py);
     assert!(
         !eager_repl_bare.iter().any(|t| t == "PythonRepl")
             && !deferred_repl_bare.iter().any(|t| t == "PythonRepl"),
