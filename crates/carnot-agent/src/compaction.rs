@@ -963,7 +963,10 @@ async fn collect_module_state_notes(
             } else {
                 std::borrow::Cow::Borrowed(trimmed)
             };
-            let clipped = clip_anchor_text(&safe, MAX_MODULE_STATE_NOTE_CHARS);
+            // Flatten newlines so a module note stays a single bullet line and can never spoof
+            // structured headers (such as `Files edited:`) inside `[carnot:verified-workspace-state]`.
+            let single_line = safe.replace(['\r', '\n'], " ");
+            let clipped = clip_anchor_text(&single_line, MAX_MODULE_STATE_NOTE_CHARS);
             notes.push(neutralize_harness_markers(&clipped));
         }
     }

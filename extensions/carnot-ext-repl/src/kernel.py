@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import sys
+import tempfile
 import time
 import traceback
 import types
@@ -11,16 +12,17 @@ import types
 
 def _main():
     # Isolate the NDJSON protocol pipes from user code, C extensions, and child subprocesses:
-    # - Save fd 0/1 to non-inheritable private descriptors for protocol I/O.
+    # - Save fd 0/1/2 to non-inheritable private descriptors for protocol I/O and fallback stderr.
     # - Point OS fd 0 to /dev/null so `input()` or subprocesses never consume protocol commands.
-    # - Point OS fd 1 to fd 2 so C-level `write(1, ...)` or subprocess stdout cannot corrupt NDJSON.
+    # - Point OS fd 1 to fd 2 outside cells so stray C-level writes never corrupt NDJSON.
     proto_in_fd = os.dup(0)
     proto_out_fd = os.dup(1)
-    try:
-        os.set_inheritable(proto_in_fd, False)
-        os.set_inheritable(proto_out_fd, False)
-    except OSError:
-        pass
+    saved_stderr_fd = os.dup(2)
+    for fd in (proto_in_fd, proto_out_fd, saved_stderr_fd):
+        try:
+            os.set_inheritable(fd, False)
+        except OSError:
+            pass
 
     proto_in = os.fdopen(proto_in_fd, "r", encoding="utf-8", errors="replace")
     proto_out = os.fdopen(proto_out_fd, "w", encoding="utf-8", buffering=1)
@@ -34,11 +36,12 @@ def _main():
     except OSError:
         pass
     try:
-        os.dup2(2, 1)
+        os.dup2(saved_stderr_fd, 1)
     except OSError:
         pass
 
     max_stream_chars = 2 * 1024 * 1024
+    max_native_bytes = 256 * 1024
     max_repr_chars = 65_536
     max_var_entries = 24
 
@@ -76,36 +79,40 @@ def _main():
                 text += "\n[... stream capped at 2 MiB ...]"
             return text
 
+    def _clean_single_line(s):
+        return str(s).replace("\r", " ").replace("\n", " ")
+
     def _describe_var(name, val):
+        safe_name = _clean_single_line(name)
         try:
             if isinstance(val, types.ModuleType):
-                return f"{name}: module({val.__name__})"
+                return f"{safe_name}: module({_clean_single_line(val.__name__)})"
             if isinstance(val, type):
-                return f"{name}: class"
+                return f"{safe_name}: class"
             if callable(val):
-                return f"{name}: fn"
-            tname = type(val).__name__
+                return f"{safe_name}: fn"
+            tname = _clean_single_line(type(val).__name__)
             shape = getattr(val, "shape", None)
             dtype = getattr(val, "dtype", None)
             if shape is not None and isinstance(shape, tuple):
                 if dtype is not None:
-                    return f"{name}: {tname}{shape} {dtype}"
-                return f"{name}: {tname}{shape}"
+                    return f"{safe_name}: {tname}{shape} {_clean_single_line(dtype)}"
+                return f"{safe_name}: {tname}{shape}"
             if isinstance(val, bool):
-                return f"{name}: bool={val}"
+                return f"{safe_name}: bool={val}"
             if isinstance(val, int):
                 if abs(val) < 10**12:
-                    return f"{name}: int={val}"
-                return f"{name}: int"
+                    return f"{safe_name}: int={val}"
+                return f"{safe_name}: int"
             if isinstance(val, float):
-                return f"{name}: float={val:.6g}"
+                return f"{safe_name}: float={val:.6g}"
             if isinstance(val, (str, bytes, bytearray)):
-                return f"{name}: {tname}(len={len(val)})"
+                return f"{safe_name}: {tname}(len={len(val)})"
             if isinstance(val, (list, tuple, dict, set, frozenset)):
-                return f"{name}: {tname}(len={len(val)})"
-            return f"{name}: {tname}"
+                return f"{safe_name}: {tname}(len={len(val)})"
+            return f"{safe_name}: {tname}"
         except Exception:
-            return f"{name}: object"
+            return f"{safe_name}: object"
 
     def _summarize_namespace(ns):
         entries = []
@@ -134,12 +141,22 @@ def _main():
         sys.modules["__main__"] = mod
         return mod.__dict__
 
-    # Ignore SIGINT outside active user-cell execution so a late interrupt arriving during
+    has_sigalrm = hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer")
+
+    def _timeout_handler(_signum, _frame):
+        raise KeyboardInterrupt("cell execution timed out")
+
+    # Ignore SIGINT/SIGALRM outside active user-cell execution so a late signal arriving during
     # protocol I/O or namespace inspection can never tear an NDJSON response frame.
     try:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
     except (OSError, ValueError):
         pass
+    if has_sigalrm:
+        try:
+            signal.signal(signal.SIGALRM, signal.SIG_IGN)
+        except (OSError, ValueError):
+            pass
 
     ns = _fresh_ns()
     _send({"op": "ready", "python": sys.version.split()[0]})
@@ -148,7 +165,6 @@ def _main():
         try:
             line = proto_in.readline()
         except KeyboardInterrupt:
-            # Stray SIGINT while idle between cells: ignore and stay ready.
             continue
         if not line:
             break
@@ -173,10 +189,28 @@ def _main():
             _send({"id": req_id, "ok": False, "error": "code must be a string", "vars": _summarize_namespace(ns)})
             continue
 
+        timeout_s = req.get("timeout_s")
         out_buf = _BoundedWriter(max_stream_chars)
         err_buf = _BoundedWriter(max_stream_chars)
         old_out, old_err = sys.stdout, sys.stderr
         sys.stdout, sys.stderr = out_buf, err_buf
+
+        # Synchronously capture C-level/subprocess writes to OS fd 1 & fd 2 per cell via an
+        # unlinked temp file in sandboxed TMPDIR so output is never lost or attributed to the
+        # next cell.
+        cap_file = None
+        try:
+            cap_file = tempfile.TemporaryFile()
+            cap_fd = cap_file.fileno()
+            os.dup2(cap_fd, 1)
+            os.dup2(cap_fd, 2)
+        except OSError:
+            if cap_file is not None:
+                try:
+                    cap_file.close()
+                except OSError:
+                    pass
+                cap_file = None
 
         t0 = time.monotonic()
         ok = True
@@ -189,6 +223,13 @@ def _main():
                 signal.signal(signal.SIGINT, signal.default_int_handler)
             except (OSError, ValueError):
                 pass
+            if has_sigalrm and isinstance(timeout_s, (int, float)) and timeout_s > 0:
+                try:
+                    signal.signal(signal.SIGALRM, _timeout_handler)
+                    signal.setitimer(signal.ITIMER_REAL, float(timeout_s))
+                except (OSError, ValueError):
+                    pass
+
             tree = ast.parse(code, "<cell>", "exec")
             last_expr = None
             if tree.body and isinstance(tree.body[-1], ast.Expr):
@@ -214,11 +255,41 @@ def _main():
             ok = False
             error_text = _format_cell_traceback(*sys.exc_info())
         finally:
+            if has_sigalrm:
+                try:
+                    signal.setitimer(signal.ITIMER_REAL, 0.0)
+                    signal.signal(signal.SIGALRM, signal.SIG_IGN)
+                except (OSError, ValueError):
+                    pass
             try:
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
             except (OSError, ValueError):
                 pass
             sys.stdout, sys.stderr = old_out, old_err
+
+        native_out = ""
+        if cap_file is not None:
+            try:
+                os.dup2(saved_stderr_fd, 1)
+                os.dup2(saved_stderr_fd, 2)
+            except OSError:
+                pass
+            try:
+                cap_file.seek(0)
+                raw_native = cap_file.read(max_native_bytes + 1)
+                if raw_native:
+                    truncated = len(raw_native) > max_native_bytes
+                    text = raw_native[:max_native_bytes].decode("utf-8", errors="replace")
+                    if truncated:
+                        text += "\n[... native fd output capped at 256 KiB ...]"
+                    native_out = text
+            except OSError:
+                pass
+            finally:
+                try:
+                    cap_file.close()
+                except OSError:
+                    pass
 
         duration_ms = int((time.monotonic() - t0) * 1000)
         _send(
@@ -228,6 +299,7 @@ def _main():
                 "interrupted": interrupted,
                 "stdout": out_buf.getvalue(),
                 "stderr": err_buf.getvalue(),
+                "native_out": native_out,
                 "result": result_repr,
                 "error": error_text,
                 "duration_ms": duration_ms,

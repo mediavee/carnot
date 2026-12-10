@@ -430,14 +430,21 @@ const PRELUDE: &str = r#"
     const out = [];
     for (const k of Object.getOwnPropertyNames(globalThis)) {
       if (baseline.has(k) || k.startsWith("__")) continue;
+      const safeKey = String(k).replace(/[\r\n]+/g, " ");
       let kind = "unknown";
       try {
-        const v = globalThis[k];
-        if (Array.isArray(v)) kind = `array(${v.length})`;
-        else if (v === null) kind = "null";
-        else kind = typeof v;
+        // Inspect property descriptor without invoking arbitrary user getters.
+        const desc = Object.getOwnPropertyDescriptor(globalThis, k);
+        if (desc && (typeof desc.get === "function" || typeof desc.set === "function")) {
+          kind = "accessor";
+        } else if (desc && "value" in desc) {
+          const v = desc.value;
+          if (Array.isArray(v)) kind = `array(${v.length})`;
+          else if (v === null) kind = "null";
+          else kind = typeof v;
+        }
       } catch (_) {}
-      out.push(`${k}: ${kind}`);
+      out.push(`${safeKey}: ${kind}`);
       if (out.length >= 32) break;
     }
     return JSON.stringify(out);
@@ -1426,10 +1433,18 @@ fn run_persistent_worker(
                 }) => res,
             };
 
-            // Disarm interrupt handler before probing/snapshotting globals or idling.
-            js_rt.set_interrupt_handler(None).await;
-
             let exited = shared.exited.load(Ordering::Relaxed);
+            // Keep a bounded interrupt deadline armed across `idle()` and `__carnotUserGlobals()`
+            // so pending microtasks or hostile descriptors can never monopolize the worker thread.
+            let cleanup_deadline = Instant::now() + Duration::from_millis(50);
+            let cancel_for_cleanup = Arc::clone(&shared.cancelled_flag);
+            js_rt
+                .set_interrupt_handler(Some(Box::new(move || {
+                    cancel_for_cleanup.load(Ordering::Relaxed)
+                        || Instant::now() >= cleanup_deadline
+                })))
+                .await;
+
             if !shared.child_cancel.is_cancelled() && !exited {
                 let _ = tokio::time::timeout(Duration::from_millis(50), js_rt.idle()).await;
             }
@@ -1466,6 +1481,9 @@ fn run_persistent_worker(
                     Vec::new()
                 }
             };
+
+            // Disarm interrupt handler only after all post-eval JS work has completed.
+            js_rt.set_interrupt_handler(None).await;
 
             drop(active_guard);
             let _ = reply.send(WorkerOutcome {

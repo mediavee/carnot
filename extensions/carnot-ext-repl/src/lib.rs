@@ -79,6 +79,8 @@ struct KernelResponse {
     #[serde(default)]
     stderr: String,
     #[serde(default)]
+    native_out: String,
+    #[serde(default)]
     result: Option<String>,
     #[serde(default)]
     error: Option<String>,
@@ -364,6 +366,24 @@ enum CellWaitResult {
     Cancelled,
 }
 
+/// Clears `live_vars` if an in-flight `run_cell` future is dropped before completing cleanly
+/// (e.g. cancelled by the outer tool runner), matching the dropped in-flight `LiveKernel`.
+struct ClearVarsOnDrop<'a> {
+    vars: &'a Mutex<Vec<String>>,
+    armed: bool,
+}
+
+impl Drop for ClearVarsOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.vars
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
+    }
+}
+
 /// Persistent, OS-sandboxed Python REPL tool.
 pub struct PythonReplTool {
     workspace_root: PathBuf,
@@ -451,16 +471,14 @@ impl PythonReplTool {
         Ok((shaped.text, shaped.spilled.map(|h| h.rel_path), saved))
     }
 
-    async fn ensure_kernel<'a>(
+    async fn take_or_spawn_kernel(
         &self,
-        slot: &'a mut Option<LiveKernel>,
-    ) -> std::result::Result<&'a mut LiveKernel, String> {
-        if slot.is_none() {
-            let k = LiveKernel::spawn(&self.sandbox, &self.workspace_root, &self.config).await?;
-            *slot = Some(k);
+        slot: &mut Option<LiveKernel>,
+    ) -> std::result::Result<LiveKernel, String> {
+        if let Some(k) = slot.take() {
+            return Ok(k);
         }
-        slot.as_mut()
-            .ok_or_else(|| "PythonRepl kernel unavailable".to_string())
+        LiveKernel::spawn(&self.sandbox, &self.workspace_root, &self.config).await
     }
 
     async fn run_cell(&self, input: Value, cancel: CancellationToken) -> Result<ToolOutput> {
@@ -492,16 +510,29 @@ impl PythonReplTool {
             }
         }
 
-        let kernel = match self.ensure_kernel(&mut slot).await {
+        // Take ownership of the kernel out of `slot` for the duration of the cell so if this
+        // future is dropped mid-flight (cancellation by the tool loop), the kernel is killed on
+        // drop and never left in `slot` with an unread desynced response.
+        let mut kernel = match self.take_or_spawn_kernel(&mut slot).await {
             Ok(k) => k,
             Err(msg) => return Ok(ToolOutput::err_text(msg)),
         };
+        let mut vars_guard = ClearVarsOnDrop {
+            vars: &self.live_vars,
+            armed: true,
+        };
 
-        // Drain any leftover native stderr before running the cell.
+        // Drain any leftover process-level stderr before running the cell.
         let _ = kernel.take_native_stderr();
         let req_id = kernel.next_id;
         kernel.next_id = kernel.next_id.saturating_add(1);
-        let req_line = json!({"id": req_id, "op": "exec", "code": code}).to_string();
+        let req_line = json!({
+            "id": req_id,
+            "op": "exec",
+            "code": code,
+            "timeout_s": timeout_secs,
+        })
+        .to_string();
 
         let started = Instant::now();
         let write_res = async {
@@ -511,28 +542,27 @@ impl PythonReplTool {
         }
         .await;
         if let Err(e) = write_res {
-            if let Some(mut dead) = slot.take() {
-                dead.terminate().await;
-            }
-            self.update_vars(Vec::new());
+            kernel.terminate().await;
             return Ok(ToolOutput::err_text(format!(
                 "PythonRepl kernel connection broken ({e}); kernel reset for next call"
             )));
         }
 
-        let timeout = Duration::from_secs(timeout_secs);
+        // Allow a short margin past in-process `SIGALRM` (`timeout_s`) so graceful timeout works
+        // even inside `bwrap --new-session`, while still enforcing an outer host-side kill cap.
+        let outer_timeout = Duration::from_secs(timeout_secs) + Duration::from_millis(500);
         let wait_res = tokio::select! {
             biased;
             () = cancel.cancelled() => CellWaitResult::Cancelled,
             res = read_bounded_line(&mut kernel.stdout, MAX_PROTO_LINE_BYTES) => CellWaitResult::Line(res),
-            () = tokio::time::sleep(timeout) => CellWaitResult::TimedOut,
+            () = tokio::time::sleep(outer_timeout) => CellWaitResult::TimedOut,
         };
 
         let response_line = match wait_res {
             CellWaitResult::Line(res) => res,
             CellWaitResult::TimedOut | CellWaitResult::Cancelled => {
                 let was_cancel = matches!(wait_res, CellWaitResult::Cancelled);
-                // Try graceful SIGINT first so previous variables survive cleanly!
+                // Try graceful SIGINT first so previous variables survive cleanly where possible.
                 kernel.signal_interrupt();
                 let grace = tokio::time::timeout(
                     Duration::from_millis(INTERRUPT_GRACE_MS),
@@ -549,9 +579,10 @@ impl PythonReplTool {
                     };
                     if let Some(vars) = synced_vars {
                         self.update_vars(vars);
-                    } else if let Some(mut dead) = slot.take() {
-                        dead.terminate().await;
-                        self.update_vars(Vec::new());
+                        vars_guard.armed = false;
+                        *slot = Some(kernel);
+                    } else {
+                        kernel.terminate().await;
                     }
                     return Err(CarnotError::Cancelled);
                 }
@@ -559,12 +590,9 @@ impl PythonReplTool {
                     Ok(Some(line))
                 } else {
                     let native_err = kernel.take_native_stderr();
-                    if let Some(mut dead) = slot.take() {
-                        dead.terminate().await;
-                    }
-                    self.update_vars(Vec::new());
+                    kernel.terminate().await;
                     let mut msg = format!(
-                        "PythonRepl timed out after {timeout_secs}s and ignored SIGINT; kernel restarted (previous variables cleared)."
+                        "PythonRepl timed out after {timeout_secs}s and ignored interrupt; kernel restarted (previous variables cleared)."
                     );
                     if !native_err.is_empty() {
                         let _ = write!(msg, "\n{native_err}");
@@ -584,10 +612,7 @@ impl PythonReplTool {
         let line = match response_line {
             Ok(Some(l)) => l,
             Ok(None) => {
-                if let Some(mut dead) = slot.take() {
-                    dead.terminate().await;
-                }
-                self.update_vars(Vec::new());
+                kernel.terminate().await;
                 let mut msg = "PythonRepl kernel exited unexpectedly; kernel reset for next call."
                     .to_string();
                 if !native_stderr.is_empty() {
@@ -599,10 +624,7 @@ impl PythonReplTool {
                 })));
             }
             Err(e) => {
-                if let Some(mut dead) = slot.take() {
-                    dead.terminate().await;
-                }
-                self.update_vars(Vec::new());
+                kernel.terminate().await;
                 return Ok(ToolOutput::err_text(format!(
                     "PythonRepl protocol read error ({e}); kernel restarted."
                 )));
@@ -612,20 +634,14 @@ impl PythonReplTool {
         let resp: KernelResponse = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
-                if let Some(mut dead) = slot.take() {
-                    dead.terminate().await;
-                }
-                self.update_vars(Vec::new());
+                kernel.terminate().await;
                 return Ok(ToolOutput::err_text(format!(
                     "PythonRepl malformed kernel JSON ({e}); kernel restarted."
                 )));
             }
         };
         if resp.id != req_id {
-            if let Some(mut dead) = slot.take() {
-                dead.terminate().await;
-            }
-            self.update_vars(Vec::new());
+            kernel.terminate().await;
             return Ok(ToolOutput::err_text(format!(
                 "PythonRepl protocol desync (expected id {req_id}, got {}); kernel restarted.",
                 resp.id
@@ -633,9 +649,10 @@ impl PythonReplTool {
         }
 
         let py_ver = kernel.python_version.clone();
-        drop(slot);
-
         self.update_vars(resp.vars.clone());
+        vars_guard.armed = false;
+        *slot = Some(kernel);
+        drop(slot);
 
         let mut raw = String::new();
         if !resp.stdout.is_empty() {
@@ -646,6 +663,12 @@ impl PythonReplTool {
         }
         if !resp.stderr.is_empty() {
             raw.push_str(&resp.stderr);
+            if !raw.ends_with('\n') {
+                raw.push('\n');
+            }
+        }
+        if !resp.native_out.is_empty() {
+            raw.push_str(&resp.native_out);
             if !raw.ends_with('\n') {
                 raw.push('\n');
             }
@@ -942,6 +965,29 @@ mod tests {
             r_post.text_only()
         );
 
+        // 6. Dropping an in-flight cell future cleanly kills and respawns on next call (no desync).
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(120),
+            tool.execute(
+                json!({"code": "import time\ntime.sleep(5)\n'never'"}),
+                CancellationToken::new(),
+            ),
+        )
+        .await;
+        assert!(
+            dropped.is_err(),
+            "outer timeout must drop in-flight cell future"
+        );
+        let recovered = tool
+            .execute(json!({"code": "6 * 7"}), CancellationToken::new())
+            .await
+            .expect("post-drop recovery cell");
+        assert!(
+            !recovered.is_error && recovered.text_only().contains("42"),
+            "kernel must cleanly respawn after dropped future without protocol desync: {}",
+            recovered.text_only()
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -950,22 +996,85 @@ mod tests {
         if !carnot_sandbox::detect_sandbox_backend().available {
             return;
         }
-        let (tool, dir) = test_repl(true);
+        let dir = std::env::temp_dir().join(format!("carnot-repl-sb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".git")).expect("mkdir .git");
+        let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+        let sandbox = SandboxPolicy::for_workspace(dir.clone(), true, false);
+        let tool = PythonReplTool::new(
+            dir.clone(),
+            sandbox,
+            cas,
+            true,
+            4096,
+            2048,
+            true,
+            PythonReplConfig::default(),
+        );
+
+        // 1. Writing outside workspace (`/tmp/...`) must NEVER reach the host filesystem
+        //    (macOS Seatbelt denies it directly; Linux bwrap isolates `/tmp` in a private tmpfs).
         let outside =
             std::env::temp_dir().join(format!("carnot-repl-outside-{}.txt", uuid::Uuid::new_v4()));
-        let code = format!(
+        let code_out = format!(
             "open({:?}, 'w').write('escaped')",
             outside.to_string_lossy()
         );
-        let out = tool
-            .execute(json!({"code": code}), CancellationToken::new())
+        let _ = tool
+            .execute(json!({"code": code_out}), CancellationToken::new())
             .await
-            .expect("sandboxed cell");
+            .expect("sandboxed outside probe");
         assert!(
-            out.is_error && !outside.exists(),
-            "OS sandbox must block writes outside workspace: {}",
+            !outside.exists(),
+            "OS sandbox must prevent writes from reaching host filesystem outside workspace"
+        );
+
+        // 2. Writing into `<workspace>/.git` (mounted read-only on Seatbelt, bwrap, and Landlock)
+        //    must fail with an OS permission error on every sandbox backend.
+        let git_probe = dir.join(".git").join("escaped.txt");
+        let out = tool
+            .execute(
+                json!({"code": "open('.git/escaped.txt', 'w').write('nope')"}),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("sandboxed .git probe");
+        assert!(
+            out.is_error && !git_probe.exists(),
+            "OS sandbox must block writes into read-only .git: {}",
             out.text_only()
         );
+
+        // 3. In-process SIGALRM timeout must still interrupt cleanly inside the OS sandbox
+        //    (including Linux `bwrap --new-session`) while preserving live variables.
+        #[cfg(unix)]
+        {
+            let _ = tool
+                .execute(json!({"code": "keep_me = 123"}), CancellationToken::new())
+                .await
+                .expect("seed sandboxed var");
+            let timed = tool
+                .execute(
+                    json!({"code": "import time\ntime.sleep(10)", "timeout": 1}),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("sandboxed timeout cell");
+            assert!(
+                timed.is_error && timed.details["interrupted"] == true,
+                "sandboxed SIGALRM timeout must interrupt cleanly: {}",
+                timed.text_only()
+            );
+            let after = tool
+                .execute(json!({"code": "keep_me"}), CancellationToken::new())
+                .await
+                .expect("sandboxed post-timeout cell");
+            assert!(
+                !after.is_error && after.text_only().contains("123"),
+                "sandboxed variables must survive timeout: {}",
+                after.text_only()
+            );
+        }
+
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&dir);
     }

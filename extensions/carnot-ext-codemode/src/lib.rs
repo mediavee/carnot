@@ -168,13 +168,15 @@ impl CodeModeTool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .keys()
-            .cloned()
+            .map(|k| k.replace(['\r', '\n'], " "))
             .collect();
         let globals: Vec<String> = self
             .user_globals
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+            .iter()
+            .map(|g| g.replace(['\r', '\n'], " "))
+            .collect();
         if store_keys.is_empty() && globals.is_empty() {
             return None;
         }
@@ -331,12 +333,8 @@ impl Tool for CodeModeTool {
                 });
             let reset = input.get("reset").and_then(Value::as_bool).unwrap_or(false);
 
-            let initial_store = self
-                .session_store
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-
+            // Hold the worker mutex across store snapshot, script execution, and transactional
+            // commit so concurrent calls cannot clobber each other's `store()` updates.
             let mut worker_guard = self.worker.lock().await;
             if reset {
                 *worker_guard = None;
@@ -345,6 +343,12 @@ impl Tool for CodeModeTool {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clear();
             }
+
+            let initial_store = self
+                .session_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
 
             let run_out = engine::execute_script(
                 &mut worker_guard,
@@ -357,7 +361,6 @@ impl Tool for CodeModeTool {
                 cancel,
             )
             .await;
-            drop(worker_guard);
 
             // Commit store updates transactionally only on successful script completion.
             if run_out.ok
@@ -380,6 +383,7 @@ impl Tool for CodeModeTool {
                     g.clone_from(&run_out.user_globals);
                 }
             }
+            drop(worker_guard);
 
             let rendered = self.format_output(&run_out);
             let details = json!({
