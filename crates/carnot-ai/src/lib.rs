@@ -183,6 +183,17 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
         }
     }
 
+    /// Session-scoped variant of [`Self::rolling_cache_ttl_ms`] so failover wrappers can report
+    /// the TTL of the provider that actually served `session_id`'s last stream.
+    fn rolling_cache_ttl_ms_for_session(
+        &self,
+        _session_id: &str,
+        model: &str,
+        ttl: CacheTtl,
+    ) -> u64 {
+        self.rolling_cache_ttl_ms(model, ttl)
+    }
+
     fn stream(
         &self,
         request: ProviderRequest,

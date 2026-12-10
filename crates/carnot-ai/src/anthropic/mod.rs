@@ -353,12 +353,10 @@ impl Provider for AnthropicProvider {
         let default_ttl = request.cache_ttl;
         Box::pin(async move {
             let raw_url = messages_url(&self.spec.base_url);
-            // Cancel cooperatively only while waiting for the HTTP response headers; once the
-            // server returns HTTP 200, finish reading the tiny usage body so billed spend is
-            // never lost from session metrics.
+            // Prefer an already-ready HTTP response over concurrent cancellation so a billed
+            // HTTP 200 never disappears from session metrics.
             let resp = tokio::select! {
                 biased;
-                () = cancel.cancelled() => return Err(CarnotError::Cancelled),
                 res = crate::send_authorized_json_post(
                     &self.client,
                     &self.spec,
@@ -367,6 +365,7 @@ impl Provider for AnthropicProvider {
                     &body,
                     KEEP_WARM_TIMEOUT,
                 ) => res?,
+                () = cancel.cancelled() => return Err(CarnotError::Cancelled),
             };
             let status = resp.status();
             let text = tokio::time::timeout(KEEP_WARM_TIMEOUT, resp.text())

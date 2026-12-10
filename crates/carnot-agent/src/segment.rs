@@ -127,10 +127,11 @@ fn is_benign_inspection_command(normalized_cmd: &str) -> bool {
         "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "echo" | "printf" | "stat" | "file"
         | "which" | "env" | "printenv" | "find" | "rg" | "grep" | "tree" | "du" | "df"
         | "whoami" | "uname" | "date" => true,
-        "git" => matches!(
-            parts.next(),
-            Some("status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files")
-        ),
+        "git" => match parts.next() {
+            Some("status" | "log" | "show" | "branch" | "rev-parse" | "ls-files") => true,
+            Some("diff") => !parts.any(|a| matches!(a, "--check" | "--exit-code")),
+            _ => false,
+        },
         _ => false,
     }
 }

@@ -1,6 +1,6 @@
 use crate::{BoxFuture, Provider, ProviderRequest, StreamEvent};
 use carnot_core::{CarnotError, Result};
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -14,9 +14,10 @@ pub struct ResilientProvider {
     providers: Vec<Arc<dyn Provider>>,
     max_attempts_per_provider: u32,
     base_backoff_ms: u64,
-    /// Per-session index of the provider that served the most recent successful `stream` call,
-    /// so concurrent parent/subagent failovers stay isolated for `keep_warm`.
-    last_active_by_session: Mutex<HashMap<String, usize>>,
+    /// Bounded LRU ring of `(session_id, provider_idx)` for the most recent successful `stream`
+    /// per session, so parent/subagent failovers stay isolated and evicting the oldest session
+    /// never clears active routes.
+    last_active_by_session: Mutex<VecDeque<(String, usize)>>,
 }
 
 impl ResilientProvider {
@@ -25,7 +26,7 @@ impl ResilientProvider {
             providers,
             max_attempts_per_provider: 5,
             base_backoff_ms: 1_500,
-            last_active_by_session: Mutex::new(HashMap::new()),
+            last_active_by_session: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -34,9 +35,10 @@ impl ResilientProvider {
             .last_active_by_session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(session_id)
-            .copied()
-            .unwrap_or(0);
+            .iter()
+            .rev()
+            .find(|(s, _)| s == session_id)
+            .map_or(0, |(_, idx)| *idx);
         self.providers.get(idx).or_else(|| self.providers.first())
     }
 
@@ -45,10 +47,13 @@ impl ResilientProvider {
             .last_active_by_session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if g.len() >= MAX_TRACKED_SESSIONS && !g.contains_key(session_id) {
-            g.clear();
+        if let Some(pos) = g.iter().position(|(s, _)| s == session_id) {
+            g.remove(pos);
         }
-        g.insert(session_id.to_string(), idx);
+        g.push_back((session_id.to_string(), idx));
+        while g.len() > MAX_TRACKED_SESSIONS {
+            g.pop_front();
+        }
     }
 
     #[must_use]
@@ -103,6 +108,21 @@ impl Provider for ResilientProvider {
 
     fn rolling_cache_ttl_ms(&self, model: &str, ttl: carnot_core::CacheTtl) -> u64 {
         self.providers.first().map_or(
+            match ttl {
+                carnot_core::CacheTtl::Long => 3_610_000,
+                carnot_core::CacheTtl::Short | carnot_core::CacheTtl::Hybrid => 310_000,
+            },
+            |p| p.rolling_cache_ttl_ms(model, ttl),
+        )
+    }
+
+    fn rolling_cache_ttl_ms_for_session(
+        &self,
+        session_id: &str,
+        model: &str,
+        ttl: carnot_core::CacheTtl,
+    ) -> u64 {
+        self.provider_for_session(session_id).map_or(
             match ttl {
                 carnot_core::CacheTtl::Long => 3_610_000,
                 carnot_core::CacheTtl::Short | carnot_core::CacheTtl::Hybrid => 310_000,

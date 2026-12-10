@@ -408,15 +408,24 @@ impl LspConn {
     }
 
     /// Returns cached diagnostics for `uri` only if the server either omitted `version` or
-    /// published them for `expected_version` (never returning a known-stale older version).
-    fn current_diagnostics_for_version(&self, uri: &str, expected_version: i32) -> Vec<RawDiag> {
-        self.diagnostics
+    /// published them for `expected_version`. Returns `None` when the cache only holds a
+    /// known-stale version so callers never misreport stale data as `"0 errors"`.
+    fn current_diagnostics_for_version(
+        &self,
+        uri: &str,
+        expected_version: i32,
+    ) -> Option<Vec<RawDiag>> {
+        let g = self
+            .diagnostics
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(uri)
-            .filter(|p| p.version.is_none_or(|v| v == i64::from(expected_version)))
-            .map(|p| p.diags.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match g.get(uri) {
+            None => Some(Vec::new()),
+            Some(p) if p.version.is_none_or(|v| v == i64::from(expected_version)) => {
+                Some(p.diags.clone())
+            }
+            Some(_) => None,
+        }
     }
 
     /// Returns diagnostics for `uri` only if they were published after `min_seq` and (when the
@@ -689,7 +698,7 @@ impl LspQueryTool {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
             let diags = loop {
                 if let Some(fresh) = conn.fresh_diagnostics(&uri, before_seq, Some(version)) {
-                    break fresh;
+                    break Some(fresh);
                 }
                 let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if rem.is_zero() {
@@ -698,11 +707,16 @@ impl LspQueryTool {
                 let mut notified = Box::pin(conn.diag_notify.notified());
                 notified.as_mut().enable();
                 if let Some(fresh) = conn.fresh_diagnostics(&uri, before_seq, Some(version)) {
-                    break fresh;
+                    break Some(fresh);
                 }
                 if tokio::time::timeout(rem, notified).await.is_err() {
                     break conn.current_diagnostics_for_version(&uri, version);
                 }
+            };
+            let Some(diags) = diags else {
+                return Ok(ToolOutput::ok_text(format!(
+                    "[LspQuery diagnostics: timed out waiting for version {version} of {raw_path}]"
+                )));
             };
             if diags.is_empty() {
                 return Ok(ToolOutput::ok_text(format!(

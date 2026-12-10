@@ -348,6 +348,16 @@ impl Provider for RecordingProvider {
         self.inner.rolling_cache_ttl_ms(model, ttl)
     }
 
+    fn rolling_cache_ttl_ms_for_session(
+        &self,
+        session_id: &str,
+        model: &str,
+        ttl: CacheTtl,
+    ) -> u64 {
+        self.inner
+            .rolling_cache_ttl_ms_for_session(session_id, model, ttl)
+    }
+
     fn can_keep_warm(&self, request: &ProviderRequest) -> bool {
         self.inner.can_keep_warm(request)
     }

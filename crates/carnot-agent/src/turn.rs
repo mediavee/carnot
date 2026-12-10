@@ -881,6 +881,13 @@ impl Agent {
             )
             .await;
             if let Some(fp) = self.last_prefix_state.lock().await.as_mut() {
+                if let Some(ref kw) = keep_warm_req {
+                    fp.rolling_ttl_ms = active_provider.rolling_cache_ttl_ms_for_session(
+                        &kw.session_id,
+                        &eff_cfg.model,
+                        eff_cfg.cache_ttl,
+                    );
+                }
                 fp.keep_warm_request = keep_warm_req
                     .filter(|r| fp.cached_prefix_tokens > 0 && active_provider.can_keep_warm(r));
             }
