@@ -232,10 +232,11 @@ impl Agent {
         if self.config.modules.compaction {
             let live_model = self.current_model().await;
             let live_ttl = self.current_cache_ttl().await;
+            let routing_session_id = self.session.lock().await.session_id.clone();
             let ttl_ms = self
                 .current_provider()
                 .await
-                .rolling_cache_ttl_ms(&live_model, live_ttl);
+                .rolling_cache_ttl_ms_for_session(&routing_session_id, &live_model, live_ttl);
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64);
@@ -470,6 +471,10 @@ impl Agent {
                 };
                 (req, turn_num, ctx_est)
             };
+            let routing_session_id = req
+                .diagnosis_session_id
+                .clone()
+                .unwrap_or_else(|| req.session_id.clone());
             // What a cache refresh re-sends while tools or workers run: this request, without
             // the notes that sit after its last breakpoint. Capabilities are checked after
             // `stream()` succeeds so a failover provider that supports keep-warm still qualifies.
@@ -881,13 +886,11 @@ impl Agent {
             )
             .await;
             if let Some(fp) = self.last_prefix_state.lock().await.as_mut() {
-                if let Some(ref kw) = keep_warm_req {
-                    fp.rolling_ttl_ms = active_provider.rolling_cache_ttl_ms_for_session(
-                        &kw.session_id,
-                        &eff_cfg.model,
-                        eff_cfg.cache_ttl,
-                    );
-                }
+                fp.rolling_ttl_ms = active_provider.rolling_cache_ttl_ms_for_session(
+                    &routing_session_id,
+                    &eff_cfg.model,
+                    eff_cfg.cache_ttl,
+                );
                 fp.keep_warm_request = keep_warm_req
                     .filter(|r| fp.cached_prefix_tokens > 0 && active_provider.can_keep_warm(r));
             }

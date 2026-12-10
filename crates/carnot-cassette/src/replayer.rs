@@ -320,6 +320,21 @@ impl Provider for ReplayProvider {
         )
     }
 
+    fn rolling_cache_ttl_ms_for_session(
+        &self,
+        session_id: &str,
+        model: &str,
+        ttl: CacheTtl,
+    ) -> u64 {
+        self.live_provider.as_ref().map_or(
+            match ttl {
+                CacheTtl::Long => 3_610_000,
+                CacheTtl::Short | CacheTtl::Hybrid => 310_000,
+            },
+            |p| p.rolling_cache_ttl_ms_for_session(session_id, model, ttl),
+        )
+    }
+
     fn stream(
         &self,
         mut request: ProviderRequest,
