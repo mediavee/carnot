@@ -12,6 +12,7 @@ use carnot_core::{
 use carnot_session::{SessionEntry, SessionStore};
 use carnot_tools::{BoxFuture, Tool};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::Mutex;
@@ -156,51 +157,46 @@ fn render_transcript_slice(
     include_tool_outputs: bool,
 ) -> String {
     let mut compactions = 0usize;
-    let mut messages: Vec<(usize, &Message)> = Vec::new();
+    let mut total_messages = 0;
+    let mut matched_count = 0;
+    let mut selected = VecDeque::with_capacity(limit);
+    let render = |msg| redact_secrets(&format_message_body_unclipped(msg, include_tool_outputs));
     for entry in entries {
-        match entry {
-            SessionEntry::Message { message, .. } => {
-                let idx = messages.len();
-                messages.push((idx, message));
-            }
+        let msg = match entry {
+            SessionEntry::Message { message, .. } => message,
             SessionEntry::Compaction { .. } => {
                 compactions += 1;
+                continue;
             }
-            _ => {}
+            _ => continue,
+        };
+        let idx = total_messages;
+        total_messages += 1;
+        if (!tail && idx < start_index) || role_filter.is_some_and(|r| msg.role != r) {
+            continue;
         }
+        // Plain pages need only references. A query must search the full redacted body
+        // before clipping, including matches beyond the first window and long PEM keys.
+        let hit = if let Some(q) = query_lower {
+            let body = render(msg);
+            let Some(pos) = body.to_ascii_lowercase().find(q) else {
+                continue;
+            };
+            Some((body, pos, q))
+        } else {
+            None
+        };
+        matched_count += 1;
+        if selected.len() == limit {
+            if !tail {
+                continue;
+            }
+            selected.pop_front();
+        }
+        let clipped =
+            hit.map(|(body, pos, q)| clip_entry_for_query(&body, pos, q, MAX_ENTRY_CHARS));
+        selected.push_back((idx, msg, clipped));
     }
-    let total_messages = messages.len();
-
-    let mut matched: Vec<(usize, String)> = Vec::new();
-    for (idx, msg) in messages {
-        if !tail && idx < start_index {
-            continue;
-        }
-        if role_filter.is_some_and(|r| msg.role != r) {
-            continue;
-        }
-        // Redact secrets on the FULL unclipped message BEFORE query matching or clipping so a
-        // multi-KB PEM private key can never lose its footer before redaction and `query` matches
-        // content past `MAX_ENTRY_CHARS` without revealing redacted secrets.
-        let full_redacted =
-            redact_secrets(&format_message_body_unclipped(msg, include_tool_outputs));
-        if let Some(q) = query_lower
-            && !full_redacted.to_ascii_lowercase().contains(q)
-        {
-            continue;
-        }
-        let body = clip_entry_for_query(&full_redacted, query_lower, MAX_ENTRY_CHARS);
-        matched.push((idx, body));
-    }
-
-    let matched_count = matched.len();
-    let selected: &[(usize, String)] = if tail && matched_count > limit {
-        &matched[matched_count - limit..]
-    } else if matched_count > limit {
-        &matched[..limit]
-    } else {
-        &matched[..]
-    };
 
     let mut out = String::new();
     let _ = writeln!(
@@ -216,7 +212,8 @@ fn render_transcript_slice(
     let mut truncated_bytes = false;
     let mut shown = 0usize;
     let mut last_idx = 0usize;
-    for (idx, body) in selected {
+    for (idx, msg, clipped) in selected {
+        let body = clipped.unwrap_or_else(|| clip_chars(&render(msg), MAX_ENTRY_CHARS));
         let block = format!("\n--- #{idx} ---\n{body}\n");
         if shown > 0 && out.len() + block.len() > MAX_OUTPUT_BYTES {
             truncated_bytes = true;
@@ -228,12 +225,12 @@ fn render_transcript_slice(
             out.push_str("\n...[output byte cap reached]");
             truncated_bytes = true;
             shown += 1;
-            last_idx = *idx;
+            last_idx = idx;
             break;
         }
         out.push_str(&block);
         shown += 1;
-        last_idx = *idx;
+        last_idx = idx;
     }
 
     if truncated_bytes || (!tail && matched_count > shown) {
@@ -252,85 +249,77 @@ fn format_message_body_unclipped(msg: &Message, include_tool_outputs: bool) -> S
         Role::User => "user",
         Role::Assistant => "assistant",
     };
-    let mut parts: Vec<String> = Vec::new();
+    let mut out = format!("[{role_str}]");
+    let header_len = out.len();
     for block in &msg.content {
         match block {
             ContentBlock::Text { text } => {
                 if !text.is_empty() {
-                    parts.push(text.clone());
+                    out.push('\n');
+                    out.push_str(text);
                 }
             }
             ContentBlock::ToolUse {
                 id, name, input, ..
             } => {
-                parts.push(format!("[tool_use {name} id={id} input={input}]"));
+                let _ = write!(out, "\n[tool_use {name} id={id} input={input}]");
             }
             ContentBlock::ToolResult {
                 tool_use_id,
                 content,
                 is_error,
             } => {
-                if include_tool_outputs {
-                    let mut text_buf = String::new();
-                    for tb in content {
-                        match tb {
-                            ToolResultBlock::Text { text } => {
-                                if !text_buf.is_empty() {
-                                    text_buf.push('\n');
-                                }
-                                text_buf.push_str(text);
-                            }
-                            ToolResultBlock::Image { media_type, .. } => {
-                                if !text_buf.is_empty() {
-                                    text_buf.push('\n');
-                                }
-                                let _ = write!(text_buf, "[image {media_type}]");
-                            }
+                let _ = write!(out, "\n[tool_result id={tool_use_id} is_error={is_error}");
+                if !include_tool_outputs {
+                    out.push_str(" output_omitted=true]");
+                    continue;
+                }
+                out.push_str("]\n");
+                let start = out.len();
+                for item in content {
+                    if out.len() > start {
+                        out.push('\n');
+                    }
+                    match item {
+                        ToolResultBlock::Text { text } => out.push_str(text),
+                        ToolResultBlock::Image { media_type, .. } => {
+                            let _ = write!(out, "[image {media_type}]");
                         }
                     }
-                    parts.push(format!(
-                        "[tool_result id={tool_use_id} is_error={is_error}]\n{text_buf}"
-                    ));
-                } else {
-                    parts.push(format!(
-                        "[tool_result id={tool_use_id} is_error={is_error} output_omitted=true]"
-                    ));
                 }
             }
             ContentBlock::Image { media_type, .. } => {
-                parts.push(format!("[image {media_type}]"));
+                let _ = write!(out, "\n[image {media_type}]");
             }
             ContentBlock::Thinking { .. } | ContentBlock::Opaque { .. } => {}
         }
     }
-    if parts.is_empty() {
-        format!("[{role_str}] (empty)")
-    } else {
-        format!("[{role_str}]\n{}", parts.join("\n"))
+    if out.len() == header_len {
+        out.push_str(" (empty)");
     }
+    out
 }
 
-/// Clips an already-redacted entry to `max_chars`; when `query_lower` matches past the leading
+/// Clips an already-redacted entry to `max_chars`; when the query matches past the leading
 /// window, centers the returned window around the match so deep matches remain visible.
-fn clip_entry_for_query(redacted: &str, query_lower: Option<&str>, max_chars: usize) -> String {
+fn clip_entry_for_query(
+    redacted: &str,
+    match_byte: usize,
+    query: &str,
+    max_chars: usize,
+) -> String {
     if redacted.chars().count() <= max_chars {
         return redacted.to_string();
     }
-    if let Some(q) = query_lower
-        && let Some(match_byte) = redacted.to_ascii_lowercase().find(q)
-    {
-        let match_char = redacted[..match_byte.min(redacted.len())].chars().count();
-        if match_char >= max_chars.saturating_sub(q.chars().count()) {
-            let half = max_chars / 2;
-            let start_char = match_char.saturating_sub(half);
-            let start_byte = redacted
-                .char_indices()
-                .nth(start_char)
-                .map_or(0, |(b, _)| b);
-            let tail = &redacted[start_byte..];
-            let clipped = clip_chars(tail, max_chars);
-            return format!("…[clipped]\n{clipped}");
-        }
+    let match_char = redacted[..match_byte].chars().count();
+    if match_char >= max_chars.saturating_sub(query.chars().count()) {
+        let start_char = match_char.saturating_sub(max_chars / 2);
+        let start_byte = redacted
+            .char_indices()
+            .nth(start_char)
+            .map_or(0, |(b, _)| b);
+        let clipped = clip_chars(&redacted[start_byte..], max_chars);
+        return format!("…[clipped]\n{clipped}");
     }
     clip_chars(redacted, max_chars)
 }
