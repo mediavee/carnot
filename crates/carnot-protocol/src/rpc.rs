@@ -11,7 +11,7 @@
 
 use crate::host_ext::{HostRegistration, HostRpcBridge};
 use crate::interaction::ChannelInteractionBroker;
-use crate::jsonrpc::{rpc_err, rpc_notify, rpc_ok, write_frame};
+use crate::jsonrpc::{SharedStdout, rpc_err, rpc_notify, rpc_ok, write_frame};
 use carnot_agent::Agent;
 use carnot_core::{
     CacheTtl, CarnotError, ContentBlock, ReasoningEffort, Result, UserQuestionAnswer,
@@ -237,6 +237,36 @@ pub async fn serve_rpc_stdio_with_extension(
     .await
 }
 
+/// Serialize the final reply and handoff with prompt admission. Direct steer and follow-up
+/// calls can still queue while stdout is blocked, so inspect the queue after the flush.
+async fn finish_run(
+    agent: &Agent,
+    active: &Mutex<bool>,
+    shutting_down: &AtomicBool,
+    stdout: &SharedStdout,
+    mut reply: Option<Value>,
+) {
+    loop {
+        let next = {
+            let mut guard = active.lock().await;
+            if let Some(frame) = reply.take() {
+                let _ = write_frame(stdout, &frame).await;
+            }
+            let next = if shutting_down.load(Ordering::Acquire) {
+                None
+            } else {
+                agent.take_pending_wakeup().await
+            };
+            *guard = next.is_some();
+            next
+        };
+        let Some(followup) = next else {
+            break;
+        };
+        let _ = agent.prompt(followup).await;
+    }
+}
+
 async fn serve_rpc_loop(
     agent: Arc<Agent>,
     host: Option<Arc<dyn RpcHost>>,
@@ -252,7 +282,7 @@ async fn serve_rpc_loop(
 
     // Reply to `host/register` now that the Agent is fully constructed with frozen prefix & tools.
     if let Some(reg_id) = register_reply_id {
-        let ready = rpc_ok(reg_id, json!(state_payload(&agent).await));
+        let ready = rpc_ok(reg_id, state_payload(&agent).await);
         write_frame(&stdout, &ready).await?;
     }
 
@@ -397,41 +427,19 @@ async fn serve_rpc_loop(
             }
             bg_tasks.push(tokio::spawn(async move {
                 let first_res = ag.prompt_blocks(blocks).await;
-                if !ack_only {
-                    let reply = match first_res {
-                        Ok(o) => rpc_ok(
-                            id,
-                            json!({
-                                "final_text": o.final_text,
-                                "metrics": o.metrics,
-                                "halted_reason": o.halted_reason,
-                                "latest_seq": ag.latest_event_seq(),
-                            }),
-                        ),
-                        Err(e) => rpc_err(id, -32000, e.to_string()),
-                    };
-                    let _ = write_frame(&out, &reply).await;
-                }
-                // Atomically drain any follow-up/steer that arrived right as the run settled
-                // unless the RPC transport is shutting down on EOF/SIGTERM.
-                loop {
-                    let next = {
-                        let mut guard = active_lock.lock().await;
-                        if stop_flag.load(Ordering::Acquire) {
-                            *guard = false;
-                            None
-                        } else if let Some(msg) = ag.take_pending_wakeup().await {
-                            Some(msg)
-                        } else {
-                            *guard = false;
-                            None
-                        }
-                    };
-                    let Some(followup) = next else {
-                        break;
-                    };
-                    let _ = ag.prompt(followup).await;
-                }
+                let reply = (!ack_only).then(|| match first_res {
+                    Ok(o) => rpc_ok(
+                        id,
+                        json!({
+                            "final_text": o.final_text,
+                            "metrics": o.metrics,
+                            "halted_reason": o.halted_reason,
+                            "latest_seq": ag.latest_event_seq(),
+                        }),
+                    ),
+                    Err(e) => rpc_err(id, -32000, e.to_string()),
+                });
+                finish_run(&ag, &active_lock, &stop_flag, &out, reply).await;
             }));
             continue;
         }
@@ -472,25 +480,7 @@ async fn serve_rpc_loop(
                     ),
                     Err(e) => rpc_err(id, -32000, e.to_string()),
                 };
-                let _ = write_frame(&out, &reply).await;
-                loop {
-                    let next = {
-                        let mut guard = active_lock.lock().await;
-                        if stop_flag.load(Ordering::Acquire) {
-                            *guard = false;
-                            None
-                        } else if let Some(msg) = ag.take_pending_wakeup().await {
-                            Some(msg)
-                        } else {
-                            *guard = false;
-                            None
-                        }
-                    };
-                    let Some(followup) = next else {
-                        break;
-                    };
-                    let _ = ag.prompt(followup).await;
-                }
+                finish_run(&ag, &active_lock, &stop_flag, &out, Some(reply)).await;
             }));
             continue;
         }
@@ -559,7 +549,7 @@ async fn serve_rpc_loop(
                     json!({"events": events, "latest_seq": agent.latest_event_seq()}),
                 )
             }
-            "get_state" => rpc_ok(id, json!(state_payload(&agent).await)),
+            "get_state" => rpc_ok(id, state_payload(&agent).await),
             "get_session_stats" => {
                 let met = agent.metrics().await;
                 let (ctx_tokens, ctx_breakdown) = agent.current_context_with_breakdown().await;
@@ -606,12 +596,7 @@ async fn serve_rpc_loop(
             }
             "get_entries" => {
                 let entries = agent.session_entries().await;
-                let active: Vec<carnot_core::Message> = agent
-                    .active_messages()
-                    .await
-                    .into_iter()
-                    .map(|m| (*m).clone())
-                    .collect();
+                let active = agent.active_messages().await;
                 rpc_ok(
                     id,
                     json!({
