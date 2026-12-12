@@ -258,7 +258,7 @@ impl Agent {
                     .provider
                     .supports_native_tool_search();
                 if !tool_search::should_promote_deferred_directly(
-                    &self.tools.specs(),
+                    self.tools.specs_ref(),
                     supports_native_ts,
                 ) {
                     let deferred_descs = self
@@ -518,19 +518,18 @@ impl Agent {
             let (req, turn_num, ctx_est) = {
                 let s = self.session.lock().await;
                 let ctx_est = s.effective_context_tokens();
-                let proj = s.project_context();
+                let proj = s.project_context_with_tools(tool_search::effective_tools_for_provider(
+                    self.tools.specs_ref(),
+                    active_provider.supports_native_tool_search(),
+                ));
                 let mut m = self.metrics.lock().await;
                 m.turns += 1;
                 m.requests += 1;
                 let turn_num = m.turns;
-                let wire_tools = tool_search::effective_tools_for_provider(
-                    &self.tools.specs(),
-                    active_provider.supports_native_tool_search(),
-                );
                 let req = ProviderRequest {
                     model: eff_cfg.model.clone(),
                     static_system_prompt: proj.static_system_prompt,
-                    tools: wire_tools,
+                    tools: proj.tools,
                     prefix_hash: proj.prefix_hash,
                     session_id: proj.cache_key_id,
                     diagnosis_session_id: Some(s.session_id.clone()),
@@ -553,16 +552,6 @@ impl Agent {
                 .diagnosis_session_id
                 .clone()
                 .unwrap_or_else(|| req.session_id.clone());
-            // What a cache refresh re-sends while tools or workers run: this request, without
-            // the notes that sit after its last breakpoint. Capabilities are checked after
-            // `stream()` succeeds so a failover provider that supports keep-warm still qualifies.
-            let keep_warm_req = eff_cfg.keep_warm_cache.then(|| {
-                let mut r = req.clone();
-                r.sticky_turn_id = None;
-                r.ephemeral_tail_notes.clear();
-                r
-            });
-
             // Live runtime prefix-freeze verification (< 5 µs BLAKE3) over PERSISTED messages.
             // Ephemeral notes travel separately in `req.ephemeral_tail_notes` AFTER all provider
             // cache breakpoints so they never bust prefix cache on Turn 1 or subsequent turns!
@@ -1049,8 +1038,16 @@ impl Agent {
                     &eff_cfg.model,
                     eff_cfg.cache_ttl,
                 );
-                fp.keep_warm_request = keep_warm_req
-                    .filter(|r| fp.cached_prefix_tokens > 0 && active_provider.can_keep_warm(r));
+                // Reuse the retry copy only after failover has settled. A refresh excludes
+                // the sticky turn and transient notes beyond the last cache breakpoint.
+                fp.keep_warm_request = if eff_cfg.keep_warm_cache && fp.cached_prefix_tokens > 0 {
+                    let mut refresh = req;
+                    refresh.sticky_turn_id = None;
+                    refresh.ephemeral_tail_notes.clear();
+                    active_provider.can_keep_warm(&refresh).then_some(refresh)
+                } else {
+                    None
+                };
             }
             ephemeral_notes.clear();
             *self.inherited_tail.lock().await = None;

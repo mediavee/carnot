@@ -136,8 +136,7 @@ pub(crate) struct PrefixFingerprint {
     /// Incremental BLAKE3 state covering `messages[..msg_count]`; cloned and extended in O(1)
     /// when only new messages are appended so long sessions never re-serialize full history.
     pub(crate) msg_hasher: blake3::Hasher,
-    /// Weak pointers to the exact `Arc<Message>` instances hashed into `msg_hasher` (zero RAM
-    /// retention after compaction, zero ABA via `Weak::upgrade` + `Arc::ptr_eq`).
+    /// Weak references keep allocation addresses unique without retaining the message payloads.
     pub(crate) msg_refs: Vec<Weak<Message>>,
     /// Request parameters the provider renders into the cached prefix (thinking budget inputs).
     pub(crate) cached_params: String,
@@ -199,7 +198,7 @@ pub(crate) fn prefix_arcs_unchanged(prev_refs: &[Weak<Message>], slice: &[Arc<Me
         && prev_refs
             .iter()
             .zip(slice)
-            .all(|(w, cur)| w.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, cur)))
+            .all(|(w, cur)| w.as_ptr() == Arc::as_ptr(cur))
 }
 
 pub(crate) fn effective_static_system_prompt(config: &CarnotConfig) -> String {
@@ -279,6 +278,46 @@ pub(crate) fn clip_utf8_preview(text: &str, max_bytes: usize) -> String {
     }
 }
 
+/// Keep only weak identities so a dashboard polling stats cannot pin compacted messages.
+#[derive(Debug, Default)]
+pub(crate) struct BreakdownCache {
+    system: String,
+    native_search: bool,
+    messages: Vec<Weak<Message>>,
+    raw: ContextBreakdown,
+}
+
+impl BreakdownCache {
+    pub(crate) fn estimate(
+        &mut self,
+        system: &str,
+        tools: &ToolRegistry,
+        native_search: bool,
+        messages: &[Arc<Message>],
+    ) -> &ContextBreakdown {
+        // An agent's registry is immutable. A provider switch can change which tools are eager.
+        let n = self.messages.len();
+        if n == 0
+            || self.native_search != native_search
+            || self.system != system
+            || !messages
+                .get(..n)
+                .is_some_and(|prefix| prefix_arcs_unchanged(&self.messages, prefix))
+        {
+            let wire =
+                crate::tool_search::effective_tools_for_provider(tools.specs_ref(), native_search);
+            self.raw = estimate_context_breakdown(system, &wire, &[]);
+            system.clone_into(&mut self.system);
+            self.native_search = native_search;
+            self.messages.clear();
+        }
+        let tail = &messages[self.messages.len()..];
+        add_message_tokens(&mut self.raw, tail);
+        self.messages.extend(tail.iter().map(Arc::downgrade));
+        &self.raw
+    }
+}
+
 /// Estimates unscaled token counts per context category using the content-aware estimator
 /// (`carnot_core::estimate_text_tokens`; images = 1,500 tokens).
 /// Deferred tool schemas (`defer_loading == true`) cost 0 tokens until loaded.
@@ -306,12 +345,17 @@ pub(crate) fn estimate_context_breakdown(
         out.tools = out.tools.saturating_add(tok.max(1));
     }
 
+    add_message_tokens(&mut out, messages);
+    out
+}
+
+fn add_message_tokens(out: &mut ContextBreakdown, messages: &[Arc<Message>]) {
     for msg in messages {
         for block in &msg.content {
             match block {
                 ContentBlock::Text { text } => {
                     if msg.role == Role::User {
-                        classify_user_text_into_breakdown(text, &mut out);
+                        classify_user_text_into_breakdown(text, out);
                     } else {
                         out.messages = out
                             .messages
@@ -354,8 +398,6 @@ pub(crate) fn estimate_context_breakdown(
             }
         }
     }
-
-    out
 }
 
 fn classify_user_text_into_breakdown(text: &str, out: &mut ContextBreakdown) {

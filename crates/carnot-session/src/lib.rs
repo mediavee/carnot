@@ -260,9 +260,9 @@ pub struct SessionStore {
     active_messages: Vec<Arc<Message>>,
     checkpoint_index: Option<usize>,
     last_message_id: Option<String>,
-    /// Last valid provider-reported input token count anchored at `(active_messages.len(), tokens)`.
+    /// Raw message estimate and provider-billed tokens at the last usage measurement.
     /// Invalidated automatically by any compaction, cold prune, or model/provider switch.
-    last_usage_anchor: Option<(usize, u64)>,
+    last_usage_anchor: Option<(u64, u64)>,
     /// Cached static prefix token estimate (computed once at create/load for O(1) calibration).
     static_prefix_est_tokens: u64,
     /// Running sum of `active_messages[i].estimated_tokens()` (keeps session load strictly O(N)).
@@ -641,22 +641,19 @@ impl SessionStore {
         )?;
         let sanitized = Self::sanitize_fork_messages(snapshot_messages);
         let persist = store.writer.is_some();
-        for msg in &sanitized {
-            if persist {
-                let id = uuid::Uuid::now_v7().to_string();
+        if persist {
+            for msg in sanitized {
                 let entry = SessionEntry::Message {
-                    id: id.clone(),
+                    id: new_entry_id(),
                     parent_id: store.last_message_id.clone(),
                     timestamp_unix_ms: now_unix_ms(),
-                    message: (**msg).clone(),
+                    message: (*msg).clone(),
                 };
-                // Buffer writes without per-message flush; flush once below for instant fork speed.
                 store.append_entry(entry, false)?;
-                store.last_message_id = Some(id);
-            } else {
-                // In-memory fork (e.g. disposable forked subagent): true zero-copy `Arc::clone`!
-                store.active_messages.push(Arc::clone(msg));
             }
+        } else {
+            store.active_messages = sanitized;
+            store.recompute_active_messages_est_tokens();
         }
         if let Some(cp) = checkpoint_index
             && cp < store.active_messages.len()
@@ -1026,8 +1023,6 @@ impl SessionStore {
     pub fn strip_active_thinking(&mut self) {
         if self.strip_thinking_from(0) {
             self.recompute_active_messages_est_tokens();
-            self.last_usage_anchor = None;
-            self.prev_calib_sample = None;
         }
     }
 
@@ -1066,6 +1061,9 @@ impl SessionStore {
     }
 
     fn recompute_active_messages_est_tokens(&mut self) {
+        // Rewriting the history invalidates both measurements tied to its previous prefix.
+        self.last_usage_anchor = None;
+        self.prev_calib_sample = None;
         self.active_messages_est_tokens = self
             .active_messages
             .iter()
@@ -1128,23 +1126,22 @@ impl SessionStore {
     /// Automatically falls back to calibrated `project_context().estimated_tokens()` after
     /// compaction or rewind.
     pub fn effective_context_tokens(&self) -> u64 {
-        if let Some((anchor_len, input_tokens)) = self.last_usage_anchor
-            && anchor_len <= self.active_messages.len()
-        {
-            let trailing_raw: u64 = self.active_messages[anchor_len..]
-                .iter()
-                .map(|m| m.estimated_tokens())
-                .sum();
-            let trailing = self.scale_estimate(trailing_raw);
-            return input_tokens.saturating_add(trailing);
+        if let Some((anchor, input_tokens)) = self.last_usage_anchor {
+            let trailing = self.active_messages_est_tokens.saturating_sub(anchor);
+            return input_tokens.saturating_add(self.scale_estimate(trailing));
         }
         self.scale_estimate(self.raw_context_tokens_fast())
     }
 
     pub fn project_context(&self) -> ProjectedContext {
+        self.project_context_with_tools(self.tools.clone())
+    }
+
+    /// Projects a request with the active provider's tools instead of copying the header schemas.
+    pub fn project_context_with_tools(&self, tools: Vec<ToolSpec>) -> ProjectedContext {
         ProjectedContext {
             static_system_prompt: self.static_system_prompt.clone(),
-            tools: self.tools.clone(),
+            tools,
             prefix_hash: self.prefix_hash.clone(),
             cache_key_id: self.cache_key_id.clone(),
             messages: self.active_messages.clone(),
@@ -1185,7 +1182,7 @@ impl SessionStore {
                 let billed = usage.total_context_tokens();
                 if billed > 0 {
                     self.observe_provider_calibration(billed);
-                    self.last_usage_anchor = Some((self.active_messages.len(), billed));
+                    self.last_usage_anchor = Some((self.active_messages_est_tokens, billed));
                 }
             }
             SessionEntry::Message {
@@ -1223,8 +1220,6 @@ impl SessionStore {
                 self.active_messages.push(Arc::new(receipt_message.clone()));
                 self.checkpoint_index = Some(self.active_messages.len() - 1);
                 self.recompute_active_messages_est_tokens();
-                self.last_usage_anchor = None;
-                self.prev_calib_sample = None;
             }
             SessionEntry::Compaction {
                 summary_message,
@@ -1267,8 +1262,6 @@ impl SessionStore {
                 self.active_messages.extend(tail);
                 self.checkpoint_index = Some(head_len);
                 self.recompute_active_messages_est_tokens();
-                self.last_usage_anchor = None;
-                self.prev_calib_sample = None;
             }
             SessionEntry::ColdPrune {
                 keep_tail_count,
@@ -1299,8 +1292,6 @@ impl SessionStore {
                     self.strip_thinking_from(start);
                 }
                 self.recompute_active_messages_est_tokens();
-                self.last_usage_anchor = None;
-                self.prev_calib_sample = None;
             }
             SessionEntry::Custom {
                 kind,
@@ -1321,8 +1312,6 @@ impl SessionStore {
                     }
                     if self.strip_thinking_from(0) {
                         self.recompute_active_messages_est_tokens();
-                        self.last_usage_anchor = None;
-                        self.prev_calib_sample = None;
                     }
                 }
             }

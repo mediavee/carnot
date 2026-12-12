@@ -617,7 +617,11 @@ async fn try_semantic_llm_handoff(
 ) -> Option<(String, Usage)> {
     let req = {
         let s = session.lock().await;
-        let proj = s.project_context();
+        let wire_tools = crate::tool_search::effective_tools_for_provider(
+            tools.specs_ref(),
+            provider.supports_native_tool_search(),
+        );
+        let proj = s.project_context_with_tools(wire_tools);
         if proj.messages.len() < 2 {
             return None;
         }
@@ -646,14 +650,10 @@ async fn try_semantic_llm_handoff(
         // Reuse the warm conversation prefix verbatim (`system`, `tools`, `messages`, `cache_ttl`)
         // with `skip_tail_cache_write: true` so the existing prefix hits at 0.05x while the
         // discarded tail + compaction request pays 1.0x instead of 1.25x/2.0x cache-write.
-        let wire_tools = crate::tool_search::effective_tools_for_provider(
-            &tools.specs(),
-            provider.supports_native_tool_search(),
-        );
         ProviderRequest {
             model: config.model.clone(),
             static_system_prompt: proj.static_system_prompt,
-            tools: wire_tools,
+            tools: proj.tools,
             prefix_hash: proj.prefix_hash,
             session_id: proj.cache_key_id,
             diagnosis_session_id: Some(s.session_id.clone()),
@@ -1323,16 +1323,10 @@ pub(crate) async fn execute_model_compaction(
         &module_state_notes,
     );
 
-    let proj = s.project_context();
-    let folded_raw: u64 = proj
-        .messages
-        .iter()
-        .skip(keep_head)
-        .map(|m| m.estimated_tokens())
-        .sum();
+    let mut proj = s.project_context();
+    proj.messages.truncate(keep_head);
     let post_raw = proj
         .estimated_tokens()
-        .saturating_sub(folded_raw)
         .saturating_add(Message::user_text(summary.as_str()).estimated_tokens());
     let economics = CompactEconomics {
         current_ctx: s.effective_context_tokens(),

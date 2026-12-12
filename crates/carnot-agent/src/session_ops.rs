@@ -2,7 +2,7 @@
 //! manual compaction, and gated tool invocation helpers on [`Agent`].
 
 use crate::compaction::{CompactionMode, execute_compaction, hydrate_anchors_from_session};
-use crate::context::{clip_utf8_preview, estimate_context_breakdown, last_date_tag_in_messages};
+use crate::context::{clip_utf8_preview, last_date_tag_in_messages};
 use crate::{Agent, EventLog, EventStream, ForkSnapshot, add_cost_micros, tool_search};
 use carnot_ai::Provider;
 use carnot_core::{
@@ -69,46 +69,14 @@ impl Agent {
             .await
             .provider
             .supports_native_tool_search();
-        let live_wire_tools =
-            tool_search::effective_tools_for_provider(&self.tools.specs(), supports_native_ts);
-        let live_wire_hash = carnot_session::compute_wire_prefix_hash(
-            &loaded.static_system_prompt,
-            &live_wire_tools,
+        crate::check_loaded_prefix(
+            &mut loaded,
+            &self.tools,
+            supports_native_ts,
             &self.config.native_web,
+            &self.events,
+            "loaded",
         );
-        if let Ok(live_tools_hash) = carnot_session::compute_static_prefix_hash(
-            &loaded.static_system_prompt,
-            &live_wire_tools,
-        ) {
-            let prefix_changed = match loaded.wire_prefix_hash.as_deref() {
-                Some(saved_wire) => saved_wire != live_wire_hash,
-                None => live_tools_hash != loaded.prefix_hash,
-            };
-            let legacy_untracked_thinking = loaded.wire_prefix_hash.is_none()
-                && loaded
-                    .active_messages()
-                    .iter()
-                    .any(|m| m.has_signed_thinking());
-            if prefix_changed || legacy_untracked_thinking {
-                let old_hash = loaded.prefix_hash.clone();
-                if loaded
-                    .record_prefix_drift(&live_tools_hash, &live_wire_hash)
-                    .is_err()
-                {
-                    loaded.prefix_hash.clone_from(&live_tools_hash);
-                    loaded.strip_active_thinking();
-                }
-                if prefix_changed {
-                    self.events.push(AgentEvent::PrefixAudit {
-                        prefix_hash: live_tools_hash,
-                        stable: false,
-                        note: Some(format!(
-                            "session loaded with a different tool set or native_web config than saved header ({old_hash}); provider prompt cache will cold-start"
-                        )),
-                    });
-                }
-            }
-        }
         let sid = loaded.session_id.clone();
         let has_msgs = !loaded.active_messages().is_empty();
         let (hydrated_goal, hydrated_followups) =
@@ -294,15 +262,13 @@ impl Agent {
     pub fn tool_names(&self) -> (Vec<String>, Vec<String>) {
         let mut eager = Vec::new();
         let mut deferred = Vec::new();
-        for s in self.tools.specs() {
+        for s in self.tools.specs_ref() {
             if s.defer_loading {
-                deferred.push(s.name);
+                deferred.push(s.name.clone());
             } else {
-                eager.push(s.name);
+                eager.push(s.name.clone());
             }
         }
-        eager.sort_unstable();
-        deferred.sort_unstable();
         (eager, deferred)
     }
 
@@ -613,16 +579,18 @@ impl Agent {
             .await
             .provider
             .supports_native_tool_search();
-        let wire_tools =
-            tool_search::effective_tools_for_provider(&self.tools.specs(), supports_native_ts);
         let session = self.session.lock().await;
         let total = session.effective_context_tokens();
         if !session.has_provider_usage_anchor() {
             return (total, None);
         }
-        let proj = session.project_context();
-        let raw =
-            estimate_context_breakdown(&proj.static_system_prompt, &wire_tools, &proj.messages);
+        let mut cache = self.breakdown.lock().await;
+        let raw = cache.estimate(
+            &session.static_system_prompt,
+            &self.tools,
+            supports_native_ts,
+            session.active_messages(),
+        );
         (total, Some(raw.scaled_to(total)))
     }
 
@@ -676,9 +644,8 @@ impl Agent {
     pub async fn inspect_prompt(&self) -> crate::PromptInspection {
         let (eff_cfg, active_provider) = self.effective_config_and_provider().await;
         let native_tool_search = active_provider.supports_native_tool_search();
-        let all_specs = self.tools.specs();
-        let wire_tools =
-            crate::tool_search::effective_tools_for_provider(&all_specs, native_tool_search);
+        let all_specs = self.tools.specs_ref();
+        let wire_tools = tool_search::effective_tools_for_provider(all_specs, native_tool_search);
         let static_prompt = {
             let s = self.session.lock().await;
             s.static_system_prompt.clone()
@@ -721,13 +688,13 @@ impl Agent {
                 });
             }
         }
-        if !crate::tool_search::should_promote_deferred_directly(&all_specs, native_tool_search) {
+        if !tool_search::should_promote_deferred_directly(all_specs, native_tool_search) {
             let deferred_descs = self
                 .deferred_server_descriptions
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default();
-            if let Some(dir) = crate::tool_search::format_deferred_tools_directory(
+            if let Some(dir) = tool_search::format_deferred_tools_directory(
                 &self.tools.deferred_tools(),
                 &deferred_descs,
             ) {

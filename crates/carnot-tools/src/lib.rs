@@ -351,7 +351,12 @@ impl ToolRegistry {
     /// (`(defer_loading, name)`) with recursively sorted JSON schema keys so provider wire
     /// prefixes stay byte-identical regardless of module or async MCP registration order.
     pub fn specs(&self) -> Vec<ToolSpec> {
-        self.specs_cache.get_or_init(|| self.build_specs()).clone()
+        self.specs_ref().to_vec()
+    }
+
+    /// Borrows the canonical specs without copying every JSON schema.
+    pub fn specs_ref(&self) -> &[ToolSpec] {
+        self.specs_cache.get_or_init(|| self.build_specs())
     }
 
     fn build_specs(&self) -> Vec<ToolSpec> {
