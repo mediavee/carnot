@@ -161,11 +161,11 @@ impl OpenAiResponsesProvider {
                                         }
                                     }
                                 }
-                                input_items.push(json!({
-                                    "type": "function_call_output",
-                                    "call_id": tool_use_id,
-                                    "output": text_parts.join("\n"),
-                                }));
+                                input_items.push(Value::from_iter([
+                                    ("type", "function_call_output".into()),
+                                    ("call_id", Value::String(tool_use_id.clone())),
+                                    ("output", text_parts.join("\n").into()),
+                                ]));
                             }
                             _ => {}
                         }
@@ -176,13 +176,26 @@ impl OpenAiResponsesProvider {
                             "text": "Image(s) returned by the preceding tool call:"
                         })];
                         parts.extend(tool_bridge_images);
-                        input_items.push(json!({ "role": "user", "content": parts }));
+                        input_items.push(Value::from_iter([
+                            ("role", "user".into()),
+                            ("content", Value::Array(parts)),
+                        ]));
                     }
                     if !user_parts.is_empty() {
-                        input_items.push(json!({ "role": "user", "content": user_parts }));
+                        input_items.push(Value::from_iter([
+                            ("role", "user".into()),
+                            ("content", Value::Array(user_parts)),
+                        ]));
                     }
                 }
                 Role::Assistant => {
+                    let assistant_message = |parts| {
+                        Value::from_iter([
+                            ("type", "message".into()),
+                            ("role", "assistant".into()),
+                            ("content", Value::Array(parts)),
+                        ])
+                    };
                     let mut text_parts: Vec<Value> = Vec::new();
                     for b in &msg.content {
                         match b {
@@ -208,11 +221,8 @@ impl OpenAiResponsesProvider {
                                 id, name, input, ..
                             } => {
                                 if !text_parts.is_empty() {
-                                    input_items.push(json!({
-                                        "type": "message",
-                                        "role": "assistant",
-                                        "content": std::mem::take(&mut text_parts),
-                                    }));
+                                    input_items
+                                        .push(assistant_message(std::mem::take(&mut text_parts)));
                                 }
                                 input_items.push(json!({
                                     "type": "function_call",
@@ -225,11 +235,7 @@ impl OpenAiResponsesProvider {
                         }
                     }
                     if !text_parts.is_empty() {
-                        input_items.push(json!({
-                            "type": "message",
-                            "role": "assistant",
-                            "content": text_parts,
-                        }));
+                        input_items.push(assistant_message(text_parts));
                     }
                 }
             }
@@ -281,17 +287,17 @@ impl OpenAiResponsesProvider {
         }
 
         let store = compat.store.unwrap_or(false);
-        let mut body = json!({
-            "model": req.model,
-            "input": input_items,
-            "max_output_tokens": req.max_output_tokens,
-            "stream": true,
-            "store": store,
-        });
+        let mut body = Value::from_iter([
+            ("model", Value::String(req.model.clone())),
+            ("input", Value::Array(input_items)),
+            ("max_output_tokens", req.max_output_tokens.into()),
+            ("stream", true.into()),
+            ("store", store.into()),
+        ]);
 
         if let Some(m) = body.as_object_mut() {
             if !tools.is_empty() {
-                m.insert("tools".into(), json!(tools));
+                m.insert("tools".into(), Value::Array(tools));
                 if req.disable_tool_use {
                     m.insert("tool_choice".into(), json!("none"));
                 }

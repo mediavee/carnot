@@ -310,7 +310,9 @@ impl AnthropicProvider {
         }
         let mut final_messages: Vec<Value> = wire_messages
             .into_iter()
-            .map(|(role, blocks, _)| json!({"role": role, "content": blocks}))
+            .map(|(role, blocks, _)| {
+                Value::from_iter([("role", role.into()), ("content", Value::Array(blocks))])
+            })
             .collect();
 
         // Append ephemeral per-turn notes AFTER all `cache_control` breakpoints are placed so
@@ -340,7 +342,10 @@ impl AnthropicProvider {
                 {
                     arr.extend(note_blocks);
                 } else {
-                    final_messages.push(json!({"role": "user", "content": note_blocks}));
+                    final_messages.push(Value::from_iter([
+                        ("role", "user".into()),
+                        ("content", Value::Array(note_blocks)),
+                    ]));
                 }
             }
         }
@@ -349,13 +354,14 @@ impl AnthropicProvider {
             "model": req.model,
             "max_tokens": req.max_output_tokens,
             "stream": true,
-            "system": system_blocks,
-            "tools": tools_json,
-            "messages": final_messages,
         });
 
         if let Some(m) = body.as_object_mut() {
-            if req.disable_tool_use && !tools_json.is_empty() {
+            let disable_tools = req.disable_tool_use && !tools_json.is_empty();
+            m.insert("system".into(), Value::Array(system_blocks));
+            m.insert("tools".into(), Value::Array(tools_json));
+            m.insert("messages".into(), Value::Array(final_messages));
+            if disable_tools {
                 m.insert("tool_choice".into(), json!({ "type": "none" }));
             }
             if self.supports_effort(&req.model) {
@@ -512,12 +518,12 @@ fn encode_blocks(
                         }),
                     })
                     .collect();
-                Some(json!({
-                    "type": "tool_result",
-                    "tool_use_id": normalize_tool_call_id(tool_use_id),
-                    "content": inner,
-                    "is_error": is_error,
-                }))
+                Some(Value::from_iter([
+                    ("type", "tool_result".into()),
+                    ("tool_use_id", normalize_tool_call_id(tool_use_id).into()),
+                    ("content", Value::Array(inner)),
+                    ("is_error", (*is_error).into()),
+                ]))
             }
             ContentBlock::Image {
                 media_type,

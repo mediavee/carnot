@@ -88,10 +88,13 @@ impl OpenAiProvider {
             "system"
         };
 
-        let mut messages = vec![json!({
-            "role": sys_role,
-            "content": req.static_system_prompt,
-        })];
+        let message = |role: &str, content: Value| {
+            Value::from_iter([("role", role.into()), ("content", content)])
+        };
+        let mut messages = vec![message(
+            sys_role,
+            Value::String(req.static_system_prompt.clone()),
+        )];
         // Track wire index of the last emitted wire message for each `req.messages` index,
         // so `checkpoint_index` and Turn-1 (`idx == 0`) map accurately to wire positions.
         let mut msg_end_wire_idx: Vec<Option<usize>> = Vec::with_capacity(req.messages.len());
@@ -102,7 +105,7 @@ impl OpenAiProvider {
                 Role::System => {
                     let txt = msg.text_concat();
                     if !txt.is_empty() {
-                        messages.push(json!({"role": sys_role, "content": txt}));
+                        messages.push(message(sys_role, Value::String(txt)));
                     }
                 }
                 Role::User => {
@@ -140,11 +143,11 @@ impl OpenAiProvider {
                                 tool_use_id,
                                 compat.tool_call_id_format.as_deref(),
                             );
-                            messages.push(json!({
-                                "role": "tool",
-                                "tool_call_id": wire_tool_call_id,
-                                "content": text_parts.join("\n"),
-                            }));
+                            messages.push(Value::from_iter([
+                                ("role", "tool".into()),
+                                ("tool_call_id", wire_tool_call_id.into()),
+                                ("content", Value::String(text_parts.join("\n"))),
+                            ]));
                             pushed_tool = true;
                         }
                     }
@@ -156,7 +159,7 @@ impl OpenAiProvider {
                             "text": "Image(s) returned by the preceding tool call:"
                         })];
                         parts.extend(tool_bridge_images);
-                        messages.push(json!({"role": "user", "content": parts}));
+                        messages.push(message("user", Value::Array(parts)));
                     }
 
                     let has_user_image = msg
@@ -185,12 +188,12 @@ impl OpenAiProvider {
                             }
                         }
                         if !parts.is_empty() {
-                            messages.push(json!({"role": "user", "content": parts}));
+                            messages.push(message("user", Value::Array(parts)));
                         }
                     } else {
                         let txt = msg.text_concat();
                         if !txt.is_empty() || !pushed_tool {
-                            messages.push(json!({"role": "user", "content": txt}));
+                            messages.push(message("user", Value::String(txt)));
                         }
                     }
                 }
@@ -245,7 +248,9 @@ impl OpenAiProvider {
                         msg_end_wire_idx.push(None);
                         continue;
                     }
-                    let empty_content = if compat
+                    let content = if !txt.is_empty() {
+                        Value::String(txt)
+                    } else if compat
                         .empty_assistant_content_as_empty_string
                         .unwrap_or(false)
                     {
@@ -253,16 +258,13 @@ impl OpenAiProvider {
                     } else {
                         Value::Null
                     };
-                    let mut obj = json!({
-                        "role": "assistant",
-                        "content": if txt.is_empty() { empty_content } else { json!(txt) }
-                    });
+                    let mut obj = message("assistant", content);
                     if let Some(m) = obj.as_object_mut() {
                         if !reasoning_txt.is_empty() {
-                            m.insert("reasoning_content".into(), json!(reasoning_txt));
+                            m.insert("reasoning_content".into(), Value::String(reasoning_txt));
                         }
                         if !tool_calls.is_empty() {
-                            m.insert("tool_calls".into(), json!(tool_calls));
+                            m.insert("tool_calls".into(), Value::Array(tool_calls));
                         }
                     }
                     messages.push(obj);
@@ -317,10 +319,10 @@ impl OpenAiProvider {
         let mut body = json!({
             "model": req.model,
             "stream": true,
-            "messages": messages,
         });
 
         if let Some(m) = body.as_object_mut() {
+            m.insert("messages".into(), Value::Array(messages));
             m.insert(max_tokens_key.into(), json!(req.max_output_tokens));
             if compat.send_stream_options.unwrap_or(true) {
                 m.insert("stream_options".into(), json!({"include_usage": true}));
@@ -345,7 +347,7 @@ impl OpenAiProvider {
                 m.insert("reasoning".into(), json!({ "effort": effort_str }));
             }
             if !tools.is_empty() {
-                m.insert("tools".into(), json!(tools));
+                m.insert("tools".into(), Value::Array(tools));
                 if req.disable_tool_use {
                     m.insert("tool_choice".into(), json!("none"));
                 }

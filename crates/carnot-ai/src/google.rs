@@ -242,18 +242,13 @@ impl GoogleProvider {
                                 }
                             }
                         }
-                        let resp_obj = if *is_error {
-                            json!({ "error": text_out })
-                        } else {
-                            json!({ "output": text_out })
-                        };
-                        parts.push(json!({
-                            "functionResponse": {
-                                "id": tool_use_id,
-                                "name": fn_name,
-                                "response": resp_obj,
-                            }
-                        }));
+                        let key = if *is_error { "error" } else { "output" };
+                        let response = Value::from_iter([
+                            ("id", Value::String(tool_use_id.clone())),
+                            ("name", fn_name.into()),
+                            ("response", Value::from_iter([(key, text_out)])),
+                        ]);
+                        parts.push(Value::from_iter([("functionResponse", response)]));
                         parts.extend(inline_imgs);
                     }
                     ContentBlock::Opaque { .. } | ContentBlock::Text { .. } => {
@@ -273,7 +268,10 @@ impl GoogleProvider {
             {
                 prev_parts.extend(parts);
             } else {
-                contents.push(json!({ "role": role, "parts": parts }));
+                contents.push(Value::from_iter([
+                    ("role", role.into()),
+                    ("parts", Value::Array(parts)),
+                ]));
             }
         }
 
@@ -299,11 +297,11 @@ impl GoogleProvider {
             .filter(|t| !t.defer_loading)
             .map(|t| {
                 if sanitize {
-                    json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": sanitize_gemini_schema(&t.input_schema),
-                    })
+                    Value::from_iter([
+                        ("name", Value::String(t.name.clone())),
+                        ("description", Value::String(t.description.clone())),
+                        ("parameters", sanitize_gemini_schema(&t.input_schema)),
+                    ])
                 } else {
                     json!({
                         "name": t.name,
@@ -359,14 +357,18 @@ impl GoogleProvider {
             }
         }
 
-        let mut inner = json!({
-            "systemInstruction": { "parts": system_parts },
-            "contents": contents,
-            "generationConfig": gen_cfg,
-        });
+        let system = Value::from_iter([("parts", Value::Array(system_parts))]);
+        let mut inner = Value::from_iter([
+            ("systemInstruction", system),
+            ("contents", Value::Array(contents)),
+            ("generationConfig", gen_cfg),
+        ]);
         let mut tools_arr: Vec<Value> = Vec::new();
         if !decls.is_empty() {
-            tools_arr.push(json!({ "functionDeclarations": decls }));
+            tools_arr.push(Value::from_iter([(
+                "functionDeclarations",
+                Value::Array(decls),
+            )]));
         }
         if !req.disable_tool_use {
             if req.native_web.search && compat.supports_native_web_search.unwrap_or(false) {
@@ -400,13 +402,15 @@ impl GoogleProvider {
                 "carnot-{prefix_short}-{}",
                 SYNTHETIC_CALL_SEQ.fetch_add(1, Ordering::Relaxed)
             );
-            let mut env = json!({
-                "model": req.model,
-                "request": inner,
-                "requestType": compat.envelope_request_type.as_deref().unwrap_or("agent"),
-                "userAgent": compat.envelope_user_agent.as_deref().unwrap_or("carnot"),
-                "requestId": req_id,
-            });
+            let request_type = compat.envelope_request_type.as_deref().unwrap_or("agent");
+            let user_agent = compat.envelope_user_agent.as_deref().unwrap_or("carnot");
+            let mut env = Value::from_iter([
+                ("model", Value::String(req.model.clone())),
+                ("request", inner),
+                ("requestType", request_type.into()),
+                ("userAgent", user_agent.into()),
+                ("requestId", req_id.into()),
+            ]);
             if let Some(ref proj) = self.spec.project_id
                 && let Some(obj) = env.as_object_mut()
             {
