@@ -96,3 +96,21 @@ python3 benchmarks/summarize_harbor_run.py --table /tmp/harbor-carnot-base
 ```
 
 `CarnotHarborAgent` `--ak` options: `reasoning_effort`, `cache_ttl`, `profile`, `max_turns`, `max_cost_usd`, `codemode`, `subagent`, `web`, `lsp`, `memory`, `goal`, `goal_cmd`, `goal_max_iter`, `goal_model`.
+
+## 7. Local runtime and terminal rendering ($0)
+
+Build both CLI versions with the same Rust toolchain and release profile. Run from the checkout containing the benchmark.
+
+```bash
+cargo build --release --locked --bin carnot
+python3 benchmarks/bench_runtime.py /path/to/baseline/carnot target/release/carnot
+env -u NO_COLOR TERM=xterm-256color cargo test --release -p carnot-tui stream_redraw -- --ignored --nocapture
+```
+
+The Python benchmark runs each binary in its own temporary workspace with the offline `faux` provider. It alternates binary order, discards three warmups and reports median wall time over 15 RPC calls. It compares complete tool results and statistics across binaries. Tool timings cover a prompt, the tool call and the final reply. They exclude process startup, session loading and model latency.
+
+- `Read` requests eight lines 90% into a file. `Grep` returns the middle match with three lines of context. Both use two files of about 2 MB, one with a million short lines and one with 25,000 mostly 80-byte lines.
+- `ReadTranscript` fetches two messages from a compacted journal of 2,048 messages. Text searches still inspect all eligible messages to count matches after secret redaction.
+- `get_session_stats` repeats the same request after a large source-code prompt. The first call populates the category estimates.
+
+The terminal benchmark renders 64 Markdown fragments after 10, 100 and 1,000 turns on a 120 × 40 Ratatui test backend. It verifies the final screen against a full redraw after resizing. For an older baseline, copy the same test module into its TUI crate before running the command. Physical terminal I/O is outside this measurement.
