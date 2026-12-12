@@ -3,11 +3,11 @@
 use crate::TuiLaunchInfo;
 use crate::editor::PromptEditor;
 use crate::format::{detect_git_branch, extract_edit_diff};
+use crate::render::TranscriptCache;
 use crate::theme::Palette;
 use carnot::display::{clip_one_line, fmt_tokens, shorten_path, summarize_tool_call};
 use carnot::{Agent, AgentEvent, ReasoningEffort, RunOutcome, UserQuestion, UserQuestionAnswer};
 use crossterm::event::Event;
-use ratatui::text::Line;
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -301,9 +301,7 @@ pub(crate) struct TuiApp {
 
     // Transcript + cached lines
     pub(crate) items: Vec<TranscriptItem>,
-    pub(crate) cached_lines: Vec<Line<'static>>,
-    pub(crate) cache_width: usize,
-    pub(crate) cache_dirty: bool,
+    pub(crate) transcript_cache: TranscriptCache,
     pub(crate) scroll_offset: usize,
     pub(crate) auto_follow: bool,
     pub(crate) last_viewport_height: usize,
@@ -374,9 +372,7 @@ impl TuiApp {
             total_turns: m.turns,
             workers: std::collections::BTreeMap::new(),
             items: Vec::new(),
-            cached_lines: Vec::new(),
-            cache_width: 0,
-            cache_dirty: true,
+            transcript_cache: TranscriptCache::default(),
             scroll_offset: 0,
             auto_follow: true,
             last_viewport_height: 20,
@@ -404,6 +400,21 @@ impl TuiApp {
         self.running || self.compacting || self.workers.values().any(|w| w.state == "running")
     }
 
+    pub(crate) fn clear_transcript(&mut self) {
+        self.items.clear();
+        self.transcript_cache = TranscriptCache::default();
+        self.scroll_offset = 0;
+        self.auto_follow = true;
+    }
+
+    fn tool_mut(&mut self, call_id: &str) -> Option<&mut TranscriptItem> {
+        let index = self.items.iter().rposition(
+            |it| matches!(it, TranscriptItem::Tool { call_id: id, .. } if id == call_id),
+        )?;
+        self.transcript_cache.redraw.insert(index);
+        self.items.get_mut(index)
+    }
+
     pub(crate) fn push_notice(
         &mut self,
         kind: NoticeKind,
@@ -415,7 +426,6 @@ impl TuiApp {
             title: title.into(),
             body,
         });
-        self.cache_dirty = true;
     }
 
     pub(crate) fn finalize_open_thinking(&mut self) {
@@ -427,7 +437,6 @@ impl TuiApp {
             && duration_ms.is_none()
         {
             *duration_ms = Some(started_at.elapsed().as_millis() as u64);
-            self.cache_dirty = true;
         }
     }
 
@@ -452,16 +461,15 @@ impl TuiApp {
                         duration_ms: None,
                     });
                 }
-                self.cache_dirty = true;
             }
             AgentEvent::TextDelta { delta } => {
                 self.finalize_open_thinking();
                 if let Some(TranscriptItem::Assistant { text }) = self.items.last_mut() {
                     text.push_str(&delta);
+                    self.transcript_cache.redraw.insert(self.items.len() - 1);
                 } else {
                     self.items.push(TranscriptItem::Assistant { text: delta });
                 }
-                self.cache_dirty = true;
             }
             AgentEvent::ToolStart {
                 call_id,
@@ -483,15 +491,9 @@ impl TuiApp {
                     output_preview: String::new(),
                     edit_diff,
                 });
-                self.cache_dirty = true;
             }
             AgentEvent::ToolUpdate { call_id, message } => {
-                if let Some(TranscriptItem::Tool { progress, .. }) = self
-                    .items
-                    .iter_mut()
-                    .rev()
-                    .find(|it| matches!(it, TranscriptItem::Tool { call_id: id, .. } if id == &call_id))
-                {
+                if let Some(TranscriptItem::Tool { progress, .. }) = self.tool_mut(&call_id) {
                     let formatted: String = message
                         .lines()
                         .filter(|l| !l.trim().is_empty())
@@ -501,7 +503,6 @@ impl TuiApp {
                         .join("\n");
                     if !formatted.is_empty() {
                         *progress = Some(formatted);
-                        self.cache_dirty = true;
                     }
                 }
             }
@@ -518,9 +519,8 @@ impl TuiApp {
                     output_preview: prev,
                     progress,
                     ..
-                }) = self.items.iter_mut().rev().find(
-                    |it| matches!(it, TranscriptItem::Tool { call_id: id, .. } if id == &call_id),
-                ) {
+                }) = self.tool_mut(&call_id)
+                {
                     *status = if is_error {
                         ToolStatus::Error
                     } else {
@@ -546,7 +546,6 @@ impl TuiApp {
                         edit_diff: None,
                     });
                 }
-                self.cache_dirty = true;
             }
             AgentEvent::CompactionApplied {
                 mode,
@@ -642,7 +641,6 @@ impl TuiApp {
                 self.cache_hit_pct = metrics.cache_hit_rate() * 100.0;
                 self.cache_breaks = metrics.cache_breaks;
                 self.total_turns = metrics.turns;
-                self.cache_dirty = true;
             }
             AgentEvent::Error { message } => {
                 self.finalize_open_thinking();

@@ -12,20 +12,66 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
+use std::collections::BTreeSet;
 use std::time::Duration;
 
+#[derive(Default)]
+pub(crate) struct TranscriptCache {
+    pub(crate) lines: Vec<Line<'static>>,
+    // Exclusive line offsets, including each item's leading separator.
+    ends: Vec<usize>,
+    pub(crate) redraw: BTreeSet<usize>,
+    layout: (usize, bool, bool),
+}
+
+impl TranscriptCache {
+    fn replace(&mut self, index: usize, start: usize, lines: &mut Vec<Line<'static>>) {
+        if index == self.ends.len() {
+            self.lines.append(lines);
+            self.ends.push(self.lines.len());
+            return;
+        }
+
+        let end = self.ends[index];
+        let new_end = start + lines.len();
+        if new_end != end {
+            for offset in &mut self.ends[index..] {
+                *offset = *offset - end + new_end;
+            }
+        }
+        self.lines.splice(start..end, lines.drain(..));
+    }
+}
+
 impl TuiApp {
-    pub(crate) fn rebuild_transcript_cache(&mut self, width: usize) {
+    fn refresh_transcript_cache(&mut self, width: usize) {
+        let cache = &mut self.transcript_cache;
+        let layout = (width, self.show_thinking, self.expand_tools);
+        if cache.layout != layout {
+            *cache = TranscriptCache {
+                layout,
+                ..TranscriptCache::default()
+            };
+        }
+
         let content_w = width.saturating_sub(2).max(20);
         let p = &self.palette;
         let spin = SPINNER[self.spinner_frame % SPINNER.len()];
         let mut lines: Vec<Line<'static>> = Vec::new();
 
-        for item in &self.items {
-            if !lines.is_empty() {
+        // New items are implicit. Animated items schedule themselves for the next frame.
+        let cached = cache.ends.len();
+        let redraw = std::mem::take(&mut cache.redraw);
+        for index in redraw
+            .range(..cached)
+            .copied()
+            .chain(cached..self.items.len())
+        {
+            let start = if index == 0 { 0 } else { cache.ends[index - 1] };
+            if start != 0 {
                 lines.push(Line::default());
             }
-            match item {
+            match &self.items[index] {
                 TranscriptItem::User { text } => {
                     let bar = Span::styled("┃ ", p.accent_bold());
                     let msg_style = if p.color {
@@ -60,6 +106,9 @@ impl TuiApp {
                     let ms = duration_ms.unwrap_or_else(|| started_at.elapsed().as_millis() as u64);
                     let secs = format!("{:.1}s", ms as f64 / 1000.0);
                     let active = duration_ms.is_none();
+                    if active {
+                        cache.redraw.insert(index);
+                    }
                     if self.show_thinking {
                         let icon = if active { spin } else { "◇" };
                         lines.push(Line::from(vec![
@@ -96,6 +145,7 @@ impl TuiApp {
                 } => {
                     let (icon, icon_style, dur_text) = match status {
                         ToolStatus::Running => {
+                            cache.redraw.insert(index);
                             let ms = started_at.elapsed().as_millis();
                             (spin, p.warning(), format!("{:.1}s", ms as f64 / 1000.0))
                         }
@@ -216,11 +266,8 @@ impl TuiApp {
                     }
                 }
             }
+            cache.replace(index, start, &mut lines);
         }
-
-        self.cached_lines = lines;
-        self.cache_width = width;
-        self.cache_dirty = false;
     }
 
     pub(crate) fn draw(&mut self, frame: &mut Frame<'_>) {
@@ -325,24 +372,9 @@ impl TuiApp {
             return;
         }
 
-        let width = area.width as usize;
-        let has_active_spinner = self.items.iter().any(|it| {
-            matches!(
-                it,
-                TranscriptItem::Tool {
-                    status: ToolStatus::Running,
-                    ..
-                } | TranscriptItem::Thinking {
-                    duration_ms: None,
-                    ..
-                }
-            )
-        });
-        if self.cache_dirty || self.cache_width != width || has_active_spinner {
-            self.rebuild_transcript_cache(width);
-        }
+        self.refresh_transcript_cache(area.width as usize);
 
-        let total = self.cached_lines.len();
+        let total = self.transcript_cache.lines.len();
         let view_h = area.height as usize;
         let max_scroll = total.saturating_sub(view_h);
         if self.auto_follow || self.scroll_offset > max_scroll {
@@ -350,7 +382,7 @@ impl TuiApp {
         }
 
         let end = (self.scroll_offset + view_h).min(total);
-        let visible = self.cached_lines[self.scroll_offset..end].to_vec();
+        let visible = self.transcript_cache.lines[self.scroll_offset..end].to_vec();
         frame.render_widget(Paragraph::new(visible), area);
 
         if total > view_h {

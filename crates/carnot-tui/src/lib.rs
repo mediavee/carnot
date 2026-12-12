@@ -350,9 +350,6 @@ pub async fn run_tui(agent: Arc<Agent>, launch: TuiLaunchInfo) -> i32 {
                 UiMsg::Term(Event::Mouse(mouse)) => {
                     app.handle_mouse(mouse);
                 }
-                UiMsg::Term(Event::Resize(_, _)) => {
-                    app.cache_dirty = true;
-                }
                 UiMsg::Term(_) => {}
                 UiMsg::Agent(ev) => {
                     app.handle_agent_event(ev);
@@ -510,11 +507,9 @@ mod tests {
     use ratatui::backend::TestBackend;
     use std::time::Instant;
 
-    #[tokio::test]
-    async fn tui_renders_all_views_and_modals_without_panic() {
-        let dir = std::env::temp_dir().join(format!("carnot-tui-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let agent = CarnotBuilder::new(dir.clone())
+    async fn test_app(dir: &std::path::Path) -> TuiApp {
+        let _ = std::fs::create_dir_all(dir);
+        let agent = CarnotBuilder::new(dir.to_path_buf())
             .provider_name("faux")
             .persist_session(false)
             .sandbox(false)
@@ -524,7 +519,7 @@ mod tests {
             .0;
 
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut app = TuiApp::new(
+        TuiApp::new(
             agent,
             TuiLaunchInfo {
                 default_provider: "faux".into(),
@@ -534,14 +529,10 @@ mod tests {
             },
             tx,
         )
-        .await;
+        .await
+    }
 
-        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test backend");
-
-        // 1. Welcome state
-        terminal.draw(|f| app.draw(f)).expect("draw welcome");
-
-        // 2. Rich transcript (user + thinking + tool with Edit diff + markdown assistant)
+    fn append_turn(app: &mut TuiApp) {
         app.items.push(TranscriptItem::User {
             text: "Refactor `main.rs` and add tests".into(),
         });
@@ -564,7 +555,62 @@ mod tests {
         app.items.push(TranscriptItem::Assistant {
             text: "## Done\n\nUpdated `src/main.rs`:\n\n```rust\nfn main() { println!(\"ok\"); }\n```\n\n| File | Status |\n|---|---|\n| main.rs | OK |".into(),
         });
-        app.cache_dirty = true;
+    }
+
+    #[tokio::test]
+    #[ignore = "cargo test -p carnot-tui --release stream_redraw -- --ignored --nocapture"]
+    async fn stream_redraw() {
+        let dir = std::env::temp_dir().join(format!("carnot-tui-bench-{}", std::process::id()));
+        for turns in [10, 100, 1000] {
+            let mut app = test_app(&dir).await;
+            for _ in 0..turns {
+                append_turn(&mut app);
+            }
+            app.push_notice(NoticeKind::Info, "Streaming", None);
+            app.running = true;
+            let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("test backend");
+            terminal.draw(|f| app.draw(f)).expect("warm up");
+
+            let start = Instant::now();
+            for i in 1..=64 {
+                app.handle_agent_event(carnot::AgentEvent::TextDelta {
+                    delta: format!("Step **{i}**: checked `src/main.rs` ✓\n"),
+                });
+                terminal.draw(|f| app.draw(f)).expect("stream");
+            }
+            let elapsed = start.elapsed();
+            let screen = terminal.backend().buffer().clone();
+            assert!(
+                terminal
+                    .backend()
+                    .to_string()
+                    .contains("Step 64: checked  src/main.rs  ✓"),
+                "missing final delta after {turns} turns"
+            );
+            terminal.backend_mut().resize(80, 40);
+            terminal.draw(|f| app.draw(f)).expect("resize");
+            terminal.backend_mut().resize(120, 40);
+            terminal.draw(|f| app.draw(f)).expect("full redraw");
+            assert_eq!(terminal.backend().buffer(), &screen, "{turns} turns");
+            eprintln!(
+                "{turns} turns, {} lines, 64 redraws in {elapsed:?}",
+                app.scroll_offset + app.last_viewport_height
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tui_renders_all_views_and_modals_without_panic() {
+        let dir = std::env::temp_dir().join(format!("carnot-tui-test-{}", std::process::id()));
+        let mut app = test_app(&dir).await;
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("test backend");
+
+        // 1. Welcome state
+        terminal.draw(|f| app.draw(f)).expect("draw welcome");
+
+        // 2. Rich transcript (user + thinking + tool with Edit diff + markdown assistant)
+        append_turn(&mut app);
         terminal.draw(|f| app.draw(f)).expect("draw transcript");
 
         // 3. Slash autocomplete popup
