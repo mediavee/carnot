@@ -9,40 +9,29 @@ use std::borrow::Cow;
 /// buffer so streaming callers never stall waiting for a trailing `\n`; [`SseDecoder`] pairs this
 /// with a `skip_lf` flag that consumes a following `\n` if one arrives in the next chunk.
 pub fn find_frame_end(buf: &[u8]) -> Option<(usize, usize)> {
-    let mut i = 0;
-    while i + 1 < buf.len() {
-        match (buf[i], buf[i + 1]) {
-            (b'\n', b'\n') => return Some((i, 2)),
-            (b'\n' | b'\r', b'\r') => {
-                let delim = if i + 2 < buf.len() && buf[i + 2] == b'\n' {
-                    3
-                } else {
-                    2
-                };
-                return Some((i, delim));
-            }
-            (b'\r', b'\n') => {
-                if i + 2 < buf.len() {
-                    if buf[i + 2] == b'\n' {
-                        return Some((i, 3));
-                    }
-                    if buf[i + 2] == b'\r' {
-                        let delim = if i + 3 < buf.len() && buf[i + 3] == b'\n' {
-                            4
-                        } else {
-                            3
-                        };
-                        return Some((i, delim));
-                    }
-                }
-                i += 2;
-                continue;
-            }
-            _ => {}
+    let mut from = 0;
+    while let Some((start, end)) = next_eol(buf, from) {
+        let second = eol_len(&buf[end..]);
+        if second > 0 {
+            return Some((start, end - start + second));
         }
-        i += 1;
+        from = end;
     }
     None
+}
+
+fn eol_len(bytes: &[u8]) -> usize {
+    match bytes {
+        [b'\r', b'\n', ..] => 2,
+        [b'\r' | b'\n', ..] => 1,
+        _ => 0,
+    }
+}
+
+/// Byte range of the next line ending, treating CRLF as a single separator.
+fn next_eol(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    let start = from + memchr::memchr2(b'\r', b'\n', &bytes[from..])?;
+    Some((start, start + eol_len(&bytes[start..])))
 }
 
 /// Splits SSE text on any WHATWG line ending (`\r\n`, `\n`, or standalone `\r`).
@@ -53,18 +42,9 @@ fn sse_lines(text: &str) -> impl Iterator<Item = &str> {
         if pos >= bytes.len() {
             return None;
         }
-        let start = pos;
-        while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
-            pos += 1;
-        }
-        let line = &text[start..pos];
-        if pos < bytes.len() {
-            if bytes[pos] == b'\r' && pos + 1 < bytes.len() && bytes[pos + 1] == b'\n' {
-                pos += 2;
-            } else {
-                pos += 1;
-            }
-        }
+        let (end, next) = next_eol(bytes, pos).unwrap_or((bytes.len(), bytes.len()));
+        let line = &text[pos..end];
+        pos = next;
         Some(line)
     })
 }
@@ -76,6 +56,13 @@ pub fn field_value<'a>(line: &'a str, field: &str) -> Option<&'a str> {
     Some(rest.strip_prefix(' ').unwrap_or(rest))
 }
 
+fn decode(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => String::from_utf8_lossy(bytes),
+    }
+}
+
 /// One event: the lines between two blank lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseEvent<'a> {
@@ -84,9 +71,7 @@ pub struct SseEvent<'a> {
 
 impl<'a> SseEvent<'a> {
     fn from_bytes(bytes: &'a [u8]) -> Self {
-        Self {
-            raw: String::from_utf8_lossy(bytes),
-        }
+        Self { raw: decode(bytes) }
     }
 
     /// The undecoded event text.
@@ -192,29 +177,15 @@ impl SseDecoder {
     pub fn next_line(&mut self) -> Option<Cow<'_, str>> {
         self.consume_pending_lf();
         let from = self.scanned.max(self.head);
-        let Some(offset) = self.buf[from..]
-            .iter()
-            .position(|&b| b == b'\n' || b == b'\r')
-        else {
+        let Some((end, next)) = next_eol(&self.buf, from) else {
             self.scanned = self.buf.len();
             return None;
         };
         let start = self.head;
-        let end = from + offset;
-        if self.buf[end] == b'\r' {
-            if end + 1 < self.buf.len() && self.buf[end + 1] == b'\n' {
-                self.head = end + 2;
-                self.skip_lf = false;
-            } else {
-                self.head = end + 1;
-                self.skip_lf = true;
-            }
-        } else {
-            self.head = end + 1;
-            self.skip_lf = false;
-        }
+        self.skip_lf = self.buf[next - 1] == b'\r';
+        self.head = next;
         self.scanned = self.head;
-        Some(String::from_utf8_lossy(&self.buf[start..end]))
+        Some(decode(&self.buf[start..end]))
     }
 
     /// At end of stream, the trailing bytes no terminator followed, as a final event.

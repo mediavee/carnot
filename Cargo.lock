@@ -344,6 +344,7 @@ dependencies = [
 name = "carnot-core"
 version = "0.2.0"
 dependencies = [
+ "memchr",
  "reqwest",
  "rustix",
  "serde",
