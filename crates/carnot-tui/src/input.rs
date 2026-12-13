@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 impl TuiApp {
     pub(crate) fn scroll_up(&mut self, lines: usize) {
         let max_scroll = self
-            .cached_lines
+            .transcript_cache
+            .lines
             .len()
             .saturating_sub(self.last_viewport_height);
         if self.auto_follow {
@@ -21,7 +22,8 @@ impl TuiApp {
 
     pub(crate) fn scroll_down(&mut self, lines: usize) {
         let max_scroll = self
-            .cached_lines
+            .transcript_cache
+            .lines
             .len()
             .saturating_sub(self.last_viewport_height);
         self.scroll_offset = (self.scroll_offset + lines).min(max_scroll);
@@ -33,7 +35,8 @@ impl TuiApp {
     pub(crate) fn jump_bottom(&mut self) {
         self.auto_follow = true;
         let max_scroll = self
-            .cached_lines
+            .transcript_cache
+            .lines
             .len()
             .saturating_sub(self.last_viewport_height);
         self.scroll_offset = max_scroll;
@@ -129,12 +132,10 @@ impl TuiApp {
                 }
                 KeyCode::Char('t') => {
                     self.show_thinking = !self.show_thinking;
-                    self.cache_dirty = true;
                     return false;
                 }
                 KeyCode::Char('o') => {
                     self.expand_tools = !self.expand_tools;
-                    self.cache_dirty = true;
                     return false;
                 }
                 KeyCode::Char('p') if !self.running => {
@@ -142,10 +143,7 @@ impl TuiApp {
                     return false;
                 }
                 KeyCode::Char('l') => {
-                    self.items.clear();
-                    self.scroll_offset = 0;
-                    self.auto_follow = true;
-                    self.cache_dirty = true;
+                    self.clear_transcript();
                     return false;
                 }
                 KeyCode::Char('j') => {

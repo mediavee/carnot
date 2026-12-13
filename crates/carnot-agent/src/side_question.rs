@@ -99,10 +99,15 @@ impl Agent {
             .and_then(|p| p.msg_count.checked_sub(1))
             .or(*self.inherited_tail.lock().await);
 
-        let proj = {
-            let s = self.session.lock().await;
-            s.project_context()
-        };
+        let wire_tools = tool_search::effective_tools_for_provider(
+            self.tools.specs_ref(),
+            active_provider.supports_native_tool_search(),
+        );
+        let proj = self
+            .session
+            .lock()
+            .await
+            .project_context_with_tools(wire_tools);
         let mut messages = proj.messages;
         // If invoked while a tool wave is still executing, trim any trailing Assistant tool_use
         // message that does not yet have its matching ToolResult so providers never reject the
@@ -120,14 +125,10 @@ impl Agent {
             trimmed,
         ))));
 
-        let wire_tools = tool_search::effective_tools_for_provider(
-            &self.tools.specs(),
-            active_provider.supports_native_tool_search(),
-        );
         let req = ProviderRequest {
             model: eff_cfg.model.clone(),
             static_system_prompt: proj.static_system_prompt,
-            tools: wire_tools,
+            tools: proj.tools,
             prefix_hash: proj.prefix_hash,
             session_id: proj.cache_key_id,
             diagnosis_session_id: Some(format!("btw-{}", uuid::Uuid::now_v7())),

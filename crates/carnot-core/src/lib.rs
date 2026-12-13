@@ -181,32 +181,37 @@ pub struct Message {
     pub content: Vec<ContentBlock>,
 }
 
-/// Content-aware, single-pass token estimator (~2 GB/s, zero allocation).
+/// Content-aware, single-pass token estimator (zero allocation).
 ///
 /// Distinguishes ASCII prose (~4.0 B/tok), dense code/JSON/digits/punctuation (~2.4 B/tok),
 /// and multi-byte UTF-8 / CJK / accented text (~1.8 B/tok) so compaction and context budgets
 /// stay accurate on JSON logs, source code, and non-ASCII prompts before provider calibration.
 pub fn estimate_text_tokens(text: &str) -> u64 {
-    if text.is_empty() {
-        return 0;
-    }
-    let mut prose_bytes: u64 = 0;
-    let mut dense_bytes: u64 = 0;
-    let mut non_ascii_bytes: u64 = 0;
-    for &b in text.as_bytes() {
-        if b >= 0x80 {
-            non_ascii_bytes += 1;
-        } else if b.is_ascii_alphabetic() || b == b' ' {
-            prose_bytes += 1;
-        } else {
-            dense_bytes += 1;
+    const WEIGHTS: [u8; 256] = {
+        let mut weights = [0; 256];
+        let mut i = 0;
+        while i < weights.len() {
+            let b = i as u8;
+            weights[i] = if !b.is_ascii() {
+                55
+            } else if b.is_ascii_alphabetic() || b == b' ' {
+                25
+            } else {
+                42
+            };
+            i += 1;
         }
-    }
-    let weighted = prose_bytes
-        .saturating_mul(25)
-        .saturating_add(dense_bytes.saturating_mul(42))
-        .saturating_add(non_ascii_bytes.saturating_mul(55));
-    weighted.div_ceil(100).max(1)
+        weights
+    };
+    // A MiB at the highest weight fits in u32. Saturate once per chunk, round only at the end.
+    text.as_bytes()
+        .chunks(1 << 20)
+        .map(|chunk| {
+            let sum: u32 = chunk.iter().map(|&b| u32::from(WEIGHTS[b as usize])).sum();
+            u64::from(sum)
+        })
+        .fold(0, u64::saturating_add)
+        .div_ceil(100)
 }
 
 impl Message {

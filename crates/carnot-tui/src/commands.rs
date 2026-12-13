@@ -140,10 +140,7 @@ impl TuiApp {
         match verb {
             "exit" | "quit" | "q" => return true,
             "clear" => {
-                self.items.clear();
-                self.scroll_offset = 0;
-                self.auto_follow = true;
-                self.cache_dirty = true;
+                self.clear_transcript();
             }
             "help" | "h" => {
                 let body = [
@@ -199,7 +196,6 @@ impl TuiApp {
             }
             "thinking" => {
                 self.show_thinking = !self.show_thinking;
-                self.cache_dirty = true;
                 self.push_notice(
                     NoticeKind::Info,
                     format!(
@@ -606,7 +602,6 @@ impl TuiApp {
         self.items.push(TranscriptItem::User {
             text: prompt.clone(),
         });
-        self.cache_dirty = true;
         self.auto_follow = true;
         self.running = true;
         self.turn_started_at = Some(Instant::now());

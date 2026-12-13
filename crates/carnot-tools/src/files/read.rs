@@ -218,8 +218,8 @@ impl Tool for ReadTool {
                     }
                 };
 
-                let all_lines: Vec<&str> = content.lines().collect();
-                let total_lines = all_lines.len();
+                let total_lines = memchr::memchr_iter(b'\n', content.as_bytes()).count()
+                    + usize::from(!content.is_empty() && !content.ends_with('\n'));
 
                 // Explicit outline or auto-outline large source files on a bare Read (no offset/limit/symbol/fresh)
                 let do_outline = want_outline
@@ -253,20 +253,24 @@ impl Tool for ReadTool {
                         )));
                     }
                     let mut rendered = String::new();
-                    let mut viewed_spans: Vec<(usize, &[&str])> = Vec::with_capacity(4);
+                    let mut viewed_spans = Vec::with_capacity(4);
                     for (idx, (s_line, e_line)) in spans.iter().take(4).enumerate() {
                         if idx > 0 {
                             rendered.push_str("\n---\n");
                         }
                         let s = (*s_line).max(1).min(total_lines);
                         let e = (*e_line).max(s).min(total_lines);
-                        let span_lines = &all_lines[s - 1..e];
-                        viewed_spans.push((s, span_lines));
+                        let span_lines: Vec<_> = lines_from(&content, s - 1).take(e - s + 1).collect();
                         for (i, line) in span_lines.iter().enumerate() {
                             let _ = writeln!(rendered, "{}\t{line}", s + i);
                         }
+                        viewed_spans.push((s, span_lines));
                     }
                     if !suppress_tracking {
+                        let viewed_spans: Vec<_> = viewed_spans
+                            .iter()
+                            .map(|(s, lines)| (*s, lines.as_slice()))
+                            .collect();
                         tracker
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -304,12 +308,8 @@ impl Tool for ReadTool {
                     .saturating_add(max_lines.saturating_sub(1))
                     .min(total_lines);
 
-                let slice_lines = &all_lines[start.saturating_sub(1)..end];
-                let raw_slice = slice_lines.join("\n");
+                let slice_lines: Vec<_> = lines_from(&content, start - 1).take(max_lines).collect();
                 let is_full_file = start == 1 && end == total_lines;
-                let has_truncated_line = slice_lines.iter().any(|l| {
-                    l.len() > MAX_RENDERED_LINE_CHARS && l.chars().count() > MAX_RENDERED_LINE_CHARS
-                });
 
                 // Check disk-coherent ReadTracker on raw unnumbered lines (skipped when called
                 // internally by CodeMode so scripts always get real text and never poison model view).
@@ -317,14 +317,11 @@ impl Tool for ReadTool {
                 // viewed (plus `disk_hash`) so `Edit(start_line, end_line)` can never silently
                 // clobber unseen characters past column 2000.
                 if !suppress_tracking {
-                    if has_truncated_line {
+                    if slice_lines.iter().any(|l| is_truncated(l)) {
                         let untruncated: Vec<(usize, &str)> = slice_lines
                             .iter()
                             .enumerate()
-                            .filter(|(_, l)| {
-                                l.len() <= MAX_RENDERED_LINE_CHARS
-                                    || l.chars().count() <= MAX_RENDERED_LINE_CHARS
-                            })
+                            .filter(|(_, l)| !is_truncated(l))
                             .map(|(i, l)| (start + i, *l))
                             .collect();
                         tracker
@@ -332,6 +329,7 @@ impl Tool for ReadTool {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .record_partial_read(&path, content.as_bytes(), &untruncated);
                     } else {
+                        let raw_slice = slice_lines.join("\n");
                         let delta = if fresh {
                             ReadDelta::FullNeeded
                         } else {
@@ -383,8 +381,9 @@ impl Tool for ReadTool {
 
                 // Format compact `N\ttext` numbered lines (zero padding bloat!) with per-line cap so
                 // 500 KB minified JS/JSON lines cannot blow the context window in one Read call.
-                let mut rendered =
-                    String::with_capacity(raw_slice.len().saturating_add(slice_lines.len() * 8));
+                let mut rendered = String::with_capacity(
+                    slice_lines.iter().map(|l| l.len().min(MAX_RENDERED_LINE_CHARS) + 8).sum(),
+                );
                 {
                     for (i, l) in slice_lines.iter().enumerate() {
                         if i > 0 {
@@ -434,6 +433,29 @@ impl Tool for ReadTool {
             })?
         })
     }
+}
+
+fn is_truncated(line: &str) -> bool {
+    line.len() > MAX_RENDERED_LINE_CHARS && line.chars().nth(MAX_RENDERED_LINE_CHARS).is_some()
+}
+
+/// Count newlines in bulk for deep offsets. Only slice at a newline, since a block can split UTF-8.
+fn lines_from(content: &str, mut skip: usize) -> std::str::Lines<'_> {
+    if skip == 0 {
+        return content.lines();
+    }
+    let mut offset = 0;
+    for block in content.as_bytes().chunks(8192) {
+        let mut breaks = memchr::memchr_iter(b'\n', block);
+        let count = breaks.clone().count();
+        if skip <= count {
+            let pos = breaks.nth(skip - 1).expect("counted newline");
+            return content[offset + pos + 1..].lines();
+        }
+        skip -= count;
+        offset += block.len();
+    }
+    "".lines()
 }
 
 /// On-demand structural directory outline (zero Turn-1 cost!).

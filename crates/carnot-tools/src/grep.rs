@@ -457,9 +457,10 @@ impl ClippedLine {
 }
 
 fn clip_line(line: &str) -> (std::borrow::Cow<'_, str>, bool) {
-    if line.chars().count() > MAX_LINE_CHARS {
-        let s: String = line.chars().take(MAX_LINE_CHARS).collect();
-        (format!("{s}...").into(), true)
+    if line.len() > MAX_LINE_CHARS
+        && let Some((end, _)) = line.char_indices().nth(MAX_LINE_CHARS)
+    {
+        (format!("{}...", &line[..end]).into(), true)
     } else {
         (line.into(), false)
     }
@@ -598,6 +599,7 @@ struct SearchState<'a> {
 struct Candidate {
     file: usize,
     line_no: usize,
+    line_start: usize,
     line: ClippedLine,
     is_def: bool,
 }
@@ -709,14 +711,17 @@ impl SearchState<'_> {
     fn record_hit_file(&mut self, open_path: &Path, display_path: &Path, text: &str, first: usize) {
         let mut context = BTreeMap::new();
         if self.context > 0 {
-            let lines: Vec<&str> = text.lines().collect();
             for c in &self.candidates[first..] {
                 let lo = c.line_no.saturating_sub(self.context).max(1);
-                let hi = (c.line_no + self.context).min(lines.len());
-                for ln in lo..=hi {
+                // The first preceding newline ends the line immediately before the match.
+                let start = memchr::memrchr_iter(b'\n', &text.as_bytes()[..c.line_start])
+                    .nth(self.context)
+                    .map_or(0, |i| i + 1);
+                let count = c.line_no - lo + 1 + self.context;
+                for (i, line) in text[start..].lines().take(count).enumerate() {
                     context
-                        .entry(ln)
-                        .or_insert_with(|| ClippedLine::from_raw(lines[ln - 1]));
+                        .entry(lo + i)
+                        .or_insert_with(|| ClippedLine::from_raw(line));
                 }
             }
         }
@@ -730,10 +735,16 @@ impl SearchState<'_> {
     }
 
     fn search_lines(&mut self, text: &str) {
-        for (idx, line) in text.lines().enumerate() {
-            if self.re.is_match(line) && !self.push_match(idx + 1, line) {
+        let mut line_start = 0;
+        for (idx, raw) in text.split_inclusive('\n').enumerate() {
+            let line = raw
+                .strip_suffix("\r\n")
+                .or_else(|| raw.strip_suffix('\n'))
+                .unwrap_or(raw);
+            if self.re.is_match(line) && !self.push_match(idx + 1, line_start, line) {
                 break;
             }
+            line_start += raw.len();
         }
     }
 
@@ -759,7 +770,9 @@ impl SearchState<'_> {
             line_no += memchr::memchr_iter(b'\n', &bytes[counted_to..line_start]).count();
             counted_to = line_start;
             let line = &text[line_start..line_end];
-            if (m.end() <= line_end || self.re.is_match(line)) && !self.push_match(line_no, line) {
+            if (m.end() <= line_end || self.re.is_match(line))
+                && !self.push_match(line_no, line_start, line)
+            {
                 break;
             }
             pos = line_end + 1;
@@ -767,7 +780,7 @@ impl SearchState<'_> {
     }
 
     /// Records one matching line; returns `false` once `cap` is exceeded.
-    fn push_match(&mut self, line_no: usize, line: &str) -> bool {
+    fn push_match(&mut self, line_no: usize, line_start: usize, line: &str) -> bool {
         if self.candidates.len() >= self.cap {
             self.truncated = true;
             return false;
@@ -775,6 +788,7 @@ impl SearchState<'_> {
         self.candidates.push(Candidate {
             file: self.files.len(),
             line_no,
+            line_start,
             line: ClippedLine::from_raw(line),
             is_def: is_definition(line),
         });
