@@ -458,6 +458,9 @@ fn encode_blocks(
     blocks
         .iter()
         .filter_map(|b| match b {
+            // A citation-only text block streams no text; Anthropic rejects an empty or
+            // blank text block on replay, which would break every later turn of the session.
+            ContentBlock::Text { text } if text.trim().is_empty() => None,
             ContentBlock::Text { text } => Some(json!({"type": "text", "text": text})),
             ContentBlock::Thinking {
                 thinking,
