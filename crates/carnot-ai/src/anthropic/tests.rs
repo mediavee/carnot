@@ -1033,3 +1033,25 @@ fn gateway_session_affinity_header_only_sent_on_custom_base_url() {
             .any(|(k, v)| k.eq_ignore_ascii_case("x-session-affinity") && v.starts_with("carnot-"))
     );
 }
+
+#[test]
+fn blank_text_blocks_are_not_replayed() {
+    let p = AnthropicProvider::new("test-key".into());
+    let text = |t: &str| ContentBlock::Text { text: t.into() };
+    let req = server_call_request(vec![
+        Message::user_text("go"),
+        Message {
+            role: Role::Assistant,
+            content: vec![text("before "), text(""), text(" \n"), text("after")],
+        },
+        Message::user_text("next"),
+    ]);
+    let body = p.build_body(&req);
+    let texts: Vec<&str> = body["messages"][1]["content"]
+        .as_array()
+        .expect("assistant content")
+        .iter()
+        .filter_map(|b| b["text"].as_str())
+        .collect();
+    assert_eq!(texts, ["before ", "after"]);
+}
