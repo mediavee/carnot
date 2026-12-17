@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-17
+
+### Fixes
+- Skip blank text blocks when replaying a session to Anthropic: a text block that carried only a web search citation is stored empty, and the API's `text content blocks must be non-empty` rejection broke every later turn of that session (#44).
+
+### Performance
+- Read only the requested line windows for `Read` and `Grep`, bound `ReadTranscript` pagination, update context estimates incrementally, redraw only changed terminal items, and serialize RPC admission with the final reply (#42).
+
 ## [0.2.0] - 2026-12-10
 
 ### Features
