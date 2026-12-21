@@ -27,7 +27,7 @@ use carnot_core::{
     CarnotError, ContentBlock, ContentOrigin, ProviderWebCapabilities, Result, Usage,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -35,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 const API_ID: &str = "anthropic-messages";
 const MAX_TRACKED_SESSIONS: usize = 1_024;
+const MAX_TRACKED_SEARCHES: usize = 4_096;
 const KEEP_WARM_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Optional wire-framing hook allowing external `anthropic-messages`-based provider extensions
@@ -104,6 +105,8 @@ pub struct AnthropicProvider {
     /// Last response id per `ProviderRequest::session_id`: one provider instance serves the
     /// coordinator and its subagents, whose cache diagnostics must not cross sessions.
     last_message_id: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// `tool_use_id` of the web search results the API refused to decrypt, replayed as text.
+    unreadable_searches: Arc<std::sync::Mutex<HashSet<String>>>,
     wire_hook: Option<Arc<dyn AnthropicWireHook>>,
 }
 
@@ -136,6 +139,7 @@ impl AnthropicProvider {
             spec,
             cache_diagnosis,
             last_message_id: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            unreadable_searches: Arc::new(std::sync::Mutex::new(HashSet::new())),
             wire_hook: None,
         }
     }
@@ -269,6 +273,32 @@ impl AnthropicProvider {
         Some(body)
     }
 
+    /// Records the web search results of a request the API rejected for their `encrypted_content`.
+    /// Returns `false` when `error` is another failure or the request carries no such result.
+    ///
+    /// Only the organization that ran a search can decrypt its results, so a session a gateway
+    /// moves to another account is rejected on every later turn.
+    fn mark_unreadable_searches(&self, error: &CarnotError, body: &Value) -> bool {
+        let CarnotError::Provider { message, .. } = error else {
+            return false;
+        };
+        if !message.starts_with("HTTP 400") || !message.contains("Invalid encrypted_content") {
+            return false;
+        }
+        let ids = request::search_result_ids(body);
+        if ids.is_empty() {
+            return false;
+        }
+        let Ok(mut unreadable) = self.unreadable_searches.lock() else {
+            return false;
+        };
+        if unreadable.len() + ids.len() > MAX_TRACKED_SEARCHES {
+            unreadable.clear();
+        }
+        unreadable.extend(ids);
+        true
+    }
+
     fn thinking_mode<'a>(&'a self, model: &str) -> Option<&'a str> {
         let entry = self.spec.model_entry(model)?;
         if let Some(ref mode) = entry.thinking_mode {
@@ -395,22 +425,31 @@ impl Provider for AnthropicProvider {
     ) -> BoxFuture<'_, Result<mpsc::Receiver<StreamEvent>>> {
         Box::pin(async move {
             let raw_url = messages_url(&self.spec.base_url);
-            let body = self.build_body(&request);
+            let mut body = self.build_body(&request);
             let extra_headers = self.request_headers(&request);
 
-            let resp = crate::send_authorized_json_post(
-                &self.client,
-                &self.spec,
-                &raw_url,
-                &extra_headers,
-                &body,
-                HTTP_HEADERS_TIMEOUT,
-            )
-            .await?;
-
-            if !resp.status().is_success() {
-                return Err(http_error(&self.spec.provider_id, resp).await);
-            }
+            let mut rebuilt = false;
+            let resp = loop {
+                let resp = crate::send_authorized_json_post(
+                    &self.client,
+                    &self.spec,
+                    &raw_url,
+                    &extra_headers,
+                    &body,
+                    HTTP_HEADERS_TIMEOUT,
+                )
+                .await?;
+                if resp.status().is_success() {
+                    break resp;
+                }
+                let error = http_error(&self.spec.provider_id, resp).await;
+                if rebuilt || cancel.is_cancelled() || !self.mark_unreadable_searches(&error, &body)
+                {
+                    return Err(error);
+                }
+                rebuilt = true;
+                body = self.build_body(&request);
+            };
 
             let rate_limits = parse_rate_limit_windows(resp.headers());
             let (tx, rx) = mpsc::channel(64);

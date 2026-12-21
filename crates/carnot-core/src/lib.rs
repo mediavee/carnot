@@ -826,7 +826,11 @@ impl ModelPricing {
             Self::FABLE_5_0
         } else if m.contains("mythos") {
             Self::MYTHOS
-        } else if m.contains("opus-5-5") || m.contains("opus-5.5") {
+        } else if m.contains("opus-5-5")
+            || m.contains("opus-5.5")
+            || m.contains("opus-5-6")
+            || m.contains("opus-5.6")
+        {
             Self::OPUS_5_5
         } else if m.contains("opus") {
             Self::OPUS_5_0
