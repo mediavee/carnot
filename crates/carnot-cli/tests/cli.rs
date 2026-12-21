@@ -434,8 +434,8 @@ fn cli_models_list_and_resolve_family_alias() {
     assert!(
         models
             .iter()
-            .any(|m| m["provider"] == "anthropic" && m["id"] == "claude-sonnet-5-5"),
-        "expected claude-sonnet-5-5 in models catalog"
+            .any(|m| m["provider"] == "anthropic" && m["id"] == "claude-sonnet-5-6"),
+        "expected claude-sonnet-5-6 in models catalog"
     );
 
     let res_out = carnot_bin()
@@ -447,7 +447,7 @@ fn cli_models_list_and_resolve_family_alias() {
         .expect("carnot models --resolve");
     assert!(res_out.status.success(), "resolve failed: {res_out:?}");
     let resolved = String::from_utf8_lossy(&res_out.stdout).trim().to_string();
-    assert_eq!(resolved, "anthropic/claude-sonnet-5-5");
+    assert_eq!(resolved, "anthropic/claude-sonnet-5-6");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

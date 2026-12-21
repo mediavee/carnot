@@ -7,7 +7,7 @@
       "description": "Anthropic Messages API (Claude 4.x / 5.x, x-api-key or Bearer gateway)",
       "base_url": "https://api.anthropic.com",
       "base_url_envs": ["ANTHROPIC_BASE_URL"],
-      "default_model": "claude-sonnet-5-5",
+      "default_model": "claude-sonnet-5-6",
       "auth_chain": [
         { "scheme": "bearer", "env": "ANTHROPIC_AUTH_TOKEN" },
         { "scheme": "x-api-key", "env": "ANTHROPIC_API_KEY" }
@@ -910,6 +910,30 @@
     }
   },
   "models": {
+    "claude-opus-5-6": {
+      "provider": "anthropic",
+      "label": "Claude Opus 5.6",
+      "order": 8,
+      "pricing": { "input_per_mtok": 4.0, "output_per_mtok": 20.0, "cache_read_mult": 0.05, "cache_write_5m_mult": 1.25, "cache_write_1h_mult": 2.0 },
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "supports_mid_system_role": true,
+      "supports_effort": true,
+      "supports_xhigh": true,
+      "needs_adaptive_thinking": false
+    },
+    "claude-sonnet-5-6": {
+      "provider": "anthropic",
+      "label": "Claude Sonnet 5.6",
+      "order": 9,
+      "pricing": { "input_per_mtok": 2.0, "output_per_mtok": 10.0, "cache_read_mult": 0.05, "cache_write_5m_mult": 1.25, "cache_write_1h_mult": 2.0 },
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "supports_mid_system_role": true,
+      "supports_effort": true,
+      "supports_xhigh": true,
+      "needs_adaptive_thinking": false
+    },
     "claude-opus-5-5": {
       "provider": "anthropic",
       "label": "Claude Opus 5.5",

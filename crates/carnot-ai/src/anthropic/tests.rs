@@ -1055,3 +1055,118 @@ fn blank_text_blocks_are_not_replayed() {
         .collect();
     assert_eq!(texts, ["before ", "after"]);
 }
+
+const UNREADABLE_SEARCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.1: Invalid `encrypted_content` in `search_result` block"}}"#;
+
+fn searched_request(checkpoint_index: Option<usize>) -> ProviderRequest {
+    let mut request = server_call_request(vec![
+        Message::user_text("go"),
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                opaque(json!({
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_1",
+                    "name": "web_search",
+                    "input": {"query": "paper release"},
+                })),
+                opaque(json!({
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_1",
+                    "content": [{
+                        "type": "web_search_result",
+                        "title": "PaperMC",
+                        "url": "https://papermc.io",
+                        "encrypted_content": "blob",
+                    }],
+                })),
+                ContentBlock::Text {
+                    text: "Paper is out.".into(),
+                },
+            ],
+        },
+        Message::user_text("thanks"),
+    ]);
+    request.checkpoint_index = checkpoint_index;
+    request
+}
+
+async fn drain(mut events: tokio::sync::mpsc::Receiver<crate::StreamEvent>) {
+    while events.recv().await.is_some() {}
+}
+
+fn sent_body(captured: &crate::test_support::CapturedRequests, index: usize) -> Value {
+    serde_json::from_str(&captured.lock().expect("captured")[index].2).expect("JSON body")
+}
+
+#[tokio::test]
+async fn search_results_the_api_cannot_decrypt_are_replayed_as_text() {
+    let stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    let sse = || {
+        (
+            200,
+            vec![("content-type", "text/event-stream")],
+            stop.into(),
+        )
+    };
+    let (url, captured) = crate::test_support::spawn_mock_http(vec![
+        (400, Vec::new(), UNREADABLE_SEARCH.into()),
+        sse(),
+        sse(),
+    ])
+    .await;
+    let provider = AnthropicProvider::with_base_url("test-key".into(), url);
+    for _ in 0..2 {
+        let events = provider
+            .stream(searched_request(Some(1)), CancellationToken::new())
+            .await
+            .expect("the turn recovers");
+        drain(events).await;
+    }
+
+    assert_eq!(
+        captured.lock().expect("captured").len(),
+        3,
+        "one retry only"
+    );
+    assert_eq!(
+        sent_body(&captured, 0)["messages"][1]["content"][1]["type"],
+        "web_search_tool_result"
+    );
+    for index in [1, 2] {
+        let body = sent_body(&captured, index);
+        let content = body["messages"][1]["content"].as_array().expect("content");
+        assert_eq!(content.len(), 2);
+        let search = content[0]["text"].as_str().expect("search as text");
+        assert!(search.contains("paper release"));
+        assert!(search.contains("PaperMC https://papermc.io"));
+        assert_eq!(content[1]["text"], "Paper is out.");
+        assert!(
+            content[1].get("cache_control").is_some(),
+            "the checkpoint breakpoint follows its block"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejections_unrelated_to_searches_are_not_retried() {
+    let unrelated = r#"{"error":{"message":"max_tokens: too large"}}"#;
+    for (body, request) in [
+        (unrelated.to_owned(), searched_request(None)),
+        (
+            UNREADABLE_SEARCH.into(),
+            server_call_request(vec![Message::user_text("no search here")]),
+        ),
+    ] {
+        let (url, captured) =
+            crate::test_support::spawn_mock_http(vec![(400, Vec::new(), body)]).await;
+        let provider = AnthropicProvider::with_base_url("test-key".into(), url);
+        assert!(
+            provider
+                .stream(request, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert_eq!(captured.lock().expect("captured").len(), 1);
+    }
+}

@@ -5,6 +5,8 @@ use crate::ProviderRequest;
 use crate::compat::{can_replay_origin, normalize_tool_call_id};
 use carnot_core::{CacheTtl, ContentBlock, ReasoningEffort, Role, ToolResultBlock};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 impl AnthropicProvider {
     /// Builds the Anthropic JSON body with:
@@ -196,6 +198,11 @@ impl AnthropicProvider {
         }
 
         drop_unanswered_server_tool_uses(&mut wire_messages);
+        if let Ok(unreadable) = self.unreadable_searches.lock()
+            && !unreadable.is_empty()
+        {
+            replace_unreadable_searches(&mut wire_messages, &unreadable);
+        }
 
         // BP1 (static prefix tier -> 1h in Hybrid): single breakpoint on static system prompt
         // caches `tools` + `static_system_prompt` together (since both are frozen in Carnot),
@@ -574,7 +581,7 @@ fn encode_blocks(
 /// The last message is kept whole: after `pause_turn` its pending call is what the API resumes,
 /// and the result of an earlier call may sit in a later assistant message.
 fn drop_unanswered_server_tool_uses(messages: &mut [(String, Vec<Value>, Option<usize>)]) {
-    let answered: std::collections::HashSet<String> = messages
+    let answered: HashSet<String> = messages
         .iter()
         .flat_map(|(_, blocks, _)| blocks)
         .filter_map(|b| b.get("tool_use_id").and_then(Value::as_str))
@@ -591,4 +598,75 @@ fn drop_unanswered_server_tool_uses(messages: &mut [(String, Vec<Value>, Option<
                     .is_some_and(|id| answered.contains(id))
         });
     }
+}
+
+/// `tool_use_id` of every `web_search_tool_result` in a request body.
+pub(super) fn search_result_ids(body: &Value) -> Vec<String> {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("content").and_then(Value::as_array))
+        .flatten()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("web_search_tool_result"))
+        .filter_map(|b| b.get("tool_use_id").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Replaces each web search listed in `unreadable` with a text block naming its query and sources.
+///
+/// The page text exists only in `encrypted_content`; the model's own words about it are kept.
+fn replace_unreadable_searches(
+    messages: &mut [(String, Vec<Value>, Option<usize>)],
+    unreadable: &HashSet<String>,
+) {
+    let mut queries: HashMap<String, String> = HashMap::new();
+    for (_, blocks, checkpoint_end) in messages {
+        let old = std::mem::take(blocks);
+        let old_end = checkpoint_end.take();
+        for (idx, block) in old.into_iter().enumerate() {
+            if old_end == Some(idx) {
+                *checkpoint_end = Some(blocks.len());
+            }
+            let kind = block.get("type").and_then(Value::as_str);
+            let id_key = if kind == Some("server_tool_use") {
+                "id"
+            } else {
+                "tool_use_id"
+            };
+            let id = block
+                .get(id_key)
+                .and_then(Value::as_str)
+                .filter(|id| unreadable.contains(*id));
+            match (kind, id) {
+                (Some("server_tool_use"), Some(id)) => {
+                    let query = block.pointer("/input/query").and_then(Value::as_str);
+                    queries.insert(id.to_owned(), query.unwrap_or_default().to_owned());
+                }
+                (Some("web_search_tool_result"), Some(id)) => {
+                    let query = queries.get(id).map_or("", String::as_str);
+                    blocks.push(search_as_text(query, &block));
+                }
+                _ => blocks.push(block),
+            }
+        }
+        if old_end.is_some() && checkpoint_end.is_none() {
+            *checkpoint_end = Some(blocks.len());
+        }
+    }
+}
+
+fn search_as_text(query: &str, result: &Value) -> Value {
+    let mut text = format!("Web search results for {query:?} (page contents no longer available):");
+    for source in result
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let field = |key: &str| source.get(key).and_then(Value::as_str).unwrap_or_default();
+        let _ = write!(text, "\n- {} {}", field("title"), field("url"));
+    }
+    json!({"type": "text", "text": text})
 }
