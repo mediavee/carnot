@@ -282,7 +282,7 @@ impl AnthropicProvider {
         let CarnotError::Provider { message, .. } = error else {
             return false;
         };
-        if !message.starts_with("HTTP 400") || !message.contains("Invalid encrypted_content") {
+        if !message.starts_with("HTTP 400") || !message.contains("Invalid `encrypted_content`") {
             return false;
         }
         let ids = request::search_result_ids(body);

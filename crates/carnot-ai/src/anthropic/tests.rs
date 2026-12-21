@@ -1056,7 +1056,7 @@ fn blank_text_blocks_are_not_replayed() {
     assert_eq!(texts, ["before ", "after"]);
 }
 
-const UNREADABLE_SEARCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.1: Invalid encrypted_content in search_result block"}}"#;
+const UNREADABLE_SEARCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.1: Invalid `encrypted_content` in `search_result` block"}}"#;
 
 fn searched_request(checkpoint_index: Option<usize>) -> ProviderRequest {
     let mut request = server_call_request(vec![

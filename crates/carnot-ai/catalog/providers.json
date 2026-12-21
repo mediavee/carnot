@@ -7,7 +7,7 @@
       "description": "Anthropic Messages API (Claude 4.x / 5.x, x-api-key or Bearer gateway)",
       "base_url": "https://api.anthropic.com",
       "base_url_envs": ["ANTHROPIC_BASE_URL"],
-      "default_model": "claude-sonnet-5-5",
+      "default_model": "claude-sonnet-5-6",
       "auth_chain": [
         { "scheme": "bearer", "env": "ANTHROPIC_AUTH_TOKEN" },
         { "scheme": "x-api-key", "env": "ANTHROPIC_API_KEY" }

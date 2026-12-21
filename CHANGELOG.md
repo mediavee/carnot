@@ -2,11 +2,13 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-21
+
 ### Features
-- Add `claude-opus-5-6` and `claude-sonnet-5-6` to the model catalog.
+- Add `claude-opus-5-6` and `claude-sonnet-5-6` to the model catalog; `claude-sonnet-5-6` is the new `anthropic` default.
 
 ### Fixes
-- Recover sessions whose web search results the Anthropic API refuses to decrypt (`Invalid encrypted_content in search_result block`), which happened on every turn after a gateway moved the session to another account: the request is sent once more with those searches replayed as text (query, titles and URLs).
+- Recover sessions whose web search results the Anthropic API refuses to decrypt (``Invalid `encrypted_content` in `search_result` block``), which happened on every turn after a gateway moved the session to another account: the request is sent once more with those searches replayed as text (query, titles and URLs).
 
 ## [0.2.1] - 2026-12-17
 
