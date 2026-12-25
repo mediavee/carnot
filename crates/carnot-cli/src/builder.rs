@@ -160,6 +160,7 @@ fn base_builder(cli: &Cli, cwd: PathBuf) -> carnot::Result<CarnotBuilder> {
         .provider_name(effective_provider)
         .cache_ttl(ttl)
         .keep_warm_cache(cli.keep_warm_cache_enabled())
+        .keep_warm_idle_max_secs(cli.keep_warm_idle.saturating_mul(60))
         .persist_session(!cli.no_session)
         .system_prompt_override(sys_override)
         .exclude_tools(cli.exclude_tools.clone())

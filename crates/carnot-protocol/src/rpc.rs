@@ -258,6 +258,10 @@ async fn finish_run(
                 agent.take_pending_wakeup().await
             };
             *guard = next.is_some();
+            // Under the admission lock: the next run has to find the clock it stops.
+            if next.is_none() && !shutting_down.load(Ordering::Acquire) {
+                agent.start_idle_keep_warm().await;
+            }
             next
         };
         let Some(followup) = next else {

@@ -923,6 +923,111 @@ async fn keep_warm_guard_serves_waits_outside_tool_waves_until_dropped() {
 }
 
 #[tokio::test]
+async fn an_idle_session_is_kept_warm_only_when_asked_and_for_no_longer() {
+    // Off unless configured: the next prompt may never come.
+    let (dir, agent, _) = clock_agent("clock-idle-off", "0", 6_000, |_| {}).await;
+    agent.prompt("Run it").await.expect("run");
+    agent.start_idle_keep_warm().await;
+    assert!(agent.idle_clock.lock().await.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Bounded by the option, well under the six refreshes the price ratio allows.
+    let (dir, agent, log) = clock_agent("clock-idle", "0", 6_000, |cfg| {
+        cfg.keep_warm_interval_override_ms = Some(400);
+        cfg.keep_warm_idle_max_secs = 1;
+    })
+    .await;
+    agent.prompt("Run it").await.expect("run");
+    agent.start_idle_keep_warm().await;
+    let clock = agent.idle_clock.lock().await.take().expect("a warm prefix");
+    tokio::time::timeout(Duration::from_secs(30), clock.wait_stopped())
+        .await
+        .expect("the clock stops on its own");
+    let sent = log.lock().expect("log").pings.len();
+    assert!((1..6).contains(&sent), "{sent} refreshes");
+
+    // A `continue` with nothing to run settles again: it must not buy another wait.
+    *agent.idle_clock.lock().await = Some(clock);
+    agent.start_idle_keep_warm().await;
+    let clock = agent
+        .idle_clock
+        .lock()
+        .await
+        .take()
+        .expect("the same clock");
+    assert!(!clock.is_active());
+
+    // A refresh of a prefix the next request will not read is wasted.
+    agent.prompt("Again").await.expect("run");
+    agent.start_idle_keep_warm().await;
+    agent.set_effort(ReasoningEffort::Low).await;
+    let clock = agent.idle_clock.lock().await.take().expect("a warm prefix");
+    tokio::time::timeout(Duration::from_secs(30), clock.wait_stopped())
+        .await
+        .expect("cancelled");
+    assert_eq!(log.lock().expect("log").pings.len(), sent);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A provider whose cache has always lapsed by the next prompt.
+#[derive(Debug)]
+struct LapsedCache(FauxProvider);
+
+impl Provider for LapsedCache {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn rolling_cache_ttl_ms(&self, _model: &str, _ttl: CacheTtl) -> u64 {
+        1
+    }
+    fn stream(
+        &self,
+        request: carnot_ai::ProviderRequest,
+        cancel: CancellationToken,
+    ) -> carnot_ai::BoxFuture<'_, Result<tokio::sync::mpsc::Receiver<carnot_ai::StreamEvent>>> {
+        self.0.stream(request, cancel)
+    }
+}
+
+#[tokio::test]
+async fn old_tool_results_are_pruned_after_a_lapse_but_not_while_kept_warm() {
+    // Pruning rewrites the prefix: harmless on a lapsed cache, a full rewrite on a live one.
+    for kept_warm in [false, true] {
+        let (dir, cfg) = workspace("prune-warm");
+        let mut turns: Vec<ScriptedTurn> = (0..16)
+            .map(|i| {
+                let command = format!("seq {}0000 {}2000", i + 1, i + 1);
+                ScriptedTurn::tool_calls(vec![("c", "Bash", json!({"command": command}))])
+            })
+            .collect();
+        turns.push(ScriptedTurn::text("done"));
+        turns.push(ScriptedTurn::text("again"));
+        let tools = ToolRegistry::with_canonical_lid_tools(
+            &cfg,
+            Arc::new(CasStore::open(&dir).expect("cas")),
+        );
+        let provider = Arc::new(LapsedCache(FauxProvider::new(turns)));
+        let agent = Agent::new(cfg, provider, tools, Vec::new(), false).expect("agent");
+        agent.prompt("Count").await.expect("run");
+        let before = agent.active_messages().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if kept_warm {
+            // Later than any clock reading of the next prompt: a refresh that is still fresh.
+            agent.keep_warm_last_ms.store(u64::MAX, Ordering::Relaxed);
+        }
+
+        agent.prompt("Go on").await.expect("run");
+
+        let after = agent.active_messages().await;
+        let unchanged = before.iter().zip(&after).all(|(a, b)| {
+            serde_json::to_vec(a).expect("json") == serde_json::to_vec(b).expect("json")
+        });
+        assert_eq!(unchanged, kept_warm);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
 async fn excluded_compact_is_refused_and_after_tool_batch_is_scrubbed_by_policy_guard() {
     use carnot_ext::policy::PolicyGuardModule;
     use carnot_ext::{Module, ToolBatchItem};

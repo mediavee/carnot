@@ -142,6 +142,8 @@ pub struct Agent {
     total_cost_micros: Arc<AtomicU64>,
     /// Start of the last successful cache refresh (Unix ms), `0` before the first one.
     keep_warm_last_ms: Arc<AtomicU64>,
+    /// The cache clock of a settled session, until its next run takes it.
+    idle_clock: Mutex<Option<KeepWarmGuard>>,
     events: Arc<EventLog>,
     run_lock: Mutex<()>,
     /// Serializes concurrent `/btw` side questions without blocking the main turn loop.
@@ -420,6 +422,7 @@ impl Agent {
             metrics: Arc::new(Mutex::new(SessionMetrics::default())),
             total_cost_micros: Arc::new(AtomicU64::new(0)),
             keep_warm_last_ms: Arc::new(AtomicU64::new(0)),
+            idle_clock: Mutex::new(None),
             events,
             run_lock: Mutex::new(()),
             side_question_lock: Mutex::new(()),

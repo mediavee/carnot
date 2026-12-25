@@ -128,7 +128,7 @@ impl CasStore {
 
     pub fn root(&self) -> &Path {
         self.resolve_location()
-            .map_or_else(|_| self.workspace_root.as_path(), |l| l.root.as_path())
+            .map_or(self.workspace_root.as_path(), |l| l.root.as_path())
     }
 
     /// Stores raw bytes atomically (`tmp + rename`) under their full 256-bit BLAKE3 key.

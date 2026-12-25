@@ -585,6 +585,13 @@ impl CarnotBuilder {
         self
     }
 
+    /// Keeps the prompt cache of an RPC session warm for up to `max_secs` between two prompts
+    /// (default `0`: off).
+    pub fn keep_warm_idle_max_secs(mut self, max_secs: u64) -> Self {
+        self.config.keep_warm_idle_max_secs = max_secs;
+        self
+    }
+
     pub fn persist_session(mut self, persist: bool) -> Self {
         self.persist_session = persist;
         self

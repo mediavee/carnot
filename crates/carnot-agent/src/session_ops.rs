@@ -93,6 +93,7 @@ impl Agent {
         *self.raw_user_goal.lock().await = hydrated_goal;
         *self.user_instructions.lock().await = hydrated_followups;
         *self.last_prefix_state.lock().await = None;
+        self.cancel_idle_clock().await;
         *self.last_prompt_context_tokens.lock().await = None;
         {
             let mut seg = self.active_segment.lock().await;
@@ -471,12 +472,14 @@ impl Agent {
         *self.last_prefix_state.lock().await = None;
         *self.last_prompt_context_tokens.lock().await = None;
         self.session.lock().await.reset_token_calibration();
+        self.cancel_idle_clock().await;
         Ok(())
     }
 
     /// Updates the reasoning effort for subsequent turns on this session.
     pub async fn set_effort(&self, effort: ReasoningEffort) {
         self.runtime.lock().await.effort = effort;
+        self.cancel_idle_clock().await;
     }
 
     /// Updates reasoning effort ONLY when the active provider/model preserves its prompt cache
@@ -514,6 +517,7 @@ impl Agent {
     /// Updates the live prompt-cache retention policy for subsequent provider requests.
     pub async fn set_cache_ttl(&self, ttl: CacheTtl) {
         self.runtime.lock().await.cache_ttl = ttl;
+        self.cancel_idle_clock().await;
     }
 
     /// Records the start of a provider request and moves a `Hybrid` session to `Long` once a gap

@@ -41,7 +41,7 @@ impl FleetBudget {
     }
 
     pub fn limit_usd(&self) -> Option<f64> {
-        (self.limit_micros > 0).then(|| self.limit_micros as f64 / 1_000_000.0)
+        (self.limit_micros > 0).then_some(self.limit_micros as f64 / 1_000_000.0)
     }
 
     fn effective_spent_micros(&self) -> u64 {
