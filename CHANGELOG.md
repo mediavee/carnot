@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-25
+
 ### Features
 - Add `--keep-warm-idle <minutes>` (`keep_warm_idle_max_secs`, default 0): an RPC session that waits for its next prompt keeps its short-TTL prompt cache warm with the same zero-output refreshes as a long tool wave, for at most that long. The clock starts when a run settles and stops on the next prompt, a compaction, an abort, or a model, effort or cache lifetime change; its cost is reported as `usage_recorded` events between runs.
 
