@@ -1,13 +1,13 @@
-//! Cache clock: while the session waits on a long tool wave or on its workers, re-send its last
-//! request with no output so the provider restarts the lifetime of the short-TTL cache entries
-//! the next turn will read.
+//! Cache clock: while the session waits on a long tool wave, its workers or its next prompt,
+//! re-send its last request with no output so the provider restarts the lifetime of the
+//! short-TTL cache entries the next turn will read.
 
 use crate::{Agent, EventLog, add_cost_micros};
 use carnot_ai::{Provider, ProviderRequest};
 use carnot_core::{AgentEvent, SessionMetrics};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -115,6 +115,9 @@ struct KeepWarmTask {
     provider: Arc<dyn Provider>,
     request: ProviderRequest,
     schedule: KeepWarmSchedule,
+    /// No refresh starts after this.
+    deadline: Option<Instant>,
+    cost_limit_usd: Option<f64>,
     metrics: Arc<Mutex<SessionMetrics>>,
     total_cost_micros: Arc<AtomicU64>,
     last_refresh_ms: Arc<AtomicU64>,
@@ -132,6 +135,12 @@ impl KeepWarmTask {
                 biased;
                 () = self.cancel.cancelled() => return,
                 () = tokio::time::sleep(delay) => {}
+            }
+            let spent = self.total_cost_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+            if self.cost_limit_usd.is_some_and(|limit| spent >= limit)
+                || self.deadline.is_some_and(|end| Instant::now() > end)
+            {
+                return;
             }
             let started_ms = now_unix_ms();
             let usage = match self
@@ -193,6 +202,35 @@ impl Agent {
     /// never touched; its small cost is added to the session metrics. Dropping the guard
     /// stops the clock.
     pub async fn spawn_keep_warm_guard(&self) -> Option<KeepWarmGuard> {
+        self.spawn_guard(None).await
+    }
+
+    /// Keeps the cache of a settled session warm until its next run, for at most
+    /// `keep_warm_idle_max_secs`. Unlike a tool wave, that run may never come, so the option
+    /// bounds what the wait can cost. The host calls this where no run can start meanwhile.
+    pub async fn start_idle_keep_warm(&self) {
+        let max_wait = Duration::from_secs(self.config.keep_warm_idle_max_secs);
+        if max_wait.is_zero() {
+            return;
+        }
+        // Held while the clock is built: a change of model, effort or cache lifetime either
+        // comes first and is seen here, or finds the clock to cancel.
+        let mut idle_clock = self.idle_clock.lock().await;
+        // A run takes the clock; still there, none ran and the wait it bounds goes on.
+        if idle_clock.is_none() {
+            *idle_clock = self.spawn_guard(Some(max_wait)).await;
+        }
+    }
+
+    /// Stops the refreshes of a prefix the next request will not read. The clock stays for the
+    /// next run to wait on, so a refresh already answered is still billed before it.
+    pub(crate) async fn cancel_idle_clock(&self) {
+        if let Some(clock) = self.idle_clock.lock().await.as_ref() {
+            clock.cancel.cancel();
+        }
+    }
+
+    async fn spawn_guard(&self, max_wait: Option<Duration>) -> Option<KeepWarmGuard> {
         let (cfg, provider) = self.effective_config_and_provider().await;
         if !cfg.keep_warm_cache {
             return None;
@@ -203,7 +241,9 @@ impl Agent {
                 .as_ref()
                 .filter(|fp| fp.provider == provider.name() && fp.model == cfg.model)?;
             let request = fp.keep_warm_request.clone()?;
-            if !provider.can_keep_warm(&request) {
+            // An effort or cache lifetime changed since: the next request reads another entry.
+            let changed = request.effort != cfg.effort || request.cache_ttl != cfg.cache_ttl;
+            if (max_wait.is_some() && changed) || !provider.can_keep_warm(&request) {
                 return None;
             }
             let schedule = keep_warm_schedule(
@@ -223,6 +263,8 @@ impl Agent {
             provider,
             request,
             schedule,
+            deadline: max_wait.and_then(|wait| Instant::now().checked_add(wait)),
+            cost_limit_usd: self.cost_limit_usd(),
             metrics: Arc::clone(&self.metrics),
             total_cost_micros: Arc::clone(&self.total_cost_micros),
             last_refresh_ms: Arc::clone(&self.keep_warm_last_ms),

@@ -104,6 +104,10 @@ pub(crate) struct Cli {
     #[arg(long = "no-keep-warm-cache")]
     pub(crate) no_keep_warm_cache: bool,
 
+    /// Keep the prompt cache warm for up to this many minutes while an RPC session waits for its next prompt (0 lets it expire)
+    #[arg(long = "keep-warm-idle", value_name = "MINUTES", default_value_t = 0)]
+    pub(crate) keep_warm_idle: u64,
+
     /// Workspace directory (defaults to current directory)
     #[arg(short = 'C', long)]
     pub(crate) cwd: Option<PathBuf>,

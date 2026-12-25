@@ -22,6 +22,7 @@ use carnot_core::{
 };
 use carnot_ext::{BoundaryAction, TurnBoundarySnapshot};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
@@ -192,6 +193,12 @@ impl Agent {
     ) -> Result<RunOutcome> {
         let cancel = external_cancel.child_token();
         *self.cancel_current.lock().await = cancel.clone();
+        // After the token, so an abort during this wait stops the run; before the run's first
+        // event, so a refresh already answered is not billed inside it.
+        let idle_clock = self.idle_clock.lock().await.take();
+        if let Some(clock) = idle_clock {
+            clock.stop().await;
+        }
         if cancel.is_cancelled() {
             return Err(CarnotError::Cancelled);
         }
@@ -304,10 +311,16 @@ impl Agent {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64);
             let reclaimed = {
+                // A refresh sent while the session waited kept the cache alive like a request,
+                // unless the session or its model changed since.
+                let refreshed_ms = match *self.last_prefix_state.lock().await {
+                    Some(_) => self.keep_warm_last_ms.load(Ordering::Relaxed),
+                    None => 0,
+                };
                 let mut s = self.session.lock().await;
                 let cache_expired = s
                     .last_activity_unix_ms()
-                    .is_some_and(|last| now_ms.saturating_sub(last) >= ttl_ms);
+                    .is_some_and(|last| now_ms.saturating_sub(last.max(refreshed_ms)) >= ttl_ms);
                 if cache_expired && s.active_messages().len() >= 8 {
                     s.prune_cold_tool_results(4, 2_000, 24_000)?
                 } else {
@@ -1854,13 +1867,14 @@ impl Agent {
     /// Forgets what was measured against the history a compaction just replaced.
     pub(crate) async fn note_history_rewritten(&self) {
         *self.last_prefix_state.lock().await = None;
+        self.cancel_idle_clock().await;
         *self.last_prompt_context_tokens.lock().await = None;
         *self.last_emitted_date.lock().await = Some(current_utc_date_ymd());
         self.active_segment.lock().await.sensors.on_compaction();
     }
 
     /// The spend cap this agent runs under, if any (a subagent also has its own).
-    fn cost_limit_usd(&self) -> Option<f64> {
+    pub(crate) fn cost_limit_usd(&self) -> Option<f64> {
         let own = (self.config.subagent_depth > 0).then_some(self.config.subagent_max_cost_usd);
         match (self.config.max_cost_usd, own) {
             (Some(a), Some(b)) => Some(a.min(b)),

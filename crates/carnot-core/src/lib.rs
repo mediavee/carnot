@@ -1636,6 +1636,10 @@ pub struct CarnotConfig {
     /// a subagent fleet wait keeps the session from sending its next request (default `true`).
     #[serde(default = "default_true")]
     pub keep_warm_cache: bool,
+    /// How long an RPC session that waits for its next prompt keeps that cache warm the same way
+    /// (default `0`: it lets the cache expire).
+    #[serde(default)]
+    pub keep_warm_idle_max_secs: u64,
     /// Replaces the refresh interval derived from the cache TTL (tests and embedders).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_warm_interval_override_ms: Option<u64>,
@@ -1731,6 +1735,7 @@ impl CarnotConfig {
             load_context_files: true,
             load_skills: true,
             keep_warm_cache: true,
+            keep_warm_idle_max_secs: 0,
             keep_warm_interval_override_ms: None,
             quota_park_max_secs: 0,
         }
