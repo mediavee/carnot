@@ -469,7 +469,7 @@ impl ReadTracker {
     }
 
     /// Records only the full-file `disk_hash` without touching `view` or `last_slice`.
-    /// Used by `Read` in `outline`/empty/image mode.
+    /// Used by `Read` in `outline`/empty mode.
     pub fn record_disk_hash(&mut self, path: &Path, full_file_bytes: &[u8]) {
         let disk_hash = *blake3::hash(full_file_bytes).as_bytes();
         let entry = self
@@ -478,6 +478,30 @@ impl ReadTracker {
             .or_insert_with(|| TrackedFile::new(path, disk_hash, None));
         entry.disk_hash = disk_hash;
         entry.write_anchored = true;
+    }
+
+    /// Records that the model currently holds an image view of `path` matching `full_file_bytes`.
+    pub fn record_image_view(&mut self, path: &Path, full_file_bytes: &[u8]) {
+        let disk_hash = *blake3::hash(full_file_bytes).as_bytes();
+        let seq = self.bump_seq();
+        let entry = self
+            .files
+            .entry(tracker_key(path))
+            .or_insert_with(|| TrackedFile::new(path, disk_hash, Some(disk_hash)));
+        entry.disk_hash = disk_hash;
+        entry.view_disk_hash = Some(disk_hash);
+        entry.write_anchored = true;
+        entry.last_view_seq = seq;
+        entry.last_stub.set(None);
+    }
+
+    /// Returns `true` when the exact image bytes are already in the model's current view and
+    /// should return an `[unchanged: ...]` stub; a back-to-back repeat escapes to the full image.
+    pub fn check_image_unchanged(&self, path: &Path, full_file_bytes: &[u8]) -> bool {
+        let disk_hash = *blake3::hash(full_file_bytes).as_bytes();
+        self.files.get(&tracker_key(path)).is_some_and(|entry| {
+            entry.view_disk_hash == Some(disk_hash) && !entry.last_stub.record_or_escape((1, 1))
+        })
     }
 
     /// Returns the `disk_hash` only when an explicit `Read`/`Edit`/`Write` anchored this file
@@ -1191,5 +1215,29 @@ mod tests {
             }
             other => panic!("expected UnifiedDiff for shifted full file, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn image_view_dedups_unchanged_reread_escapes_on_repeat_and_clears_on_compaction() {
+        let mut tracker = ReadTracker::new();
+        let p = Path::new("/ws/shot.png");
+        let v1 = b"png-bytes-v1";
+        let v2 = b"png-bytes-v2";
+
+        assert!(!tracker.check_image_unchanged(p, v1));
+        tracker.record_image_view(p, v1);
+
+        // First unchanged re-read emits stub; immediate second repeat escapes to full image.
+        assert!(tracker.check_image_unchanged(p, v1));
+        assert!(!tracker.check_image_unchanged(p, v1));
+
+        // Recording again re-arms the view; changing bytes invalidates unchanged check.
+        tracker.record_image_view(p, v1);
+        assert!(!tracker.check_image_unchanged(p, v2));
+
+        // Compaction / cold-prune clears views while keeping disk hashes.
+        tracker.clear_views_keep_disk_hashes();
+        assert!(!tracker.check_image_unchanged(p, v1));
+        assert!(tracker.disk_hash(p).is_some());
     }
 }

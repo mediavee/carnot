@@ -170,12 +170,30 @@ impl Tool for ReadTool {
                             raw_bytes.len()
                         )));
                     }
+                    if !fresh && !suppress_tracking {
+                        let unchanged = tracker
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .check_image_unchanged(&path, &raw_bytes);
+                        if unchanged {
+                            return Ok(ToolOutput::ok_text(format!(
+                                "[unchanged: image {raw_path} ({mime}, {} bytes) is already in context; pass fresh: true to view again]",
+                                raw_bytes.len()
+                            ))
+                            .with_details(json!({
+                                "file_path": raw_path,
+                                "mode": "image_unchanged",
+                                "media_type": mime,
+                                "bytes": raw_bytes.len(),
+                            })));
+                        }
+                    }
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
                     if !suppress_tracking {
                         tracker
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .record_disk_hash(&path, &raw_bytes);
+                            .record_image_view(&path, &raw_bytes);
                     }
                     return Ok(ToolOutput {
                         blocks: vec![

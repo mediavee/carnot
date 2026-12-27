@@ -1500,11 +1500,14 @@ fn cold_prune_message(
         matches!(
             block,
             carnot_core::ContentBlock::ToolResult { content, .. }
-                if content.iter().any(|tb| matches!(
-                    tb,
-                    carnot_core::ToolResultBlock::Text { text }
-                        if text.len() >= min_bytes && !text.starts_with(PRUNED_PREFIX)
-                ))
+                if content.iter().any(|tb| match tb {
+                    carnot_core::ToolResultBlock::Text { text } => {
+                        text.len() >= min_bytes && !text.starts_with(PRUNED_PREFIX)
+                    }
+                    carnot_core::ToolResultBlock::Image { data_base64, .. } => {
+                        data_base64.len() >= min_bytes
+                    }
+                })
         )
     });
     if !needs_prune {
@@ -1514,11 +1517,22 @@ fn cold_prune_message(
     for block in &mut pruned.content {
         if let carnot_core::ContentBlock::ToolResult { content, .. } = block {
             for tb in content.iter_mut() {
-                if let carnot_core::ToolResultBlock::Text { text } = tb
-                    && text.len() >= min_bytes
-                    && !text.starts_with(PRUNED_PREFIX)
-                {
-                    *text = build_cold_prune_stub(text);
+                match tb {
+                    carnot_core::ToolResultBlock::Text { text }
+                        if text.len() >= min_bytes && !text.starts_with(PRUNED_PREFIX) =>
+                    {
+                        *text = build_cold_prune_stub(text);
+                    }
+                    carnot_core::ToolResultBlock::Image {
+                        media_type,
+                        data_base64,
+                    } if data_base64.len() >= min_bytes => {
+                        *tb = carnot_core::ToolResultBlock::text(format!(
+                            "{PRUNED_PREFIX} {} B image ({media_type}; preserved in session JSONL; re-read if needed)]",
+                            data_base64.len()
+                        ));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -2415,6 +2429,106 @@ mod tests {
                 .iter()
                 .all(|m| !m.has_signed_thinking())
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cold_prune_shrinks_stale_images_and_replays_from_jsonl() {
+        let dir = std::env::temp_dir().join(format!("carnot-cold-img-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let mut s = test_session(Some(&dir), "claude-opus-5-6");
+        let path = s.path.as_ref().expect("session path").clone();
+
+        let big_img = "A".repeat(40_000);
+        let tail_img = "B".repeat(40_000);
+
+        s.push_message(Message::user_text("inspect screenshots"))
+            .expect("u0");
+        s.push_message(tool_call(
+            "t1",
+            "Read",
+            serde_json::json!({"file_path": "old.png"}),
+        ))
+        .expect("a1");
+        s.push_message(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: vec![
+                    ToolResultBlock::text("[image: old.png (image/png, 30000 bytes)]"),
+                    ToolResultBlock::Image {
+                        media_type: "image/png".into(),
+                        data_base64: big_img,
+                    },
+                ],
+                is_error: false,
+            }],
+        })
+        .expect("tr1");
+        s.push_message(Message::assistant_text("looks old"))
+            .expect("a2");
+        s.push_message(tool_call(
+            "t2",
+            "Read",
+            serde_json::json!({"file_path": "recent.png"}),
+        ))
+        .expect("a3");
+        s.push_message(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "t2".into(),
+                content: vec![
+                    ToolResultBlock::text("[image: recent.png (image/png, 30000 bytes)]"),
+                    ToolResultBlock::Image {
+                        media_type: "image/png".into(),
+                        data_base64: tail_img.clone(),
+                    },
+                ],
+                is_error: false,
+            }],
+        })
+        .expect("tr2");
+
+        let reclaimed = s.prune_cold_tool_results(2, 2_000, 10_000).expect("prune");
+        assert!(
+            reclaimed > 35_000,
+            "expected image bytes reclaimed, got {reclaimed}"
+        );
+        assert_eq!(
+            s.prune_cold_tool_results(2, 2_000, 1_000).expect("prune2"),
+            0
+        );
+
+        let check = |msgs: &[Arc<Message>]| {
+            // Cold image outside tail was replaced by a pruned text stub.
+            let ContentBlock::ToolResult { content, .. } = &msgs[2].content[0] else {
+                panic!("expected old tool result");
+            };
+            assert!(
+                content
+                    .iter()
+                    .all(|b| matches!(b, ToolResultBlock::Text { .. })),
+                "cold image block should be replaced with text stub"
+            );
+            assert!(
+                content.iter().any(|b| matches!(b, ToolResultBlock::Text { text } if text.starts_with(PRUNED_PREFIX) && text.contains("image/png"))),
+                "expected pruned image stub, got {content:?}"
+            );
+            // Recent image inside keep_tail_count remains intact.
+            let ContentBlock::ToolResult {
+                content: recent, ..
+            } = &msgs[5].content[0]
+            else {
+                panic!("expected recent tool result");
+            };
+            assert!(
+                recent.iter().any(|b| matches!(b, ToolResultBlock::Image { data_base64, .. } if data_base64 == &tail_img)),
+                "recent tail image should stay intact"
+            );
+        };
+        check(s.active_messages());
+        let reloaded = SessionStore::load(&path).expect("reload");
+        check(reloaded.active_messages());
         let _ = fs::remove_dir_all(&dir);
     }
 }
