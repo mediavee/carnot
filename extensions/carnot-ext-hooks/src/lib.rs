@@ -945,6 +945,10 @@ impl Module for HooksModule {
         })
     }
 
+    fn has_dynamic_compaction_focus(&self) -> bool {
+        self.hooks.iter().any(|h| h.event == HookEvent::PreCompact)
+    }
+
     fn before_compact<'a>(
         &'a self,
         ctx: &'a CompactionHookContext,

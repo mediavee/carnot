@@ -231,6 +231,19 @@ pub trait Module: Send + Sync + std::fmt::Debug {
         Box::pin(async { Ok(CompactionHookAction::Continue) })
     }
 
+    /// Optional static compaction focus instruction available before `before_compact` runs so
+    /// background pre-compaction produces a focus-matched handoff.
+    fn static_compaction_focus(&self) -> Option<&str> {
+        None
+    }
+
+    /// True when `before_compact` may return dynamic `AddFocus` text not covered by
+    /// `static_compaction_focus`, so background pre-compaction is skipped instead of risking a
+    /// wasted focus-mismatched summary.
+    fn has_dynamic_compaction_focus(&self) -> bool {
+        false
+    }
+
     /// Optional compact summary of live in-session runtime state (e.g. persistent REPL variables
     /// or `CodeMode` bindings) preserved inside `[carnot:verified-workspace-state]` across
     /// compaction. Returned text is neutralized and secret-redacted before inclusion.

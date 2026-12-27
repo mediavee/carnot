@@ -261,6 +261,7 @@ async fn finish_run(
             // Under the admission lock: the next run has to find the clock it stops.
             if next.is_none() && !shutting_down.load(Ordering::Acquire) {
                 agent.start_idle_keep_warm().await;
+                let _ = agent.maybe_prefetch_compaction().await;
             }
             next
         };

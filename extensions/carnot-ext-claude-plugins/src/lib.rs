@@ -640,6 +640,10 @@ impl Module for ClaudePluginsModule {
         self.hooks.on_turn_boundary(snapshot)
     }
 
+    fn has_dynamic_compaction_focus(&self) -> bool {
+        self.hooks.has_dynamic_compaction_focus()
+    }
+
     fn before_compact<'a>(
         &'a self,
         ctx: &'a CompactionHookContext,

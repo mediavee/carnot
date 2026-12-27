@@ -337,6 +337,7 @@ impl Agent {
                 );
                 *self.last_prefix_state.lock().await = None;
                 *self.last_prompt_context_tokens.lock().await = None;
+                self.compaction_prefetch.invalidate();
                 self.metrics.lock().await.compacted_tokens_saved += (reclaimed as u64) / 4;
             }
         }
@@ -471,7 +472,8 @@ impl Agent {
                 sticky_guard.providers.push(Arc::clone(&active_provider));
             }
 
-            // Proactive cache-warm compaction (provider-grounded token count + cooldown)
+            // Proactive cache-warm compaction (provider-grounded token count + cooldown), with
+            // late-threshold background handoff prefetching shortly before `trigger`.
             if eff_cfg.modules.compaction {
                 let (pre_est, msg_count) = {
                     let s = self.session.lock().await;
@@ -482,11 +484,25 @@ impl Agent {
                     current_turns.saturating_sub(t) >= eff_cfg.compaction_cooldown_turns
                 });
                 let trigger = effective_proactive_trigger(&eff_cfg);
-                if trigger > 0 && msg_count >= 10 && cooldown_ok && pre_est >= trigger {
-                    last_compaction_turn = Some(current_turns);
-                    self.compact_with_mode(CompactionMode::Soft, cancel.clone())
-                        .await?;
-                    self.active_segment.lock().await.reset();
+                if trigger > 0 && msg_count >= 10 && cooldown_ok {
+                    if pre_est >= trigger {
+                        last_compaction_turn = Some(current_turns);
+                        if self
+                            .compact_with_mode(CompactionMode::Soft, cancel.clone())
+                            .await?
+                        {
+                            self.active_segment.lock().await.reset();
+                        }
+                    } else {
+                        let _ = self
+                            .spawn_compaction_prefetch(
+                                &eff_cfg,
+                                &active_provider,
+                                pre_est,
+                                msg_count,
+                            )
+                            .await;
+                    }
                 }
             }
 
@@ -1840,10 +1856,10 @@ impl Agent {
         &self,
         mode: CompactionMode,
         cancel: CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (eff_cfg, eff_provider) = self.effective_config_and_provider().await;
         let seg_snap = self.active_segment.lock().await.clone();
-        let _ = execute_compaction(
+        let outcome = execute_compaction(
             mode,
             &eff_cfg,
             &eff_provider,
@@ -1856,18 +1872,22 @@ impl Agent {
             &self.raw_user_goal,
             &self.user_instructions,
             &seg_snap,
+            &self.compaction_prefetch,
             None,
             cancel,
         )
         .await?;
-        self.note_history_rewritten().await;
-        Ok(())
+        if outcome.applied {
+            self.note_history_rewritten().await;
+        }
+        Ok(outcome.applied)
     }
 
     /// Forgets what was measured against the history a compaction just replaced.
     pub(crate) async fn note_history_rewritten(&self) {
         *self.last_prefix_state.lock().await = None;
         self.cancel_idle_clock().await;
+        self.compaction_prefetch.invalidate();
         *self.last_prompt_context_tokens.lock().await = None;
         *self.last_emitted_date.lock().await = Some(current_utc_date_ymd());
         self.active_segment.lock().await.sensors.on_compaction();

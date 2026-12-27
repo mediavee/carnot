@@ -1558,6 +1558,10 @@ pub struct CarnotConfig {
     /// Token budget for verbatim recent messages preserved after compaction.
     #[serde(default = "default_compaction_tail_budget_tokens")]
     pub compaction_tail_budget_tokens: u64,
+    /// Pre-compute the semantic compaction handoff in the background shortly before the proactive
+    /// trigger so compaction swaps in without blocking the active turn (default `true`).
+    #[serde(default = "default_true")]
+    pub background_compaction_prefetch: bool,
     pub cas_spill_threshold_bytes: usize,
     pub cas_preview_max_bytes: usize,
     /// Redact well-known credentials/tokens BEFORE spilling tool outputs to `.carnot/h/` on disk.
@@ -1704,6 +1708,7 @@ impl CarnotConfig {
             soft_compaction_tokens: default_soft_compaction_tokens(),
             compaction_cooldown_turns: default_compaction_cooldown_turns(),
             compaction_tail_budget_tokens: default_compaction_tail_budget_tokens(),
+            background_compaction_prefetch: true,
             cas_spill_threshold_bytes: 8_192,
             cas_preview_max_bytes: 3_200,
             redact_cas_secrets: true,

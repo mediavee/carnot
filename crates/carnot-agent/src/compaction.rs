@@ -17,7 +17,10 @@
 //!     breaking `tool_use`/`tool_result` pairing.
 
 use crate::compact_tool::{CompactArgs, CompactEconomics};
+use crate::compaction_prefetch::CompactionPrefetch;
 use crate::segment::SegmentTracker;
+
+pub(crate) use crate::compaction_prefetch::max_prefetch_tail_tokens;
 use carnot_ai::{Provider, ProviderRequest, StreamEvent};
 use carnot_core::{
     AgentEvent, CarnotConfig, ContentBlock, Message, ReasoningEffort, Result, Role, SessionMetrics,
@@ -604,97 +607,123 @@ async fn collect_git_facts(ws: std::path::PathBuf) -> WorkspaceGitFacts {
     .unwrap_or_default()
 }
 
-/// Attempts a cache-warm LLM semantic handoff reusing the exact conversation prefix (with 1 retry
-/// on transient stream errors, rejecting truncated `MaxTokens` or rogue tool-calling outputs).
-/// Returns `Some((handoff_text, usage))` on success, or `None` to trigger deterministic fallback.
-async fn try_semantic_llm_handoff(
+/// Appends a non-empty trimmed focus instruction unless an identical one is already present.
+pub(crate) fn push_focus_unique(parts: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !parts.iter().any(|existing| existing == trimmed) {
+        parts.push(trimmed.to_string());
+    }
+}
+
+/// Builds a cache-warm semantic handoff `ProviderRequest` against the current `SessionStore`
+/// snapshot, returning `(request, snapshot_msg_count, snapshot_last_msg)` so callers can verify
+/// later that the summarized prefix was not rewritten.
+pub(crate) async fn build_semantic_handoff_request(
     config: &CarnotConfig,
     provider: &Arc<dyn Provider>,
     tools: &ToolRegistry,
     session: &Mutex<SessionStore>,
     custom_focus: Option<&str>,
-    cancel: CancellationToken,
-) -> Option<(String, Usage)> {
-    let req = {
-        let s = session.lock().await;
-        let wire_tools = crate::tool_search::effective_tools_for_provider(
-            tools.specs_ref(),
-            provider.supports_native_tool_search(),
-        );
-        let proj = s.project_context_with_tools(wire_tools);
-        if proj.messages.len() < 2 {
-            return None;
-        }
-        let has_prior = compaction_summary_index(&proj.messages).is_some();
+) -> Option<(ProviderRequest, usize, Arc<Message>)> {
+    let s = session.lock().await;
+    let wire_tools = crate::tool_search::effective_tools_for_provider(
+        tools.specs_ref(),
+        provider.supports_native_tool_search(),
+    );
+    let proj = s.project_context_with_tools(wire_tools);
+    if proj.messages.len() < 2
+        || compaction_summary_index(&proj.messages)
+            .is_some_and(|idx| idx + 1 >= proj.messages.len())
+    {
+        return None;
+    }
+    let has_prior = compaction_summary_index(&proj.messages).is_some();
 
-        // Ensure trailing messages don't leave an unanswered `tool_use` before appending our User prompt
-        let mut msgs = proj.messages;
-        if msgs.last().is_some_and(|m| m.has_tool_use()) {
-            return None;
-        }
-        msgs.push(Arc::new(Message::user_text(
-            build_semantic_compaction_prompt(has_prior, custom_focus),
-        )));
+    // Ensure trailing messages don't leave an unanswered `tool_use` before appending our User prompt
+    let mut msgs = proj.messages;
+    if msgs.last().is_some_and(|m| m.has_tool_use()) {
+        return None;
+    }
+    let snapshot_msg_count = msgs.len();
+    let snapshot_last_msg = Arc::clone(msgs.last()?);
+    msgs.push(Arc::new(Message::user_text(
+        build_semantic_compaction_prompt(has_prior, custom_focus),
+    )));
 
-        let effort_preserves_cache = provider.effort_preserves_cache(&config.model);
-        let compaction_effort =
-            compaction_effort_for_provider(config.effort, effort_preserves_cache);
-        // Budget-thinking models derive `thinking.budget_tokens` from `max_tokens`; a smaller
-        // cap here would change the thinking parameters and invalidate the messages cache.
-        let max_output_tokens = if provider.max_output_affects_cache(&config.model) {
-            config.max_output_tokens
-        } else {
-            config.max_output_tokens.min(16_384)
-        };
-
-        // Reuse the warm conversation prefix verbatim (`system`, `tools`, `messages`, `cache_ttl`)
-        // with `skip_tail_cache_write: true` so the existing prefix hits at 0.05x while the
-        // discarded tail + compaction request pays 1.0x instead of 1.25x/2.0x cache-write.
-        ProviderRequest {
-            model: config.model.clone(),
-            static_system_prompt: proj.static_system_prompt,
-            tools: proj.tools,
-            prefix_hash: proj.prefix_hash,
-            session_id: proj.cache_key_id,
-            diagnosis_session_id: Some(s.session_id.clone()),
-            sticky_turn_id: None,
-            messages: msgs,
-            checkpoint_index: proj.checkpoint_index,
-            cache_ttl: config.cache_ttl,
-            effort: compaction_effort,
-            max_output_tokens,
-            skip_tail_cache_write: true,
-            disable_tool_use: true,
-            native_web: config.native_web.clone(),
-            ephemeral_tail_notes: Vec::new(),
-        }
+    let effort_preserves_cache = provider.effort_preserves_cache(&config.model);
+    let compaction_effort = compaction_effort_for_provider(config.effort, effort_preserves_cache);
+    // Budget-thinking models derive `thinking.budget_tokens` from `max_tokens`; a smaller
+    // cap here would change the thinking parameters and invalidate the messages cache.
+    let max_output_tokens = if provider.max_output_affects_cache(&config.model) {
+        config.max_output_tokens
+    } else {
+        config.max_output_tokens.min(16_384)
     };
 
-    for attempt in 0..2u8 {
+    // Reuse the warm conversation prefix verbatim (`system`, `tools`, `messages`, `cache_ttl`)
+    // with `skip_tail_cache_write: true` so the existing prefix hits at 0.05x while the
+    // discarded tail + compaction request pays 1.0x instead of 1.25x/2.0x cache-write.
+    let req = ProviderRequest {
+        model: config.model.clone(),
+        static_system_prompt: proj.static_system_prompt,
+        tools: proj.tools,
+        prefix_hash: proj.prefix_hash,
+        session_id: proj.cache_key_id,
+        diagnosis_session_id: Some(s.session_id.clone()),
+        sticky_turn_id: None,
+        messages: msgs,
+        checkpoint_index: proj.checkpoint_index,
+        cache_ttl: config.cache_ttl,
+        effort: compaction_effort,
+        max_output_tokens,
+        skip_tail_cache_write: true,
+        disable_tool_use: true,
+        native_web: config.native_web.clone(),
+        ephemeral_tail_notes: Vec::new(),
+    };
+    Some((req, snapshot_msg_count, snapshot_last_msg))
+}
+
+/// Outcome of [`execute_compaction`], distinguishing a vetoed/no-op call (`applied: false`) from
+/// an applied history fold so callers only invalidate prefix/prefetch state on actual rewrites.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CompactionOutcome {
+    pub(crate) tokens_before: u64,
+    pub(crate) tokens_after: u64,
+    pub(crate) used_semantic_llm: bool,
+    pub(crate) applied: bool,
+}
+
+/// Streams a semantic handoff `ProviderRequest` up to `max_attempts` times, rejecting non-`EndTurn`,
+/// tool-calling, or degenerate (`< 40` byte) replies.
+///
+/// Always returns any provider-billed `Usage` observed across attempts (even when the reply text
+/// is rejected) so cost metrics and `max_cost_usd` stay accurate.
+pub(crate) async fn run_semantic_handoff_stream(
+    provider: &Arc<dyn Provider>,
+    req: ProviderRequest,
+    max_attempts: u8,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> (Option<String>, Option<Usage>) {
+    let attempts = max_attempts.max(1);
+    let mut billed_usage: Option<Usage> = None;
+
+    for attempt in 0..attempts {
         if cancel.is_cancelled() {
-            return None;
+            return (None, billed_usage);
         }
-        let Ok(Ok(rx_res)) = tokio::time::timeout(
-            SEMANTIC_COMPACTION_TIMEOUT,
-            provider.stream(req.clone(), cancel.clone()),
-        )
-        .await
-        else {
-            if attempt == 0 && !cancel.is_cancelled() {
-                tokio::time::sleep(Duration::from_millis(1_500)).await;
-                continue;
-            }
-            return None;
-        };
-        let mut rx = rx_res;
 
-        let mut final_text = String::new();
-        let mut usage = Usage::default();
-        let mut failed = false;
-        let mut retryable_err = false;
-        let mut rejected_incomplete = false;
+        let attempt_fut = async {
+            let Ok(mut rx) = provider.stream(req.clone(), cancel.clone()).await else {
+                return Err(true);
+            };
+            let mut final_text = String::new();
+            let mut attempt_usage: Option<Usage> = None;
+            let mut failed = false;
+            let mut retryable_err = false;
+            let mut rejected_incomplete = false;
 
-        let drain = async {
             while let Some(ev) = rx.recv().await {
                 match ev {
                     StreamEvent::Done {
@@ -703,12 +732,16 @@ async fn try_semantic_llm_handoff(
                         stop_reason,
                         ..
                     } => {
-                        // Never persist a length-truncated or tool-calling summary.
-                        if stop_reason == StopReason::MaxTokens || message.has_tool_use() {
+                        match &mut attempt_usage {
+                            Some(acc) => acc.add_assign(&u),
+                            None => attempt_usage = Some(u),
+                        }
+                        // Only accept a clean `EndTurn` text handoff; never persist `MaxTokens`,
+                        // `Refusal`, `ContextWindowExceeded`, `PauseTurn`, or tool calls.
+                        if stop_reason != StopReason::EndTurn || message.has_tool_use() {
                             rejected_incomplete = true;
                         } else {
                             final_text = message.text_concat();
-                            usage = u;
                         }
                     }
                     StreamEvent::Error { retryable, .. } => {
@@ -718,37 +751,160 @@ async fn try_semantic_llm_handoff(
                     _ => {}
                 }
             }
+            Ok((
+                final_text,
+                attempt_usage,
+                failed,
+                retryable_err,
+                rejected_incomplete,
+            ))
         };
 
-        if tokio::time::timeout(SEMANTIC_COMPACTION_TIMEOUT, drain)
-            .await
-            .is_err()
-        {
-            if attempt == 0 && !cancel.is_cancelled() {
+        let Ok(attempt_res) = tokio::time::timeout(timeout, attempt_fut).await else {
+            if attempt + 1 < attempts && !cancel.is_cancelled() {
                 tokio::time::sleep(Duration::from_millis(1_500)).await;
                 continue;
             }
-            return None;
+            return (None, billed_usage);
+        };
+        let Ok((final_text, attempt_usage, failed, retryable_err, rejected_incomplete)) =
+            attempt_res
+        else {
+            if attempt + 1 < attempts && !cancel.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
+                continue;
+            }
+            return (None, billed_usage);
+        };
+
+        if let Some(u) = attempt_usage {
+            match &mut billed_usage {
+                Some(acc) => acc.add_assign(&u),
+                None => billed_usage = Some(u),
+            }
         }
         if failed {
-            if retryable_err && attempt == 0 && !cancel.is_cancelled() {
+            if retryable_err && attempt + 1 < attempts && !cancel.is_cancelled() {
                 tokio::time::sleep(Duration::from_millis(1_500)).await;
                 continue;
             }
-            return None;
+            return (None, billed_usage);
         }
         if rejected_incomplete {
-            return None;
+            return (None, billed_usage);
         }
 
         let trimmed = final_text.trim();
         if trimmed.len() < 40 {
+            return (None, billed_usage);
+        }
+        return (Some(trimmed.to_string()), billed_usage);
+    }
+    (None, billed_usage)
+}
+
+/// Accounts for billed usage from a semantic compaction call in `metrics`, `total_cost_micros`,
+/// and `events`, returning the associated turn number.
+pub(crate) async fn record_compaction_usage(
+    metrics: &Mutex<SessionMetrics>,
+    total_cost_micros: &std::sync::atomic::AtomicU64,
+    events: &crate::EventLog,
+    usage: Usage,
+) -> u64 {
+    let turn_num = {
+        let mut m = metrics.lock().await;
+        m.requests += 1;
+        m.context_auc_tokens += usage.total_context_tokens();
+        if usage.cache_read_tokens > 0 {
+            m.prefix_cache_hits += 1;
+        } else {
+            m.prefix_cache_misses += 1;
+        }
+        m.total_usage.add_assign(&usage);
+        crate::add_cost_micros(total_cost_micros, usage.cost_usd);
+        m.turns
+    };
+    events.push(AgentEvent::UsageRecorded {
+        turn: turn_num,
+        usage,
+        rate_limits: Vec::new(),
+    });
+    turn_num
+}
+
+/// Attempts a cache-warm LLM semantic handoff reusing the exact conversation prefix (with 1 retry
+/// on transient stream errors, rejecting non-`EndTurn` or rogue tool-calling outputs).
+async fn try_semantic_llm_handoff(
+    config: &CarnotConfig,
+    provider: &Arc<dyn Provider>,
+    tools: &ToolRegistry,
+    session: &Mutex<SessionStore>,
+    custom_focus: Option<&str>,
+    cancel: CancellationToken,
+) -> (Option<String>, Option<Usage>) {
+    let Some((req, _, _)) =
+        build_semantic_handoff_request(config, provider, tools, session, custom_focus).await
+    else {
+        return (None, None);
+    };
+    run_semantic_handoff_stream(provider, req, 2, SEMANTIC_COMPACTION_TIMEOUT, cancel).await
+}
+
+/// Verified unsummarized tail metrics for a prefetched snapshot against the current session.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ValidatedPrefetch {
+    pub(crate) unsummarized_count: usize,
+    pub(crate) raw_unsummarized_tokens: u64,
+    pub(crate) calibrated_unsummarized_tokens: u64,
+}
+
+/// Verifies a prefetched snapshot still matches the active session prefix and (outside
+/// `EmergencyOverflow`) leaves a bounded unsummarized tail.
+pub(crate) fn validate_prefetched_handoff(
+    s: &SessionStore,
+    config: &CarnotConfig,
+    mode: CompactionMode,
+    snap_len: usize,
+    snap_last: &Arc<Message>,
+) -> Option<ValidatedPrefetch> {
+    let msgs = s.active_messages();
+    if snap_len < 2 || snap_len > msgs.len() {
+        return None;
+    }
+    if !Arc::ptr_eq(&msgs[snap_len - 1], snap_last) {
+        return None;
+    }
+    let keep_head = usize::from(keeps_turn1_head(msgs));
+    let mut tail_floor = keep_head;
+    while tail_floor < msgs.len() && is_compaction_summary(&msgs[tail_floor]) {
+        tail_floor += 1;
+    }
+    if snap_len <= tail_floor {
+        return None;
+    }
+    let unsummarized_count = msgs.len() - snap_len;
+    let raw_unsummarized_tokens = s.estimate_tail_tokens(snap_len);
+    let calibrated_unsummarized_tokens =
+        (raw_unsummarized_tokens as f64 * s.token_calibration_factor()).round() as u64;
+    if mode != CompactionMode::EmergencyOverflow {
+        let max_tail = max_prefetch_tail_tokens(
+            effective_proactive_trigger(config),
+            config.compaction_tail_budget_tokens,
+        );
+        if calibrated_unsummarized_tokens > max_tail {
             return None;
         }
-        return Some((trimmed.to_string(), usage));
     }
-    None
+    Some(ValidatedPrefetch {
+        unsummarized_count,
+        raw_unsummarized_tokens,
+        calibrated_unsummarized_tokens,
+    })
 }
+
+const PREFETCH_TAIL_NOTE: &str =
+    "(Captured before the trailing messages below; later messages supersede earlier next steps.)";
+const PREFETCH_EMERGENCY_GAP_NOTE: &str = "(Captured before emergency overflow recovery; some intermediate post-snapshot messages were truncated to fit the context window — use ReadTranscript if details are missing, and treat the trailing messages below as authoritative.)";
 
 #[expect(
     clippy::too_many_arguments,
@@ -767,24 +923,35 @@ pub(crate) async fn execute_compaction(
     raw_user_goal: &Mutex<Option<String>>,
     user_instructions: &Mutex<Vec<String>>,
     seg: &SegmentTracker,
+    prefetch: &CompactionPrefetch,
     custom_focus: Option<&str>,
     cancel: CancellationToken,
-) -> Result<(u64, u64, bool)> {
+) -> Result<CompactionOutcome> {
     // Guard against re-compacting an already-compacted single-summary session.
     let (pre_tokens, pre_msg_count) = {
         let s = session.lock().await;
         let tok = s.effective_context_tokens();
         let cnt = s.active_messages().len();
         if compaction_summary_index(s.active_messages()).is_some_and(|idx| idx + 1 >= cnt) {
-            return Ok((tok, tok, false));
+            return Ok(CompactionOutcome {
+                tokens_before: tok,
+                tokens_after: tok,
+                used_semantic_llm: false,
+                applied: false,
+            });
         }
         (tok, cnt)
     };
 
     // Invoke `Module::before_compact` hooks (`EmergencyOverflow` cannot be vetoed)
     let mut focus_parts: Vec<String> = Vec::new();
-    if let Some(f) = custom_focus.map(str::trim).filter(|s| !s.is_empty()) {
-        focus_parts.push(f.to_string());
+    if let Some(f) = custom_focus {
+        push_focus_unique(&mut focus_parts, f);
+    }
+    for m in modules {
+        if let Some(f) = m.static_compaction_focus() {
+            push_focus_unique(&mut focus_parts, f);
+        }
     }
     if !modules.is_empty() {
         let hook_ctx = CompactionHookContext {
@@ -797,15 +964,17 @@ pub(crate) async fn execute_compaction(
             match m.before_compact(&hook_ctx).await {
                 Ok(CompactionHookAction::Continue) => {}
                 Ok(CompactionHookAction::AddFocus(extra)) => {
-                    let t = extra.trim();
-                    if !t.is_empty() {
-                        focus_parts.push(t.to_string());
-                    }
+                    push_focus_unique(&mut focus_parts, &extra);
                 }
                 Ok(CompactionHookAction::Cancel { reason }) => {
                     if mode != CompactionMode::EmergencyOverflow {
                         tracing::info!(module = %m.name(), %reason, "compaction cancelled by module hook");
-                        return Ok((pre_tokens, pre_tokens, false));
+                        return Ok(CompactionOutcome {
+                            tokens_before: pre_tokens,
+                            tokens_after: pre_tokens,
+                            used_semantic_llm: false,
+                            applied: false,
+                        });
                     }
                 }
                 Err(e) => {
@@ -822,43 +991,70 @@ pub(crate) async fn execute_compaction(
 
     let git_facts = collect_git_facts(config.workspace_root.clone()).await;
 
-    // Tier 1: Try cache-warm semantic LLM handoff for Soft & Manual modes
-    // (Skip LLM call in EmergencyOverflow since the prompt already exceeds the physical window!)
-    let semantic_handoff = if mode == CompactionMode::EmergencyOverflow {
-        None
-    } else if let Some((text, usage)) = try_semantic_llm_handoff(
-        config,
-        provider,
-        tools,
-        session,
-        effective_focus.as_deref(),
-        cancel,
-    )
-    .await
-    {
-        // Account for compaction usage accurately in session & metrics
-        let turn_num = {
-            let mut m = metrics.lock().await;
-            m.requests += 1;
-            m.context_auc_tokens += usage.total_context_tokens();
-            if usage.cache_read_tokens > 0 {
-                m.prefix_cache_hits += 1;
-            } else {
-                m.prefix_cache_misses += 1;
-            }
-            m.total_usage.add_assign(&usage);
-            crate::add_cost_micros(total_cost_micros, usage.cost_usd);
-            m.turns
+    // Tier 1: Validate any Ready/InFlight prefetch BEFORE awaiting it so stale in-flight
+    // prefetches are cancelled immediately (0 ms) instead of stalling up to 60 s.
+    let mut prefetched_meta: Option<ValidatedPrefetch> = None;
+    let prefetched = if let Some((snap_len, snap_last)) = prefetch.peek_snapshot() {
+        let pre_valid = {
+            let s = session.lock().await;
+            validate_prefetched_handoff(&s, config, mode, snap_len, &snap_last)
         };
-        let _ = session.lock().await.record_usage(turn_num, usage.clone());
-        events.push(AgentEvent::UsageRecorded {
-            turn: turn_num,
-            usage,
-            rate_limits: Vec::new(),
-        });
-        Some(text)
+        if let Some(validated) = pre_valid {
+            if let Some(candidate) = prefetch
+                .take_or_await(mode, effective_focus.as_deref(), &cancel)
+                .await
+                && candidate.snapshot_msg_count == snap_len
+                && Arc::ptr_eq(&candidate.snapshot_last_msg, &snap_last)
+            {
+                tracing::info!(
+                    target: "carnot::compaction",
+                    mode = mode.as_str(),
+                    snapshot_msg_count = candidate.snapshot_msg_count,
+                    unsummarized_count = validated.unsummarized_count,
+                    unsummarized_tokens = validated.raw_unsummarized_tokens,
+                    "compaction_prefetch_consumed"
+                );
+                prefetched_meta = Some(validated);
+                Some(candidate.text)
+            } else {
+                None
+            }
+        } else {
+            tracing::debug!(
+                target: "carnot::compaction",
+                mode = mode.as_str(),
+                snapshot_msg_count = snap_len,
+                "compaction_prefetch_stale"
+            );
+            prefetch.invalidate();
+            None
+        }
     } else {
         None
+    };
+
+    let semantic_handoff = if let Some(text) = prefetched {
+        Some(text)
+    } else if mode == CompactionMode::EmergencyOverflow {
+        None
+    } else {
+        let (text, usage) = try_semantic_llm_handoff(
+            config,
+            provider,
+            tools,
+            session,
+            effective_focus.as_deref(),
+            cancel,
+        )
+        .await;
+        if let Some(usage) = usage {
+            let turn_num =
+                record_compaction_usage(metrics, total_cost_micros, events, usage.clone()).await;
+            if text.is_some() {
+                let _ = session.lock().await.record_usage(turn_num, usage);
+            }
+        }
+        text
     };
 
     let used_semantic_llm = semantic_handoff.is_some();
@@ -877,8 +1073,79 @@ pub(crate) async fn execute_compaction(
     );
 
     let mut s = session.lock().await;
+    let last_is_fresh_user_prompt = s
+        .active_messages()
+        .last()
+        .is_some_and(|m| m.role == Role::User && m.has_text() && !m.has_tool_result());
+
+    let (min_tail, max_tail, budget, handoff_note) = match mode {
+        CompactionMode::EmergencyOverflow => {
+            if let Some(meta) = prefetched_meta {
+                // Keep every post-snapshot message verbatim when it fits safely inside emergency
+                // headroom; otherwise truncate to the tight emergency budget and flag the gap.
+                let emergency_keep_cap = max_prefetch_tail_tokens(
+                    effective_proactive_trigger(config),
+                    config.compaction_tail_budget_tokens,
+                )
+                .min(config.context_window / 4);
+                if meta.calibrated_unsummarized_tokens <= emergency_keep_cap {
+                    let min_t = meta.unsummarized_count.max(2);
+                    (
+                        min_t,
+                        min_t.max(4),
+                        config
+                            .compaction_tail_budget_tokens
+                            .min(8_000)
+                            .max(meta.raw_unsummarized_tokens),
+                        (meta.unsummarized_count > 0).then_some(PREFETCH_TAIL_NOTE),
+                    )
+                } else {
+                    (
+                        2,
+                        4,
+                        config.compaction_tail_budget_tokens.min(8_000),
+                        Some(if meta.unsummarized_count > 2 {
+                            PREFETCH_EMERGENCY_GAP_NOTE
+                        } else {
+                            PREFETCH_TAIL_NOTE
+                        }),
+                    )
+                }
+            } else {
+                (2, 4, config.compaction_tail_budget_tokens.min(8_000), None)
+            }
+        }
+        CompactionMode::Soft | CompactionMode::Manual => {
+            if let Some(meta) = prefetched_meta {
+                // Keep every post-snapshot message verbatim (`min_tail >= unsummarized_count`
+                // guarantees `apply_compaction_budgeted` never drops post-snapshot turns).
+                let min_t = meta
+                    .unsummarized_count
+                    .max(usize::from(last_is_fresh_user_prompt));
+                (
+                    min_t,
+                    min_t.max(6),
+                    config.compaction_tail_budget_tokens,
+                    (meta.unsummarized_count > 0).then_some(PREFETCH_TAIL_NOTE),
+                )
+            } else if used_semantic_llm {
+                // Semantic LLM just synthesized the full conversation including the latest tool
+                // outputs. Keep small recent turns up to `budget`, and always keep an active
+                // fresh user prompt (`min_tail = 1`), without dragging giant already-summarized
+                // tool blobs past compaction.
+                let min_t = usize::from(last_is_fresh_user_prompt);
+                (min_t, 6, config.compaction_tail_budget_tokens, None)
+            } else {
+                (2, 6, config.compaction_tail_budget_tokens, None)
+            }
+        }
+    };
+
     let source = match semantic_handoff.as_deref() {
-        Some(text) => HandoffSource::Semantic(text),
+        Some(text) => HandoffSource::Semantic {
+            text,
+            note: handoff_note,
+        },
         None => HandoffSource::Carried,
     };
     let (summary, keep_head) = draft_summary(
@@ -892,29 +1159,6 @@ pub(crate) async fn execute_compaction(
         (EDIT_SNIPPETS_HEADER, &snippets),
         &module_state_notes,
     );
-
-    let last_is_fresh_user_prompt = s
-        .active_messages()
-        .last()
-        .is_some_and(|m| m.role == Role::User && m.has_text() && !m.has_tool_result());
-
-    let (min_tail, max_tail, budget) = match mode {
-        CompactionMode::EmergencyOverflow => {
-            (2, 4, config.compaction_tail_budget_tokens.min(8_000))
-        }
-        CompactionMode::Soft | CompactionMode::Manual => {
-            if used_semantic_llm {
-                // Semantic LLM just synthesized the full conversation including the latest tool
-                // outputs. Keep small recent turns up to `budget`, and always keep an active
-                // fresh user prompt (`min_tail = 1`), without dragging giant already-summarized
-                // tool blobs past compaction.
-                let min_t = usize::from(last_is_fresh_user_prompt);
-                (min_t, 6, config.compaction_tail_budget_tokens)
-            } else {
-                (2, 6, config.compaction_tail_budget_tokens)
-            }
-        }
-    };
 
     let (tokens_before, tokens_after) =
         s.apply_compaction_budgeted(summary, keep_head, budget, min_tail, max_tail)?;
@@ -931,14 +1175,23 @@ pub(crate) async fn execute_compaction(
     )
     .await;
 
-    Ok((tokens_before, tokens_after, used_semantic_llm))
+    Ok(CompactionOutcome {
+        tokens_before,
+        tokens_after,
+        used_semantic_llm,
+        applied: true,
+    })
 }
 
 /// Where the `[carnot:task-handoff]` section of a compaction summary comes from. Every variant
 /// is text a model wrote: it is neutralized and framed as non-authoritative.
 enum HandoffSource<'a> {
-    /// Handoff returned by the summarization call.
-    Semantic(&'a str),
+    /// Handoff returned by the summarization call (with an optional freshness/gap note when the
+    /// handoff came from a background prefetch captured before trailing messages).
+    Semantic {
+        text: &'a str,
+        note: Option<&'static str>,
+    },
     /// Handoff and next step the model passed to `Compact`.
     Model {
         handoff: &'a str,
@@ -1012,7 +1265,7 @@ fn draft_summary(
     // The kept turn-1 message already holds the objective verbatim; anchoring it again would
     // duplicate up to 24K chars in every compacted context.
     let goal_in_head = keep_head == 1 && hydrated_goal.as_deref() == Some(orig_goal.as_str());
-    let used_semantic_llm = matches!(source, HandoffSource::Semantic(_));
+    let used_semantic_llm = matches!(source, HandoffSource::Semantic { .. });
 
     // Assemble the final zero-loss compacted state message
     let mut summary = String::with_capacity(4096);
@@ -1046,10 +1299,17 @@ fn draft_summary(
     }
 
     match source {
-        HandoffSource::Semantic(llm_handoff) => {
+        HandoffSource::Semantic {
+            text: llm_handoff,
+            note,
+        } => {
             summary.push_str("\n[carnot:task-handoff]\n");
             summary.push_str(HANDOFF_PROVENANCE_LINE);
             summary.push('\n');
+            if let Some(note) = note {
+                summary.push_str(note);
+                summary.push('\n');
+            }
             summary.push_str(&neutralize_harness_markers(llm_handoff));
             summary.push('\n');
         }

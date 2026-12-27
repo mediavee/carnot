@@ -8,6 +8,7 @@
 
 mod compact_tool;
 pub mod compaction;
+mod compaction_prefetch;
 mod context;
 pub mod event_log;
 mod keep_warm;
@@ -26,6 +27,7 @@ mod turn;
 mod turn_tools;
 
 use crate::compaction::hydrate_anchors_from_session;
+use crate::compaction_prefetch::CompactionPrefetch;
 use crate::context::{
     PrefixFingerprint, apply_excluded_tools, effective_static_system_prompt,
     last_date_tag_in_messages,
@@ -177,6 +179,8 @@ pub struct Agent {
     active_segment: Mutex<SegmentTracker>,
     /// Cached UTC `YYYY-MM-DD` of the last emitted `[date: ... UTC]` note (O(1) per turn).
     last_emitted_date: Mutex<Option<String>>,
+    /// Coordinates late-threshold background compaction handoff prefetching.
+    compaction_prefetch: CompactionPrefetch,
 }
 
 /// Where a constructor takes its session from.
@@ -445,6 +449,7 @@ impl Agent {
             effect_locks: ToolEffectLocks::default(),
             active_segment: Mutex::new(segment),
             last_emitted_date: Mutex::new(initial_date),
+            compaction_prefetch: CompactionPrefetch::default(),
         })
     }
 }

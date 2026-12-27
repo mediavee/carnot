@@ -54,6 +54,10 @@ pub struct HostRegistration {
     /// `"before_compact"`, `"select_effort"`.
     #[serde(default)]
     pub hooks: Vec<String>,
+    /// Optional static compaction focus instruction (e.g. a host's `compaction_system.md`),
+    /// forwarded to background pre-compaction and deduplicated with any `before_compact` focus.
+    #[serde(default)]
+    pub compaction_focus: Option<String>,
     /// Per-callback timeout in milliseconds (default 300s to allow interactive approval gates).
     #[serde(default = "default_host_timeout_ms")]
     pub timeout_ms: u64,
@@ -386,6 +390,8 @@ pub struct HostRpcModule {
     bridge: Arc<HostRpcBridge>,
     tools: Vec<Arc<dyn Tool>>,
     hooks: HashSet<String>,
+    compaction_focus: Option<String>,
+    declared_compaction_focus: bool,
 }
 
 impl HostRpcModule {
@@ -400,10 +406,17 @@ impl HostRpcModule {
             .into_iter()
             .map(|h| h.trim().to_ascii_lowercase())
             .collect();
+        let declared_compaction_focus = reg.compaction_focus.is_some();
+        let compaction_focus = reg
+            .compaction_focus
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             bridge,
             tools,
             hooks,
+            compaction_focus,
+            declared_compaction_focus,
         }
     }
 
@@ -638,6 +651,14 @@ impl Module for HostRpcModule {
                 _ => Ok(BoundaryAction::Continue),
             }
         })
+    }
+
+    fn static_compaction_focus(&self) -> Option<&str> {
+        self.compaction_focus.as_deref()
+    }
+
+    fn has_dynamic_compaction_focus(&self) -> bool {
+        self.has_hook("before_compact") && !self.declared_compaction_focus
     }
 
     fn before_compact<'a>(
