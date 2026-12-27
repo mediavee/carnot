@@ -274,6 +274,13 @@ impl CarnotBuilder {
         self
     }
 
+    /// Enables or disables background compaction handoff prefetching shortly before the proactive
+    /// compaction trigger (default `true`).
+    pub fn background_compaction_prefetch(mut self, enabled: bool) -> Self {
+        self.config.background_compaction_prefetch = enabled;
+        self
+    }
+
     pub fn effort(mut self, effort: ReasoningEffort) -> Self {
         self.config.effort = effort;
         self

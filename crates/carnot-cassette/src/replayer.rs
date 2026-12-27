@@ -335,6 +335,10 @@ impl Provider for ReplayProvider {
         )
     }
 
+    fn supports_concurrent_prefetch(&self) -> bool {
+        false
+    }
+
     fn stream(
         &self,
         mut request: ProviderRequest,

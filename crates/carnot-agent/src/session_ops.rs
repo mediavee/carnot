@@ -94,6 +94,7 @@ impl Agent {
         *self.user_instructions.lock().await = hydrated_followups;
         *self.last_prefix_state.lock().await = None;
         self.cancel_idle_clock().await;
+        self.compaction_prefetch.invalidate();
         *self.last_prompt_context_tokens.lock().await = None;
         {
             let mut seg = self.active_segment.lock().await;
@@ -160,6 +161,7 @@ impl Agent {
             (forked, new_id, new_path, new_prefix, cur_model, shrank)
         };
         *self.session.lock().await = forked;
+        self.compaction_prefetch.invalidate();
         if sanitized_shrank {
             *self.last_prefix_state.lock().await = None;
             *self.last_prompt_context_tokens.lock().await = None;
@@ -473,6 +475,7 @@ impl Agent {
         *self.last_prompt_context_tokens.lock().await = None;
         self.session.lock().await.reset_token_calibration();
         self.cancel_idle_clock().await;
+        self.compaction_prefetch.invalidate();
         Ok(())
     }
 
@@ -748,7 +751,57 @@ impl Agent {
 
     pub async fn abort(&self) {
         self.cancel_current.lock().await.cancel();
+        self.compaction_prefetch.cancel_in_flight();
         self.tools.job_registry.kill_all();
+    }
+
+    pub(crate) async fn spawn_compaction_prefetch(
+        &self,
+        cfg: &CarnotConfig,
+        provider: &Arc<dyn Provider>,
+        pre_est: u64,
+        msg_count: usize,
+    ) -> bool {
+        self.compaction_prefetch
+            .maybe_spawn(
+                cfg,
+                provider,
+                &self.tools,
+                &self.modules,
+                &self.session,
+                &self.metrics,
+                &self.total_cost_micros,
+                &self.events,
+                self.cost_limit_usd(),
+                pre_est,
+                msg_count,
+            )
+            .await
+    }
+
+    /// Starts a background compaction handoff prefetch while the agent is idle, if the session
+    /// has crossed the late prefetch threshold. Safe to call after a turn settles on interactive
+    /// surfaces (such as the RPC server); returns `true` when a new background prefetch task was
+    /// spawned. Skipped if the last run was cancelled via [`Self::abort`].
+    pub async fn maybe_prefetch_compaction(&self) -> bool {
+        let Ok(_run_guard) = self.run_lock.try_lock() else {
+            return false;
+        };
+        if self.cancel_current.lock().await.is_cancelled() {
+            return false;
+        }
+        let (eff_cfg, eff_provider) = self.effective_config_and_provider().await;
+        let (pre_est, msg_count) = {
+            let s = self.session.lock().await;
+            (s.effective_context_tokens(), s.active_messages().len())
+        };
+        self.spawn_compaction_prefetch(&eff_cfg, &eff_provider, pre_est, msg_count)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_compaction_prefetch(&self) {
+        self.compaction_prefetch.wait_until_settled().await;
     }
 
     /// Atomically rolls back the most recent `Edit`/`Write` via its verified BLAKE3 CAS snapshot.
@@ -771,7 +824,7 @@ impl Agent {
             let g = self.active_segment.lock().await;
             g.clone()
         };
-        let res = execute_compaction(
+        let outcome = execute_compaction(
             CompactionMode::Manual,
             &eff_cfg,
             &eff_provider,
@@ -784,14 +837,19 @@ impl Agent {
             &self.raw_user_goal,
             &self.user_instructions,
             &seg_snapshot,
+            &self.compaction_prefetch,
             focus,
             CancellationToken::new(),
         )
-        .await;
-        if res.is_ok() {
+        .await?;
+        if outcome.applied {
             self.note_history_rewritten().await;
             self.active_segment.lock().await.reset();
         }
-        res
+        Ok((
+            outcome.tokens_before,
+            outcome.tokens_after,
+            outcome.used_semantic_llm,
+        ))
     }
 }

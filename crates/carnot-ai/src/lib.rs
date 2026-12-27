@@ -222,6 +222,13 @@ pub trait Provider: Send + Sync + std::fmt::Debug {
         self.rolling_cache_ttl_ms(model, ttl)
     }
 
+    /// True when concurrent speculative background calls (such as compaction prefetch) are safe
+    /// alongside the main turn stream. False for sequential cassette replayers/recorders where
+    /// concurrent requests would interleave out of order.
+    fn supports_concurrent_prefetch(&self) -> bool {
+        true
+    }
+
     fn stream(
         &self,
         request: ProviderRequest,

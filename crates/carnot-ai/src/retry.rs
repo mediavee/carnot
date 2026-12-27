@@ -155,6 +155,12 @@ impl Provider for ResilientProvider {
             .is_some_and(|p| p.can_keep_warm(request))
     }
 
+    fn supports_concurrent_prefetch(&self) -> bool {
+        self.providers
+            .iter()
+            .all(|p| p.supports_concurrent_prefetch())
+    }
+
     fn clear_sticky_turn(&self, turn_id: &str) {
         for p in &self.providers {
             p.clear_sticky_turn(turn_id);

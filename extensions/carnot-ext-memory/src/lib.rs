@@ -665,17 +665,23 @@ impl Module for MemoryModule {
         Box::pin(async move { Ok(digest) })
     }
 
+    fn static_compaction_focus(&self) -> Option<&str> {
+        Some(MEMORY_COMPACTION_FOCUS)
+    }
+
     fn before_compact<'a>(
         &'a self,
         _ctx: &'a CompactionHookContext,
     ) -> BoxFuture<'a, Result<CompactionHookAction>> {
         Box::pin(async {
             Ok(CompactionHookAction::AddFocus(
-                "Preserve durable user preferences, verified repo pitfalls, and architectural decisions so they stay consistent with cross-session memory.".into(),
+                MEMORY_COMPACTION_FOCUS.into(),
             ))
         })
     }
 }
+
+const MEMORY_COMPACTION_FOCUS: &str = "Preserve durable user preferences, verified repo pitfalls, and architectural decisions so they stay consistent with cross-session memory.";
 
 #[derive(Debug)]
 struct MemorySearchTool {

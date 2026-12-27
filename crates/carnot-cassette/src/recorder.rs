@@ -366,6 +366,12 @@ impl Provider for RecordingProvider {
         self.inner.can_keep_warm(request)
     }
 
+    /// Sequential turn numbering in cassette recordings cannot interleave speculative background
+    /// streams with the active turn loop.
+    fn supports_concurrent_prefetch(&self) -> bool {
+        false
+    }
+
     /// Forwarded unrecorded: a refresh carries no reply and is not a turn to replay.
     fn keep_warm(
         &self,

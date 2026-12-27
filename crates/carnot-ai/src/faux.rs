@@ -211,6 +211,10 @@ impl Provider for FauxProvider {
         self.native_tool_search
     }
 
+    fn supports_concurrent_prefetch(&self) -> bool {
+        false
+    }
+
     fn web_capabilities(&self, _model: &str) -> ProviderWebCapabilities {
         self.web_caps
     }

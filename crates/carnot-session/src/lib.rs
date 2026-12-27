@@ -939,6 +939,24 @@ impl SessionStore {
         Ok((tokens_before, tokens_after))
     }
 
+    /// Estimates the token size of `active_messages[start_index..]` after applying the same
+    /// thinking-strip and superseded-`Read` folding that [`Self::apply_compaction_budgeted`] uses.
+    pub fn estimate_tail_tokens(&self, start_index: usize) -> u64 {
+        let start = start_index.min(self.active_messages.len());
+        if start >= self.active_messages.len() {
+            return 0;
+        }
+        let superseded = superseded_read_results(&self.active_messages);
+        self.active_messages[start..]
+            .iter()
+            .map(|msg| {
+                fold_superseded_reads(msg, &superseded)
+                    .map_or_else(|| msg.without_thinking(), |m| m.without_thinking())
+                    .estimated_tokens()
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
     pub fn checkpoint_index(&self) -> Option<usize> {
         self.checkpoint_index
     }
