@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-27
+
+### Performance
+- Cold-prune large image blocks in `cold_prune_message`, replacing them with compact placeholders once they age past the live tail.
+- Re-encode large opaque PNG screenshots (> 512 KiB) as JPEG Q85 when smaller, preserving alpha-bearing PNGs unchanged.
+- Deduplicate unchanged image `Read` calls within the same session (with `fresh: true`, back-to-back repeat escape hatch, and reset on compaction or cold prune).
+
 ## [0.2.3] - 2026-12-25
 
 ### Features
