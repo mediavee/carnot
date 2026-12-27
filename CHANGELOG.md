@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-28
+
+### Features
+- Add late-threshold background pre-compaction (`background_pre_compaction`, default on; `--no-background-pre-compaction` CLI flag): when context reaches 90% of the compaction trigger (and after an idle RPC run settles above that mark), the agent forks the existing prompt-cache prefix in a background task to stream the semantic compaction handoff while the session keeps working. When compaction fires, a ready and valid handoff is spliced in with zero LLM wait, keeping post-snapshot messages verbatim when they fit the tail budget (or noting any gap in `EmergencyOverflow`).
+- Add optional `compaction_focus` to `host/register` and static/dynamic compaction focus hooks on `Module` (`MemoryModule`, `HooksModule`, `ClaudePluginsModule`, `HostRpcModule`) so background pre-compaction matches the real `before_compact` focus and never double-bills hosts or dynamic hooks (#52).
+
 ## [0.2.4] - 2026-12-27
 
 ### Performance
