@@ -336,6 +336,7 @@ impl Provider for FauxProvider {
                     .send(StreamEvent::Done {
                         message: Message {
                             role: Role::Assistant,
+                            provenance: carnot_core::PromptProvenance::Directive,
                             content: next_turn.blocks,
                         },
                         usage,

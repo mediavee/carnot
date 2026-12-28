@@ -69,27 +69,45 @@ impl CompactionMode {
     }
 }
 
-/// Computes the effective proactive compaction trigger, clamped safely below combined
-/// `context_window - max_output_tokens - compaction_reserve_tokens` (with an anti-thrash floor).
-pub fn effective_proactive_trigger(config: &CarnotConfig) -> u64 {
+/// Hard context threshold above which proactive compaction must run even inside the compaction
+/// cooldown window to avoid provider context-window overflows and long-context price cliffs.
+pub fn hard_compaction_trigger(config: &CarnotConfig) -> u64 {
     let output_headroom = u64::from(config.max_output_tokens).min(config.context_window / 2);
-    let hard_trigger = config
+    let hard = config
         .context_window
         .saturating_sub(output_headroom)
         .saturating_sub(config.compaction_reserve_tokens);
+    // Compact before the prompt crosses a long-context price tier (5x input on Haiku 5.5).
+    match carnot_core::ModelPricing::for_model(&config.model).long_context_threshold_tokens() {
+        Some(threshold) => hard.min(threshold.saturating_mul(9) / 10),
+        None => hard,
+    }
+}
+
+/// Computes the effective proactive compaction trigger, clamped safely below
+/// [`hard_compaction_trigger`] (with an anti-thrash floor).
+pub fn effective_proactive_trigger(config: &CarnotConfig) -> u64 {
+    let hard_trigger = hard_compaction_trigger(config);
     let floor = config
         .compaction_tail_budget_tokens
         .saturating_add(config.compaction_reserve_tokens)
         .min(hard_trigger);
-    let trigger = match config.soft_compaction_tokens {
+    match config.soft_compaction_tokens {
         Some(soft) if soft > 0 => soft.min(hard_trigger).max(floor),
         _ => hard_trigger,
-    };
-    // Compact before the prompt crosses a long-context price tier (5x input on Haiku 5.5).
-    match carnot_core::ModelPricing::for_model(&config.model).long_context_threshold_tokens() {
-        Some(threshold) => trigger.min(threshold.saturating_mul(9) / 10),
-        None => trigger,
     }
+}
+
+/// True when soft/proactive compaction may run: either no prior compaction is within
+/// `cooldown_turns`, or context has already reached `hard_trigger`.
+pub(crate) fn proactive_compaction_allowed(
+    turns_since_last: Option<u64>,
+    cooldown_turns: u64,
+    pre_est: u64,
+    hard_trigger: u64,
+) -> bool {
+    turns_since_last.is_none_or(|n| n >= cooldown_turns)
+        || (hard_trigger > 0 && pre_est >= hard_trigger)
 }
 
 /// Captures a bounded verbatim user instruction for the sacred compaction anchor.
@@ -170,7 +188,7 @@ pub fn hydrate_anchors_from_session(messages: &[Arc<Message>]) -> (Option<String
             continue;
         }
 
-        if msg.role != Role::User {
+        if msg.role != Role::User || msg.provenance.is_notice() {
             continue;
         }
         // The user's own text is the last untagged block: `prompt()` stores module notes and
@@ -1709,6 +1727,7 @@ Phase 2:\nLine A\nLine B\n\n\
     fn hydrate_anchors_keeps_raw_prompt_of_goal_session_first_message() {
         let first = Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::Text {
                     text: "[carnot:goal]\nCriterion: tests pass".into(),
@@ -1741,6 +1760,7 @@ Phase 2:\nLine A\nLine B\n\n\
     fn hydrate_anchors_skips_harness_nudges_and_unwraps_steers() {
         let steer_in_tool_result = Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::ToolResult {
                     tool_use_id: "t1".into(),
@@ -1754,6 +1774,7 @@ Phase 2:\nLine A\nLine B\n\n\
         };
         let max_tokens_recovery = Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::ToolResult {
                     tool_use_id: "t2".into(),
@@ -1810,6 +1831,7 @@ Read-only inspected files (details above): docs/spec.md, src/b.rs\n",
         );
         let turn = Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::ToolUse {
                     id: "t1".into(),

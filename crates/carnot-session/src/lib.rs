@@ -276,6 +276,9 @@ pub struct SessionStore {
     token_calibration_samples: u32,
     /// Unix timestamp (ms) of the most recent recorded session activity (used to detect cold provider caches).
     last_activity_unix_ms: Option<u64>,
+    /// Recorded provider turns since the most recent `Compaction` entry (replayed from JSONL
+    /// so compaction cooldown holds across separate `prompt()` runs and process restarts).
+    turns_since_last_compaction: Option<u64>,
     /// Inter-process exclusive lease held while this session file is open for writing.
     _lease: Option<SessionLease>,
 }
@@ -373,6 +376,7 @@ impl SessionStore {
             token_calibration: 1.0,
             token_calibration_samples: 0,
             last_activity_unix_ms: None,
+            turns_since_last_compaction: None,
             _lease: lease,
         };
 
@@ -517,6 +521,7 @@ impl SessionStore {
             token_calibration: 1.0,
             token_calibration_samples: 0,
             last_activity_unix_ms: None,
+            turns_since_last_compaction: None,
             _lease: lease,
         };
 
@@ -821,6 +826,7 @@ impl SessionStore {
         if count > 0 {
             self.push_message(Message {
                 role: Role::User,
+                provenance: carnot_core::PromptProvenance::Directive,
                 content: recovery,
             })?;
         }
@@ -971,6 +977,10 @@ impl SessionStore {
 
     pub fn last_activity_unix_ms(&self) -> Option<u64> {
         self.last_activity_unix_ms
+    }
+
+    pub fn turns_since_last_compaction(&self) -> Option<u64> {
+        self.turns_since_last_compaction
     }
 
     /// Opportunistically prunes oversized stale `ToolResult` text blocks outside the last
@@ -1197,6 +1207,9 @@ impl SessionStore {
                 ..
             } => {
                 self.last_activity_unix_ms = Some(*timestamp_unix_ms);
+                if let Some(n) = &mut self.turns_since_last_compaction {
+                    *n = n.saturating_add(1);
+                }
                 let billed = usage.total_context_tokens();
                 if billed > 0 {
                     self.observe_provider_calibration(billed);
@@ -1279,6 +1292,7 @@ impl SessionStore {
                 self.active_messages.push(Arc::new(summary_message.clone()));
                 self.active_messages.extend(tail);
                 self.checkpoint_index = Some(head_len);
+                self.turns_since_last_compaction = Some(0);
                 self.recompute_active_messages_est_tokens();
             }
             SessionEntry::ColdPrune {
@@ -1656,6 +1670,7 @@ mod tests {
         s.push_message(Message::user_text("task")).expect("u0");
         s.push_message(Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::Thinking {
                     thinking: "secret".into(),
@@ -1733,6 +1748,7 @@ mod tests {
         s.mark_checkpoint("cp0").expect("cp");
         s.push_message(Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::ToolResult {
                     tool_use_id: "c1".into(),
@@ -1878,6 +1894,7 @@ mod tests {
     fn tool_call(id: &str, name: &str, input: serde_json::Value) -> Message {
         Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::ToolUse {
                 id: id.into(),
                 name: name.into(),
@@ -1892,6 +1909,7 @@ mod tests {
     fn tool_reply(id: &str, text: impl Into<String>) -> Message {
         Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::ToolResult {
                 tool_use_id: id.into(),
                 content: vec![ToolResultBlock::text(text)],
@@ -2158,6 +2176,7 @@ mod tests {
         // Kept-tail assistant turn carrying signed thinking + redacted_thinking downstream of r1.
         s.push_message(Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::Thinking {
                     thinking: "deep thought".into(),
@@ -2214,6 +2233,7 @@ mod tests {
         .expect("e_fail");
         s.push_message(Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::ToolResult {
                 tool_use_id: "e_fail".into(),
                 content: vec![ToolResultBlock::text("old_string not found")],
@@ -2390,6 +2410,7 @@ mod tests {
         // Thinking-only assistant message (becomes empty after strip).
         s.push_message(Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::Thinking {
                 thinking: "only thinking".into(),
                 signature: Some("sig-h1".into()),
@@ -2411,6 +2432,7 @@ mod tests {
         // New message under H2 carries a signature bound to H2, followed by a checkpoint at index 3.
         s.push_message(Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::Thinking {
                     thinking: "h2 thought".into(),
@@ -2470,6 +2492,7 @@ mod tests {
         .expect("a1");
         s.push_message(Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::ToolResult {
                 tool_use_id: "t1".into(),
                 content: vec![
@@ -2493,6 +2516,7 @@ mod tests {
         .expect("a3");
         s.push_message(Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::ToolResult {
                 tool_use_id: "t2".into(),
                 content: vec![
@@ -2547,6 +2571,56 @@ mod tests {
         check(s.active_messages());
         let reloaded = SessionStore::load(&path).expect("reload");
         check(reloaded.active_messages());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turns_since_last_compaction_tracks_usage_resets_and_persists_across_load() {
+        let dir =
+            std::env::temp_dir().join(format!("carnot-session-cooldown-{}", uuid::Uuid::new_v4()));
+        let mut s =
+            SessionStore::create(Some(&dir), "m".into(), "sys".into(), vec![]).expect("create");
+        let path = s.path.clone().expect("path");
+
+        assert_eq!(s.turns_since_last_compaction(), None);
+        s.push_message(Message::user_text("hi")).expect("u1");
+        s.push_message(Message::assistant_text("hello"))
+            .expect("a1");
+        s.record_usage(1, Usage::default())
+            .expect("usage before compact");
+        assert_eq!(
+            s.turns_since_last_compaction(),
+            None,
+            "usage before any compaction must keep turns_since_last_compaction as None"
+        );
+
+        s.apply_compaction("[carnot:compaction mode=soft]\nsummary".into(), 0)
+            .expect("compact 1");
+        assert_eq!(s.turns_since_last_compaction(), Some(0));
+
+        for turn in 2..=4 {
+            s.record_usage(turn, Usage::default()).expect("usage");
+        }
+        assert_eq!(s.turns_since_last_compaction(), Some(3));
+
+        drop(s);
+        let mut reloaded = SessionStore::load(&path).expect("reload");
+        assert_eq!(
+            reloaded.turns_since_last_compaction(),
+            Some(3),
+            "cooldown turn counter must survive JSONL reload"
+        );
+
+        reloaded
+            .apply_compaction("[carnot:compaction mode=soft]\nsummary 2".into(), 0)
+            .expect("compact 2");
+        assert_eq!(reloaded.turns_since_last_compaction(), Some(0));
+        reloaded.record_usage(5, Usage::default()).expect("u5");
+        assert_eq!(reloaded.turns_since_last_compaction(), Some(1));
+
+        drop(reloaded);
+        let reloaded2 = SessionStore::load(&path).expect("reload 2");
+        assert_eq!(reloaded2.turns_since_last_compaction(), Some(1));
         let _ = fs::remove_dir_all(&dir);
     }
 }

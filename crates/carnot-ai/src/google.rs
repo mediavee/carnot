@@ -850,6 +850,7 @@ mod tests {
                 Arc::new(Message::user_text("read Cargo.toml")),
                 Arc::new(Message {
                     role: Role::Assistant,
+                    provenance: carnot_core::PromptProvenance::Directive,
                     content: vec![
                         ContentBlock::ToolUse {
                             id: "call_same".into(),

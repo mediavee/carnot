@@ -128,6 +128,7 @@ async fn conformance_anthropic_bearer_vs_xapikey_and_cross_origin_strip() {
         Message::user_text("hi"),
         Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::Opaque {
                     raw: json!({"type": "reasoning", "encrypted_content": "enc_openai"}),
@@ -235,6 +236,7 @@ async fn conformance_openai_compat_images_reasoning_deepseek_usage_and_retry_aft
     let msgs = vec![
         Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::Text {
                     text: "look".into(),
@@ -247,6 +249,7 @@ async fn conformance_openai_compat_images_reasoning_deepseek_usage_and_retry_aft
         },
         Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::Thinking {
                     thinking: "prior reasoning".into(),
@@ -269,6 +272,7 @@ async fn conformance_openai_compat_images_reasoning_deepseek_usage_and_retry_aft
         },
         Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::ToolResult {
                 tool_use_id: "prev_c1".into(),
                 content: vec![
@@ -386,6 +390,7 @@ async fn conformance_openai_responses_stateless_encrypted_reasoning_replay() {
         Message::user_text("first"),
         Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::Opaque {
                     raw: json!({"type": "reasoning", "id": "rs_0", "encrypted_content": "enc_0"}),
@@ -465,6 +470,7 @@ async fn conformance_google_gemini_and_antigravity_cloudcode_fallback_and_though
         Message::user_text("start"),
         Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::ToolUse {
                 id: "foreign_1".into(),
                 name: "Read".into(),
@@ -480,6 +486,7 @@ async fn conformance_google_gemini_and_antigravity_cloudcode_fallback_and_though
         },
         Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::ToolResult {
                 tool_use_id: "foreign_1".into(),
                 content: vec![ToolResultBlock::text("contents")],
@@ -973,6 +980,7 @@ async fn conformance_mistral_alnum9_tool_ids_empty_content_and_structured_thinki
         Message::user_text("inspect"),
         Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::ToolUse {
                     id: "toolu_01ForeignAnthropicId999".into(),
@@ -994,6 +1002,7 @@ async fn conformance_mistral_alnum9_tool_ids_empty_content_and_structured_thinki
         },
         Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::ToolResult {
                     tool_use_id: "toolu_01ForeignAnthropicId999".into(),

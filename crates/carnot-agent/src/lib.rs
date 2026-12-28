@@ -36,6 +36,7 @@ use crate::locks::ToolEffectLocks;
 use crate::segment::SegmentTracker;
 
 pub use compact_tool::COMPACT_TOOL_NAME;
+pub use compaction::CompactionMode;
 pub use context::{PromptInspection, PromptLayerFootprint, ToolFootprint};
 pub use event_log::{EventLog, EventStream};
 pub use keep_warm::KeepWarmGuard;
@@ -157,7 +158,7 @@ pub struct Agent {
     pending_steers: Mutex<Vec<String>>,
     pending_system_notes: Mutex<Vec<String>>,
     steer_notify: Arc<Notify>,
-    pending_follow_ups: Mutex<VecDeque<String>>,
+    pending_follow_ups: Mutex<VecDeque<(String, carnot_core::PromptProvenance)>>,
     permission_broker: Mutex<Option<Arc<dyn PermissionBroker>>>,
     question_broker: SharedQuestionBroker,
     goal_controller: std::sync::RwLock<Option<Arc<dyn carnot_ext::GoalController>>>,

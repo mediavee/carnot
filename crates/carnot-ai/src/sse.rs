@@ -68,6 +68,7 @@ pub(crate) fn build_done_event(
     usage.compute_cost(pricing);
     let message = Message {
         role: Role::Assistant,
+        provenance: carnot_core::PromptProvenance::Directive,
         content,
     };
     StreamEvent::Done {

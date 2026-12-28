@@ -174,11 +174,45 @@ impl ToolResultBlock {
     }
 }
 
+/// Authority / compaction-pinning provenance of a `Role::User` message.
+///
+/// Never sent on the provider wire (zero cache impact); persisted in session JSONL only when
+/// `Notice` so host-delivered machine updates (task reports, peer wakes, command exits) stay
+/// ordinary `role: "user"` turns without entering `[carnot:user-followups]` or evicting real
+/// human directives across compactions and resumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptProvenance {
+    #[default]
+    Directive,
+    Notice,
+}
+
+impl PromptProvenance {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "directive" => Some(Self::Directive),
+            "notice" => Some(Self::Notice),
+            _ => None,
+        }
+    }
+
+    pub const fn is_directive(&self) -> bool {
+        matches!(self, Self::Directive)
+    }
+
+    pub const fn is_notice(self) -> bool {
+        matches!(self, Self::Notice)
+    }
+}
+
 /// A single conversation message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     pub content: Vec<ContentBlock>,
+    #[serde(default, skip_serializing_if = "PromptProvenance::is_directive")]
+    pub provenance: PromptProvenance,
 }
 
 /// Content-aware, single-pass token estimator (zero allocation).
@@ -215,25 +249,37 @@ pub fn estimate_text_tokens(text: &str) -> u64 {
 }
 
 impl Message {
-    pub fn user_text(text: impl Into<String>) -> Self {
+    pub fn new(role: Role, content: Vec<ContentBlock>) -> Self {
         Self {
-            role: Role::User,
-            content: vec![ContentBlock::Text { text: text.into() }],
+            role,
+            content,
+            provenance: PromptProvenance::Directive,
         }
+    }
+
+    #[must_use]
+    pub fn with_provenance(mut self, provenance: PromptProvenance) -> Self {
+        self.provenance = provenance;
+        self
+    }
+
+    pub fn user_text(text: impl Into<String>) -> Self {
+        Self::new(Role::User, vec![ContentBlock::Text { text: text.into() }])
+    }
+
+    pub fn user_notice(text: impl Into<String>) -> Self {
+        Self::user_text(text).with_provenance(PromptProvenance::Notice)
     }
 
     pub fn system_note(text: impl Into<String>) -> Self {
-        Self {
-            role: Role::System,
-            content: vec![ContentBlock::Text { text: text.into() }],
-        }
+        Self::new(Role::System, vec![ContentBlock::Text { text: text.into() }])
     }
 
     pub fn assistant_text(text: impl Into<String>) -> Self {
-        Self {
-            role: Role::Assistant,
-            content: vec![ContentBlock::Text { text: text.into() }],
-        }
+        Self::new(
+            Role::Assistant,
+            vec![ContentBlock::Text { text: text.into() }],
+        )
     }
 
     /// Concatenated text content of this message (ignores images & thinking).
@@ -278,6 +324,7 @@ impl Message {
     pub fn without_thinking(&self) -> Self {
         Self {
             role: self.role,
+            provenance: self.provenance,
             content: self
                 .content
                 .iter()

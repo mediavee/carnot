@@ -217,6 +217,7 @@ async fn sparse_date_note_emitted_once_preserved_across_compaction_and_absent_fr
         Arc::new(Message::user_text("[date: 2020-01-01 UTC]\n\nold")),
         Arc::new(Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::Text {
                 text: "[date: 2099-12-31 UTC]".into(),
             }],
@@ -363,6 +364,7 @@ impl carnot_ai::Provider for StepProvider {
                         }
                         let message = carnot_core::Message {
                             role: Role::Assistant,
+                            provenance: carnot_core::PromptProvenance::Directive,
                             content: turn.blocks,
                         };
                         let _ = tx
@@ -1043,6 +1045,7 @@ async fn resume_with_changed_tool_set_strips_stale_signed_thinking() {
     store
         .push_message(Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::Thinking {
                     thinking: "secret".into(),
@@ -1662,4 +1665,208 @@ async fn compaction_snippets_enforce_confinement_deny_policy_and_full_byte_budge
     }
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[tokio::test]
+async fn compaction_cooldown_persists_across_runs_and_resumes_and_soft_compact_respects_it() {
+    let dir = std::env::temp_dir().join(format!("carnot-agent-cooldown-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let mut cfg = CarnotConfig::new(dir.clone());
+    cfg.modules.sandbox = false;
+    cfg.session_dir = dir.join("sessions");
+    cfg.context_window = 200_000;
+    cfg.soft_compaction_tokens = Some(100);
+    cfg.compaction_tail_budget_tokens = 50;
+    cfg.compaction_reserve_tokens = 50;
+    cfg.compaction_cooldown_turns = 30;
+
+    let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+    let tools = ToolRegistry::with_canonical_lid_tools(&cfg, cas);
+    let mut turns = vec![
+        ScriptedTurn::text("reply 1"),
+        ScriptedTurn::text("## 1. Exact Constraints & Edge Cases\n- handoff 1"),
+    ];
+    for i in 0..8 {
+        turns.push(ScriptedTurn::text(format!("reply {}", i + 2)));
+    }
+    let faux = Arc::new(FauxProvider::new(turns));
+    let agent = Agent::new(cfg.clone(), faux, tools, Vec::new(), true).expect("agent");
+    let session_path = agent.session_file().await.expect("session file");
+
+    agent.prompt("turn 1 directive").await.expect("p1");
+    let (_, _, semantic, applied) = agent
+        .compact_with_focus_and_mode(None, CompactionMode::Manual)
+        .await
+        .expect("manual compact");
+    assert!(applied && semantic);
+
+    // Soft compact immediately inside cooldown must skip without calling the provider.
+    let (_, _, soft_sem, soft_applied) = agent
+        .compact_with_focus_and_mode(None, CompactionMode::Soft)
+        .await
+        .expect("soft compact in cooldown");
+    assert!(
+        !soft_applied && !soft_sem,
+        "soft compaction must skip inside persisted cooldown"
+    );
+
+    // Push enough separate user prompts to cross msg_count >= 10 AND pre_est >= soft_trigger
+    // while staying well below compaction_cooldown_turns = 30.
+    let big_prompt = "x".repeat(4_000);
+    for _ in 0..6 {
+        agent.prompt(big_prompt.clone()).await.expect("followup");
+    }
+    let compactions_before_resume = agent
+        .session_entries()
+        .await
+        .iter()
+        .filter(|e| matches!(e, carnot_session::SessionEntry::Compaction { .. }))
+        .count();
+    assert_eq!(
+        compactions_before_resume, 1,
+        "proactive compaction must not re-fire across separate prompt() runs inside cooldown"
+    );
+
+    drop(agent);
+
+    // Resume from disk: cooldown must STILL hold across process restarts!
+    let cas2 = Arc::new(CasStore::open(&dir).expect("cas2"));
+    let tools2 = ToolRegistry::with_canonical_lid_tools(&cfg, cas2);
+    let faux2 = Arc::new(FauxProvider::new(vec![
+        ScriptedTurn::text("resumed reply"),
+        ScriptedTurn::text("## 1. Exact Constraints & Edge Cases\n- hard override handoff"),
+    ]));
+    let resumed =
+        Agent::resume(&session_path, cfg.clone(), faux2, tools2, Vec::new()).expect("resume");
+    let (_, _, _, applied_resumed) = resumed
+        .compact_with_focus_and_mode(None, CompactionMode::Soft)
+        .await
+        .expect("soft after resume");
+    assert!(
+        !applied_resumed,
+        "cooldown must still block soft compaction immediately after Agent::resume"
+    );
+
+    // Hard-trigger safety override: if context_window shrinks below current tokens, Soft runs!
+    drop(resumed);
+    let mut hard_cfg = cfg;
+    hard_cfg.context_window = 2_000;
+    hard_cfg.max_output_tokens = 256;
+    hard_cfg.compaction_reserve_tokens = 256;
+    let cas3 = Arc::new(CasStore::open(&dir).expect("cas3"));
+    let tools3 = ToolRegistry::with_canonical_lid_tools(&hard_cfg, cas3);
+    let faux3 = Arc::new(FauxProvider::new(vec![ScriptedTurn::text(
+        "## 1. Exact Constraints & Edge Cases\n- hard override handoff",
+    )]));
+    let hard_agent =
+        Agent::resume(&session_path, hard_cfg, faux3, tools3, Vec::new()).expect("resume hard");
+    let (_, _, _, hard_applied) = hard_agent
+        .compact_with_focus_and_mode(None, CompactionMode::Soft)
+        .await
+        .expect("soft hard override");
+    assert!(
+        hard_applied,
+        "hard_compaction_trigger must override cooldown to prevent context overflows"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn prompt_provenance_notice_is_excluded_from_tier0_anchors_across_compaction_and_resume() {
+    let dir =
+        std::env::temp_dir().join(format!("carnot-agent-provenance-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let mut cfg = CarnotConfig::new(dir.clone());
+    cfg.modules.sandbox = false;
+    cfg.session_dir = dir.join("sessions");
+
+    let mut turns = vec![
+        ScriptedTurn::text("ack goal"),
+        ScriptedTurn::text("ack directive"),
+    ];
+    for i in 0..20 {
+        turns.push(ScriptedTurn::text(format!("handled notice {i}")));
+    }
+    turns.push(ScriptedTurn::text(
+        "## 1. Exact Constraints & Edge Cases\n- summary 1",
+    ));
+    let cas = Arc::new(CasStore::open(&dir).expect("cas"));
+    let tools = ToolRegistry::with_canonical_lid_tools(&cfg, cas);
+    let faux = Arc::new(FauxProvider::new(turns));
+    let agent = Agent::new(cfg.clone(), faux, tools, Vec::new(), true).expect("agent");
+    let session_path = agent.session_file().await.expect("session file");
+
+    agent
+        .prompt("SACRED_GOAL_DIRECTIVE_ALPHA")
+        .await
+        .expect("goal");
+    agent
+        .prompt("SACRED_FOLLOWUP_DIRECTIVE_BETA")
+        .await
+        .expect("directive followup");
+
+    // Flood more than MAX_PINNED_FOLLOWUPS (16) machine notices via both prompt and follow_up.
+    for i in 0..20 {
+        agent
+            .prompt_with_provenance(
+                format!("MACHINE_NOTICE_PAYLOAD_{i}"),
+                carnot_core::PromptProvenance::Notice,
+            )
+            .await
+            .expect("notice");
+    }
+
+    agent.compact_now().await.expect("compact 1");
+    let summary1 = agent
+        .active_messages()
+        .await
+        .iter()
+        .map(|m| m.text_concat())
+        .find(|t| t.contains("[carnot:compaction"))
+        .expect("summary 1");
+    assert!(
+        summary1.contains("SACRED_GOAL_DIRECTIVE_ALPHA"),
+        "original goal must remain anchored"
+    );
+    assert!(
+        summary1.contains("SACRED_FOLLOWUP_DIRECTIVE_BETA"),
+        "human directive must NOT be evicted by 20 machine notices"
+    );
+    assert!(
+        !summary1.contains("MACHINE_NOTICE_PAYLOAD_"),
+        "machine notices must never enter [carnot:user-followups]: {summary1}"
+    );
+
+    // Reload from disk and push one more notice before compacting again.
+    drop(agent);
+    let cas2 = Arc::new(CasStore::open(&dir).expect("cas2"));
+    let tools2 = ToolRegistry::with_canonical_lid_tools(&cfg, cas2);
+    let faux2 = Arc::new(FauxProvider::new(vec![
+        ScriptedTurn::text("ack post-resume notice"),
+        ScriptedTurn::text("## 1. Exact Constraints & Edge Cases\n- summary 2"),
+    ]));
+    let resumed = Agent::resume(&session_path, cfg, faux2, tools2, Vec::new()).expect("resume");
+    resumed
+        .prompt_with_provenance(
+            "POST_RESUME_MACHINE_NOTICE",
+            carnot_core::PromptProvenance::Notice,
+        )
+        .await
+        .expect("post-resume notice");
+    resumed.compact_now().await.expect("compact 2");
+
+    let summary2 = resumed
+        .active_messages()
+        .await
+        .iter()
+        .map(|m| m.text_concat())
+        .find(|t| t.contains("[carnot:compaction"))
+        .expect("summary 2");
+    assert!(summary2.contains("SACRED_GOAL_DIRECTIVE_ALPHA"));
+    assert!(summary2.contains("SACRED_FOLLOWUP_DIRECTIVE_BETA"));
+    assert!(!summary2.contains("POST_RESUME_MACHINE_NOTICE"));
+    assert!(!summary2.contains("MACHINE_NOTICE_PAYLOAD_"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

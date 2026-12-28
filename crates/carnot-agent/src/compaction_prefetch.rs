@@ -742,6 +742,7 @@ mod tests {
                             .send(StreamEvent::Done {
                                 message: Message {
                                     role: Role::Assistant,
+                                    provenance: carnot_core::PromptProvenance::Directive,
                                     content: blocks,
                                 },
                                 usage,
