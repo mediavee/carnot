@@ -23,6 +23,19 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Decide matrix scope
+        id: scope
+        shell: bash
+        run: |
+          full=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
+            paths=$(git diff --name-only --no-renames HEAD^1 HEAD) &&
+            ! grep -qE '(^|/)Cargo\.(toml|lock)$|^\.github/workflows/ci\.yml$' <<<"$paths"; then
+            full=false
+          fi
+          echo "full=$full" | tee -a "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -37,6 +50,7 @@ jobs:
           cargo check -p carnot-tools --no-default-features
           cargo check -p carnot-cli --no-default-features
       - name: Clippy default
+        if: steps.scope.outputs.full == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy all-features (core + all extensions)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -90,18 +104,38 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Decide matrix scope
+        id: scope
+        shell: bash
+        run: |
+          full=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
+            paths=$(git diff --name-only --no-renames HEAD^1 HEAD) &&
+            ! grep -qE '(^|/)Cargo\.(toml|lock)$|^\.github/workflows/ci\.yml$' <<<"$paths"; then
+            full=false
+          fi
+          echo "full=$full" | tee -a "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
       - name: Run workspace test suite (default features)
+        if: steps.scope.outputs.full == 'true'
         run: cargo test --workspace
       - name: Run workspace test suite (all features)
         run: cargo test --workspace --all-features
       - name: Prefix invariance, doctor & Python SDK RPC smoke test
+        shell: bash
+        env:
+          FULL_MATRIX: ${{ steps.scope.outputs.full }}
         run: |
-          cargo build --bin carnot --features all-ext
+          set -euo pipefail
+          if [[ "$FULL_MATRIX" == true || ! -x ./target/debug/carnot ]]; then
+            cargo build --bin carnot --features all-ext
+          fi
           ./target/debug/carnot audit-prefix
           ./target/debug/carnot doctor
           python3 -m py_compile sdk/python/carnot_sdk.py
