@@ -237,6 +237,36 @@ pub async fn serve_rpc_stdio_with_extension(
     .await
 }
 
+/// Parses an optional `"provenance"` RPC parameter (`"directive"` default, or `"notice"`).
+fn parse_prompt_provenance(
+    params: &Value,
+) -> std::result::Result<carnot_core::PromptProvenance, String> {
+    match params.get("provenance") {
+        None | Some(Value::Null) => Ok(carnot_core::PromptProvenance::Directive),
+        Some(Value::String(s)) => carnot_core::PromptProvenance::parse(s).ok_or_else(|| {
+            format!("invalid provenance {s:?}; expected \"directive\" or \"notice\"")
+        }),
+        Some(_) => Err("invalid provenance: expected string (\"directive\" or \"notice\")".into()),
+    }
+}
+
+/// Parses an optional `"mode"` RPC parameter on `compact` (`"manual"` default, or `"soft"`).
+fn parse_compaction_mode(
+    params: &Value,
+) -> std::result::Result<carnot_agent::CompactionMode, String> {
+    match params.get("mode") {
+        None | Some(Value::Null) => Ok(carnot_agent::CompactionMode::Manual),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "manual" => Ok(carnot_agent::CompactionMode::Manual),
+            "soft" => Ok(carnot_agent::CompactionMode::Soft),
+            _ => Err(format!(
+                "invalid compact mode {s:?}; expected \"manual\" or \"soft\""
+            )),
+        },
+        Some(_) => Err("invalid compact mode: expected string (\"manual\" or \"soft\")".into()),
+    }
+}
+
 /// Serialize the final reply and handoff with prompt admission. Direct steer and follow-up
 /// calls can still queue while stdout is blocked, so inspect the queue after the flush.
 async fn finish_run(
@@ -255,7 +285,7 @@ async fn finish_run(
             let next = if shutting_down.load(Ordering::Acquire) {
                 None
             } else {
-                agent.take_pending_wakeup().await
+                agent.take_pending_wakeup_with_provenance().await
             };
             *guard = next.is_some();
             // Under the admission lock: the next run has to find the clock it stops.
@@ -265,10 +295,10 @@ async fn finish_run(
             }
             next
         };
-        let Some(followup) = next else {
+        let Some((followup, provenance)) = next else {
             break;
         };
-        let _ = agent.prompt(followup).await;
+        let _ = agent.prompt_with_provenance(followup, provenance).await;
     }
 }
 
@@ -376,6 +406,14 @@ async fn serve_rpc_loop(
         let params = req.get("params").cloned().unwrap_or(Value::Null);
 
         if method == "prompt" {
+            let provenance = match parse_prompt_provenance(&params) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let err_reply = rpc_err(id, -32602, msg);
+                    write_frame(&stdout, &err_reply).await?;
+                    continue;
+                }
+            };
             bg_tasks.retain(|h| !h.is_finished());
             let mut active = run_active.lock().await;
             if *active || agent.is_busy() {
@@ -399,7 +437,7 @@ async fn serve_rpc_loop(
                         continue;
                     }
                     "follow_up" | "followUp" => {
-                        agent.follow_up(text).await;
+                        agent.follow_up_with_provenance(text, provenance).await;
                         drop(active);
                         let ok = rpc_ok(id, json!({"queued": "follow_up"}));
                         write_frame(&stdout, &ok).await?;
@@ -431,7 +469,7 @@ async fn serve_rpc_loop(
                 write_frame(&stdout, &ack).await?;
             }
             bg_tasks.push(tokio::spawn(async move {
-                let first_res = ag.prompt_blocks(blocks).await;
+                let first_res = ag.prompt_blocks_with_provenance(blocks, provenance).await;
                 let reply = (!ack_only).then(|| match first_res {
                     Ok(o) => rpc_ok(
                         id,
@@ -491,6 +529,14 @@ async fn serve_rpc_loop(
         }
 
         if method == "compact" {
+            let mode = match parse_compaction_mode(&params) {
+                Ok(m) => m,
+                Err(msg) => {
+                    let err_reply = rpc_err(id, -32602, msg);
+                    write_frame(&stdout, &err_reply).await?;
+                    continue;
+                }
+            };
             bg_tasks.retain(|h| !h.is_finished());
             let focus = params
                 .get("focus")
@@ -504,13 +550,14 @@ async fn serve_rpc_loop(
             let out = Arc::clone(&stdout);
             // Spawn so `before_compact` host callbacks never deadlock on stdin!
             bg_tasks.push(tokio::spawn(async move {
-                let reply = match ag.compact_now_with_focus(focus.as_deref()).await {
-                    Ok((before, after, semantic)) => rpc_ok(
+                let reply = match ag.compact_with_focus_and_mode(focus.as_deref(), mode).await {
+                    Ok((before, after, semantic, compacted)) => rpc_ok(
                         id,
                         json!({
                             "tokens_before": before,
                             "tokens_after": after,
                             "semantic_llm": semantic,
+                            "compacted": compacted,
                         }),
                     ),
                     Err(e) => rpc_err(id, -32000, e.to_string()),
@@ -530,15 +577,18 @@ async fn serve_rpc_loop(
                 agent.steer(text).await;
                 rpc_ok(id, json!({"queued": true}))
             }
-            "follow_up" => {
-                let text = params
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                agent.follow_up(text).await;
-                rpc_ok(id, json!({"queued": true}))
-            }
+            "follow_up" => match parse_prompt_provenance(&params) {
+                Ok(provenance) => {
+                    let text = params
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    agent.follow_up_with_provenance(text, provenance).await;
+                    rpc_ok(id, json!({"queued": true}))
+                }
+                Err(msg) => rpc_err(id, -32602, msg),
+            },
             "undo" => match agent.undo_last_edit() {
                 Ok(path) => rpc_ok(
                     id,
@@ -953,5 +1003,42 @@ mod tests {
             "state_payload must include prefix_retention_rate"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_prompt_provenance_and_compaction_mode_validate_params() {
+        assert_eq!(
+            parse_prompt_provenance(&json!({})),
+            Ok(carnot_core::PromptProvenance::Directive)
+        );
+        assert_eq!(
+            parse_prompt_provenance(&json!({"provenance": null})),
+            Ok(carnot_core::PromptProvenance::Directive)
+        );
+        assert_eq!(
+            parse_prompt_provenance(&json!({"provenance": "directive"})),
+            Ok(carnot_core::PromptProvenance::Directive)
+        );
+        assert_eq!(
+            parse_prompt_provenance(&json!({"provenance": "notice"})),
+            Ok(carnot_core::PromptProvenance::Notice)
+        );
+        assert!(parse_prompt_provenance(&json!({"provenance": "bogus"})).is_err());
+        assert!(parse_prompt_provenance(&json!({"provenance": 42})).is_err());
+
+        assert_eq!(
+            parse_compaction_mode(&json!({})),
+            Ok(carnot_agent::CompactionMode::Manual)
+        );
+        assert_eq!(
+            parse_compaction_mode(&json!({"mode": "manual"})),
+            Ok(carnot_agent::CompactionMode::Manual)
+        );
+        assert_eq!(
+            parse_compaction_mode(&json!({"mode": "soft"})),
+            Ok(carnot_agent::CompactionMode::Soft)
+        );
+        assert!(parse_compaction_mode(&json!({"mode": "emergency"})).is_err());
+        assert!(parse_compaction_mode(&json!({"mode": true})).is_err());
     }
 }

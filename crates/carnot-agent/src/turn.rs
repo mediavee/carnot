@@ -4,8 +4,8 @@
 use crate::compact_tool::compact_call_input;
 use crate::compaction::{
     CompactionMode, EMPTY_REPLY_NUDGE, MAX_ANCHORED_GOAL_CHARS, MAX_TOKENS_NUDGE, USER_STEER_TAG,
-    clip_anchor_text, effective_proactive_trigger, execute_compaction, neutralize_harness_markers,
-    pin_followup,
+    clip_anchor_text, effective_proactive_trigger, execute_compaction, hard_compaction_trigger,
+    neutralize_harness_markers, pin_followup, proactive_compaction_allowed,
 };
 use crate::context::{
     PrefixFingerprint, cached_request_params, compute_messages_prefix_hash,
@@ -17,8 +17,8 @@ use crate::segment::MeterReading;
 use crate::{Agent, RunOutcome, add_cost_micros, tool_search};
 use carnot_ai::{ProviderRequest, StreamEvent};
 use carnot_core::{
-    AgentEvent, CarnotError, ContentBlock, Message, Result, Role, StopReason, ToolEffects,
-    ToolOutput, ToolResultBlock, Usage,
+    AgentEvent, CarnotError, ContentBlock, Message, PromptProvenance, Result, Role, StopReason,
+    ToolEffects, ToolOutput, ToolResultBlock, Usage,
 };
 use carnot_ext::{BoundaryAction, TurnBoundarySnapshot};
 use std::collections::HashMap;
@@ -97,6 +97,23 @@ impl Agent {
             .await
     }
 
+    /// Runs a user text prompt with explicit [`PromptProvenance`] (`Notice` wakes run normally
+    /// without entering Tier-0 compaction anchors).
+    pub async fn prompt_with_provenance(
+        &self,
+        user_prompt: impl Into<String>,
+        provenance: PromptProvenance,
+    ) -> Result<RunOutcome> {
+        self.prompt_blocks_with_cancel_and_provenance(
+            vec![ContentBlock::Text {
+                text: user_prompt.into(),
+            }],
+            CancellationToken::new(),
+            provenance,
+        )
+        .await
+    }
+
     /// Runs a user text prompt bound to an external `CancellationToken` (e.g. a worker lifecycle
     /// or parent tool cancellation token) so cancellation fired right before the run starts is
     /// never lost.
@@ -105,19 +122,38 @@ impl Agent {
         user_prompt: impl Into<String>,
         external_cancel: CancellationToken,
     ) -> Result<RunOutcome> {
-        self.prompt_blocks_with_cancel(
+        self.prompt_blocks_with_cancel_and_provenance(
             vec![ContentBlock::Text {
                 text: user_prompt.into(),
             }],
             external_cancel,
+            PromptProvenance::Directive,
         )
         .await
     }
 
     /// Runs a multimodal user prompt (text + images) through the full multi-turn agent loop.
     pub async fn prompt_blocks(&self, user_blocks: Vec<ContentBlock>) -> Result<RunOutcome> {
-        self.prompt_blocks_with_cancel(user_blocks, CancellationToken::new())
-            .await
+        self.prompt_blocks_with_cancel_and_provenance(
+            user_blocks,
+            CancellationToken::new(),
+            PromptProvenance::Directive,
+        )
+        .await
+    }
+
+    /// Runs a multimodal user prompt with explicit [`PromptProvenance`].
+    pub async fn prompt_blocks_with_provenance(
+        &self,
+        user_blocks: Vec<ContentBlock>,
+        provenance: PromptProvenance,
+    ) -> Result<RunOutcome> {
+        self.prompt_blocks_with_cancel_and_provenance(
+            user_blocks,
+            CancellationToken::new(),
+            provenance,
+        )
+        .await
     }
 
     async fn emit_terminal_error_events(&self, err: &CarnotError) {
@@ -155,7 +191,12 @@ impl Agent {
             return Ok(None);
         }
         match self
-            .prompt_inner_opts(Vec::new(), CancellationToken::new(), true)
+            .prompt_inner_opts(
+                Vec::new(),
+                CancellationToken::new(),
+                true,
+                PromptProvenance::Directive,
+            )
             .await
         {
             Ok(outcome) => Ok(Some(outcome)),
@@ -172,9 +213,24 @@ impl Agent {
         user_blocks: Vec<ContentBlock>,
         external_cancel: CancellationToken,
     ) -> Result<RunOutcome> {
+        self.prompt_blocks_with_cancel_and_provenance(
+            user_blocks,
+            external_cancel,
+            PromptProvenance::Directive,
+        )
+        .await
+    }
+
+    /// Runs a multimodal user prompt bound to an external `CancellationToken` and provenance.
+    pub async fn prompt_blocks_with_cancel_and_provenance(
+        &self,
+        user_blocks: Vec<ContentBlock>,
+        external_cancel: CancellationToken,
+        provenance: PromptProvenance,
+    ) -> Result<RunOutcome> {
         let _run_guard = self.run_lock.lock().await;
         match self
-            .prompt_inner_opts(user_blocks, external_cancel, false)
+            .prompt_inner_opts(user_blocks, external_cancel, false, provenance)
             .await
         {
             Ok(outcome) => Ok(outcome),
@@ -190,6 +246,7 @@ impl Agent {
         user_blocks: Vec<ContentBlock>,
         external_cancel: CancellationToken,
         continue_existing: bool,
+        provenance: PromptProvenance,
     ) -> Result<RunOutcome> {
         let cancel = external_cancel.child_token();
         *self.cancel_current.lock().await = cancel.clone();
@@ -223,8 +280,10 @@ impl Agent {
         let mut preamble_parts: Vec<String> = Vec::new();
 
         // Capture full verbatim user objective BEFORE Turn-1 `[workspace-facts]`/`AGENTS.md` injection
-        // (and track any subsequent follow-up prompts so compaction NEVER drops user requirements!)
-        if !initial_text.trim().is_empty() {
+        // (and track any subsequent follow-up prompts so compaction NEVER drops user requirements!).
+        // Machine notices (`PromptProvenance::Notice`) stay unpinned so async wakes never evict
+        // human directives from the bounded `[carnot:user-followups]` ring.
+        if !initial_text.trim().is_empty() && !provenance.is_notice() {
             let mut goal = self.raw_user_goal.lock().await;
             if goal.is_none() {
                 *goal = Some(clip_anchor_text(&initial_text, MAX_ANCHORED_GOAL_CHARS));
@@ -372,18 +431,14 @@ impl Agent {
                 let mut combined = Vec::with_capacity(1 + initial_content.len());
                 combined.push(ContentBlock::Text { text: prefix });
                 combined.extend(initial_content);
-                s.push_message(Message {
-                    role: Role::User,
-                    content: combined,
-                })?;
+                s.push_message(Message::new(Role::User, combined).with_provenance(provenance))?;
             } else {
                 for note in durable_notes {
                     s.push_message(Message::system_note(note))?;
                 }
-                s.push_message(Message {
-                    role: Role::User,
-                    content: initial_content,
-                })?;
+                s.push_message(
+                    Message::new(Role::User, initial_content).with_provenance(provenance),
+                )?;
             }
             s.mark_checkpoint("user_turn")?;
         }
@@ -437,7 +492,6 @@ impl Agent {
         let mut halted_reason: Option<String> = None;
         let mut settled_normally = false;
         let mut consecutive_emergency_compactions: u32 = 0;
-        let mut last_compaction_turn: Option<u64> = None;
         let mut consecutive_stream_retries: u32 = 0;
         // The entry id announced for the reply being requested. A retry of the same request
         // (transient stream error, emergency compaction) announces it again, so the id a host
@@ -472,21 +526,27 @@ impl Agent {
                 sticky_guard.providers.push(Arc::clone(&active_provider));
             }
 
-            // Proactive cache-warm compaction (provider-grounded token count + cooldown), with
-            // late-threshold background handoff prefetching shortly before `trigger`.
+            // Proactive cache-warm compaction (provider-grounded token count + persisted cooldown),
+            // with late-threshold background handoff prefetching shortly before `trigger`.
             if eff_cfg.modules.compaction {
-                let (pre_est, msg_count) = {
+                let (pre_est, msg_count, turns_since) = {
                     let s = self.session.lock().await;
-                    (s.effective_context_tokens(), s.active_messages().len())
+                    (
+                        s.effective_context_tokens(),
+                        s.active_messages().len(),
+                        s.turns_since_last_compaction(),
+                    )
                 };
-                let current_turns = self.metrics.lock().await.turns;
-                let cooldown_ok = last_compaction_turn.is_none_or(|t| {
-                    current_turns.saturating_sub(t) >= eff_cfg.compaction_cooldown_turns
-                });
                 let trigger = effective_proactive_trigger(&eff_cfg);
+                let hard_trigger = hard_compaction_trigger(&eff_cfg);
+                let cooldown_ok = proactive_compaction_allowed(
+                    turns_since,
+                    eff_cfg.compaction_cooldown_turns,
+                    pre_est,
+                    hard_trigger,
+                );
                 if trigger > 0 && msg_count >= 10 && cooldown_ok {
                     if pre_est >= trigger {
-                        last_compaction_turn = Some(current_turns);
                         if self
                             .compact_with_mode(CompactionMode::Soft, cancel.clone())
                             .await?
@@ -766,7 +826,6 @@ impl Agent {
                             && consecutive_emergency_compactions < 1 =>
                     {
                         consecutive_emergency_compactions += 1;
-                        last_compaction_turn = Some(turn_num);
                         self.compact_with_mode(CompactionMode::EmergencyOverflow, cancel.clone())
                             .await?;
                         self.active_segment.lock().await.reset();
@@ -943,7 +1002,6 @@ impl Agent {
                 self.discard_eager_launches(eager_launches);
                 if self.config.modules.compaction && consecutive_emergency_compactions < 1 {
                     consecutive_emergency_compactions += 1;
-                    last_compaction_turn = Some(turn_num);
                     self.compact_with_mode(CompactionMode::EmergencyOverflow, cancel.clone())
                         .await?;
                     self.active_segment.lock().await.reset();
@@ -1012,7 +1070,6 @@ impl Agent {
                 });
                 self.session.lock().await.record_usage(turn_num, usage)?;
                 consecutive_emergency_compactions += 1;
-                last_compaction_turn = Some(turn_num);
                 self.compact_with_mode(CompactionMode::EmergencyOverflow, cancel.clone())
                     .await?;
                 self.active_segment.lock().await.reset();
@@ -1142,6 +1199,7 @@ impl Agent {
                     });
                     self.session.lock().await.push_message(Message {
                         role: Role::User,
+                        provenance: carnot_core::PromptProvenance::Directive,
                         content: recovery_blocks,
                     })?;
                     self.events.push(AgentEvent::TurnEnd {
@@ -1154,6 +1212,7 @@ impl Agent {
                 if !recovery_blocks.is_empty() {
                     self.session.lock().await.push_message(Message {
                         role: Role::User,
+                        provenance: carnot_core::PromptProvenance::Directive,
                         content: recovery_blocks,
                     })?;
                 }
@@ -1220,9 +1279,6 @@ impl Agent {
                 compacted_by_model = self
                     .execute_compact_call(call_id, tool_name, raw_input, &eff_cfg)
                     .await?;
-                if compacted_by_model {
-                    last_compaction_turn = Some(turn_num);
-                }
             } else if had_tools {
                 let (wrote, unknown_effects) = self.classify_turn_effects(&tool_calls);
                 self.execute_turn_tool_calls(turn_num, tool_calls, eager_launches, &cancel)
@@ -1465,7 +1521,6 @@ impl Agent {
                         let ctx_now = self.session.lock().await.effective_context_tokens();
                         let dense_threshold = (eff_cfg.context_window / 2).min(200_000);
                         if dense_threshold > 0 && ctx_now >= dense_threshold {
-                            last_compaction_turn = Some(turn_num);
                             self.compact_with_mode(
                                 CompactionMode::EmergencyOverflow,
                                 cancel.clone(),
@@ -1503,6 +1558,7 @@ impl Agent {
                         // One block per steer so resume re-pins them exactly as captured here.
                         self.session.lock().await.push_message(Message {
                             role: Role::User,
+                            provenance: carnot_core::PromptProvenance::Directive,
                             content: steers
                                 .iter()
                                 .map(|st| ContentBlock::Text {
@@ -1586,11 +1642,15 @@ impl Agent {
 
                 // Deliver next queued post-turn follow-up prompt (FIFO) only after current turn settled
                 let next_followup = self.pending_follow_ups.lock().await.pop_front();
-                if let Some(followup) = next_followup {
-                    pin_followup(&mut *self.user_instructions.lock().await, &followup);
+                if let Some((followup, followup_prov)) = next_followup {
+                    if !followup_prov.is_notice() {
+                        pin_followup(&mut *self.user_instructions.lock().await, &followup);
+                    }
                     {
                         let mut s = self.session.lock().await;
-                        s.push_message(Message::user_text(followup))?;
+                        s.push_message(
+                            Message::user_text(followup).with_provenance(followup_prov),
+                        )?;
                         s.mark_checkpoint("user_followup")?;
                     }
                     self.active_segment.lock().await.sensors.begin_prompt();

@@ -119,6 +119,10 @@ impl AnthropicProvider {
         // blocks, so BP3 lands on the checkpoint's own last block even after later merges.
         let mut wire_messages: Vec<(String, Vec<Value>, Option<usize>)> =
             Vec::with_capacity(req.messages.len());
+        // Block count of `wire_messages[0]` right after `req.messages[0]` is encoded, so BP2 stays
+        // pinned on the Turn-1 head even when `req.messages[1]` (e.g. a post-compaction summary)
+        // merges into the same leading `user` wire message.
+        let mut turn1_head_end: Option<usize> = None;
 
         for (idx, msg) in req.messages.iter().enumerate() {
             let is_cp = req.checkpoint_index == Some(idx);
@@ -166,6 +170,7 @@ impl AnthropicProvider {
                 Role::System => unreachable!(),
             };
 
+            let merging_into_first = wire_messages.len() == 1;
             if let Some((prev_role, prev_blocks, prev_cp)) = wire_messages.last_mut()
                 && prev_role == role_str
             {
@@ -182,8 +187,13 @@ impl AnthropicProvider {
                         merged.into_iter().partition(is_tool_result);
                     prev_blocks.extend(trs);
                     prev_blocks.extend(others);
-                    if reorders && prev_cp.is_some() {
-                        *prev_cp = Some(prev_blocks.len());
+                    if reorders {
+                        if prev_cp.is_some() {
+                            *prev_cp = Some(prev_blocks.len());
+                        }
+                        if merging_into_first {
+                            turn1_head_end = None;
+                        }
                     }
                 } else {
                     prev_blocks.extend(blocks);
@@ -195,6 +205,9 @@ impl AnthropicProvider {
             }
             let cp_end = is_cp.then_some(blocks.len());
             wire_messages.push((role_str.into(), blocks, cp_end));
+            if idx == 0 && wire_messages.len() == 1 && role_str == "user" {
+                turn1_head_end = Some(wire_messages[0].1.len());
+            }
         }
 
         drop_unanswered_server_tool_uses(&mut wire_messages);
@@ -230,6 +243,12 @@ impl AnthropicProvider {
                         }),
                     );
                     moved_prefix_idx = Some(idx);
+                    if idx == 0 {
+                        turn1_head_end = turn1_head_end.map(|n| n + 1);
+                        if let Some(cp_end) = wire_messages[0].2.as_mut() {
+                            *cp_end += 1;
+                        }
+                    }
                 } else {
                     sys.push(json!({
                         "type": "text",
@@ -261,15 +280,41 @@ impl AnthropicProvider {
         let msg_count = wire_messages.len();
         // 4-slot monotonic TTL ladder (1h -> 1h -> 5m -> 5m in Hybrid, max 4 blocks total):
         //   BP1: system[0] (or moved static prompt in subscription mode) (`static_cc` = 1h)
-        //   BP2: messages[0] (`static_cc` = 1h) — covers Turn-1 (AGENTS.md + workspace-facts + goal)
-        //   BP3: end of the checkpoint message's own blocks (`conv_cc` = 5m), falling back to the
-        //        latest earlier message (>0) with an eligible non-thinking block
+        //   BP2: end of Turn-1 head in messages[0] (`static_cc` = 1h) — covers AGENTS.md +
+        //        workspace-facts + goal, staying pinned even when a compaction summary merges
+        //        into messages[0]
+        //   BP3: end of the checkpoint message's own blocks (`conv_cc` = 5m), including a
+        //        compaction summary merged after BP2 in messages[0], falling back to the latest
+        //        earlier message (>0) with an eligible non-thinking block
         //   BP4: rolling_bp_idx > 0 (`conv_cc` = 5m), falling back similarly if tail is thinking-only
-        let mut bp3_target: Option<(usize, usize)> = None;
-        if msg_count > 0 && !(req.skip_tail_cache_write && msg_count == 1) {
+        let mut bp2_end: Option<usize> = None;
+        if msg_count > 0 {
             let start = usize::from(moved_prefix_idx == Some(0));
             let len = wire_messages[0].1.len();
-            attach_bp_in_slice(&mut wire_messages[0].1, start, len, &static_cc);
+            let end = turn1_head_end.map_or(len, |n| n.min(len));
+            let skip_tail = req.skip_tail_cache_write && msg_count == 1;
+            if !(skip_tail && end == len)
+                && attach_bp_in_slice(&mut wire_messages[0].1, start, end, &static_cc)
+            {
+                bp2_end = Some(end);
+            } else if !skip_tail
+                && end < len
+                && attach_bp_in_slice(&mut wire_messages[0].1, start, len, &static_cc)
+            {
+                bp2_end = Some(len);
+            }
+        }
+        let mut bp3_target: Option<(usize, usize, usize)> = None;
+        if msg_count > 0
+            && let Some(end) = wire_messages[0].2
+        {
+            let start = bp2_end.unwrap_or_else(|| usize::from(moved_prefix_idx == Some(0)));
+            let len = wire_messages[0].1.len();
+            let end = end.min(len);
+            let cp_ok = end > start && (last_idx > 0 || !req.skip_tail_cache_write);
+            if cp_ok {
+                bp3_target = Some((0, start, end));
+            }
         }
         for (idx, (_, blocks, cp_end)) in wire_messages.iter().enumerate().skip(1) {
             let len = blocks.len();
@@ -283,13 +328,18 @@ impl AnthropicProvider {
                     true
                 };
                 if cp_ok {
-                    bp3_target = Some((idx, end));
+                    let start = usize::from(moved_prefix_idx == Some(idx));
+                    bp3_target = Some((idx, start, end));
                 }
             }
         }
-        if let Some((cp_idx, end)) = bp3_target {
-            let start = usize::from(moved_prefix_idx == Some(cp_idx));
-            if !attach_bp_in_slice(&mut wire_messages[cp_idx].1, start, end, &conv_cc) {
+        let mut bp3_msg0_end: Option<usize> = None;
+        if let Some((cp_idx, start, end)) = bp3_target {
+            if attach_bp_in_slice(&mut wire_messages[cp_idx].1, start, end, &conv_cc) {
+                if cp_idx == 0 {
+                    bp3_msg0_end = Some(end);
+                }
+            } else {
                 for fallback in (1..cp_idx).rev() {
                     let fb_start = usize::from(moved_prefix_idx == Some(fallback));
                     let fb_len = wire_messages[fallback].1.len();
@@ -304,14 +354,22 @@ impl AnthropicProvider {
                 }
             }
         }
-        if let Some(r_idx) = rolling_bp_idx
-            && r_idx > 0
-        {
-            for idx in (1..=r_idx).rev() {
-                let start = usize::from(moved_prefix_idx == Some(idx));
-                let len = wire_messages[idx].1.len();
-                if attach_bp_in_slice(&mut wire_messages[idx].1, start, len, &conv_cc) {
-                    break;
+        if let Some(r_idx) = rolling_bp_idx {
+            if r_idx > 0 {
+                for idx in (1..=r_idx).rev() {
+                    let start = usize::from(moved_prefix_idx == Some(idx));
+                    let len = wire_messages[idx].1.len();
+                    if attach_bp_in_slice(&mut wire_messages[idx].1, start, len, &conv_cc) {
+                        break;
+                    }
+                }
+            } else if msg_count > 0 && !req.skip_tail_cache_write {
+                let start = bp3_msg0_end
+                    .or(bp2_end)
+                    .unwrap_or_else(|| usize::from(moved_prefix_idx == Some(0)));
+                let len = wire_messages[0].1.len();
+                if start < len {
+                    attach_bp_in_slice(&mut wire_messages[0].1, start, len, &conv_cc);
                 }
             }
         }

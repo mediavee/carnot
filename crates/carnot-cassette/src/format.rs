@@ -523,6 +523,7 @@ pub(crate) fn redact_message(msg: &Message, enabled: bool) -> Message {
     Message {
         role: msg.role,
         content,
+        provenance: msg.provenance,
     }
 }
 

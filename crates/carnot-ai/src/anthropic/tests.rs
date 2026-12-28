@@ -14,6 +14,7 @@ fn places_four_cache_breakpoints_and_skips_thinking_blocks() {
         Message::system_note("receipt"),
         Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::Thinking {
                 thinking: "plan".into(),
                 signature: Some("sig-1".into()),
@@ -125,6 +126,7 @@ fn exhaustive_cache_control_invariants_never_violate_anthropic_rules() {
         Arc::new(Message::user_text("turn 1 AGENTS.md + workspace facts")),
         Arc::new(Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::Thinking {
                     thinking: "plan".into(),
@@ -147,6 +149,7 @@ fn exhaustive_cache_control_invariants_never_violate_anthropic_rules() {
         }),
         Arc::new(Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::ToolResult {
                 tool_use_id: "tu_1".into(),
                 content: vec![ToolResultBlock::text("fn main() {}")],
@@ -158,6 +161,7 @@ fn exhaustive_cache_control_invariants_never_violate_anthropic_rules() {
         Arc::new(Message::user_text("follow-up user turn")),
         Arc::new(Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::Opaque {
                     raw: json!({"type": "redacted_thinking", "data": "abc"}),
@@ -576,6 +580,7 @@ fn ephemeral_tail_notes_join_a_trailing_system_turn() {
             Arc::new(Message::user_text("goal")),
             Arc::new(Message {
                 role: Role::Assistant,
+                provenance: carnot_core::PromptProvenance::Directive,
                 content: vec![ContentBlock::ToolUse {
                     id: "tu_1".into(),
                     name: "Read".into(),
@@ -587,6 +592,7 @@ fn ephemeral_tail_notes_join_a_trailing_system_turn() {
             }),
             Arc::new(Message {
                 role: Role::User,
+                provenance: carnot_core::PromptProvenance::Directive,
                 content: vec![ContentBlock::ToolResult {
                     tool_use_id: "tu_1".into(),
                     content: vec![ToolResultBlock::text("ok")],
@@ -635,6 +641,7 @@ fn unanswered_server_tool_use_is_not_replayed() {
             Arc::new(Message::user_text("go")),
             Arc::new(Message {
                 role: Role::Assistant,
+                provenance: carnot_core::PromptProvenance::Directive,
                 content: vec![
                     server_use("srvtoolu_answered"),
                     ContentBlock::Opaque {
@@ -658,6 +665,7 @@ fn unanswered_server_tool_use_is_not_replayed() {
             }),
             Arc::new(Message {
                 role: Role::User,
+                provenance: carnot_core::PromptProvenance::Directive,
                 content: vec![ContentBlock::ToolResult {
                     tool_use_id: "toolu_1".into(),
                     content: vec![ToolResultBlock::text("ok")],
@@ -733,12 +741,14 @@ fn server_call_answered_in_a_later_assistant_message_is_kept() {
         Message::user_text("go"),
         Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![opaque(
                 json!({"type": "server_tool_use", "id": "srvtoolu_paused", "name": "web_search", "input": {}}),
             )],
         },
         Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 opaque(
                     json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_paused", "content": []}),
@@ -763,6 +773,7 @@ fn pending_server_call_in_the_last_message_is_kept() {
         Message::user_text("go"),
         Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 ContentBlock::Text {
                     text: "searching".into(),
@@ -815,6 +826,7 @@ fn wire_hook_relocates_static_prompt_and_preserves_4slot_cache_ladder() {
             Arc::new(Message::user_text("hello hook")),
             Arc::new(Message {
                 role: Role::Assistant,
+                provenance: carnot_core::PromptProvenance::Directive,
                 content: vec![ContentBlock::ToolUse {
                     id: "toolu_1".into(),
                     name: "read".into(),
@@ -887,6 +899,7 @@ fn tool_turn(id: &str) -> [Message; 2] {
     [
         Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::ToolUse {
                 id: id.into(),
                 name: "Read".into(),
@@ -898,6 +911,7 @@ fn tool_turn(id: &str) -> [Message; 2] {
         },
         Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::ToolResult {
                 tool_use_id: id.into(),
                 content: vec![ToolResultBlock::text("ok")],
@@ -972,6 +986,7 @@ fn bp3_and_bp4_fall_back_when_target_has_no_cacheable_blocks() {
         Message::user_text("step 1 user"),
         Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::Thinking {
                 thinking: "unsigned".into(),
                 signature: None,
@@ -981,6 +996,7 @@ fn bp3_and_bp4_fall_back_when_target_has_no_cacheable_blocks() {
         Message::user_text("step 2 user"),
         Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::Thinking {
                 thinking: "signed only".into(),
                 signature: Some("sig-1".into()),
@@ -1042,6 +1058,7 @@ fn blank_text_blocks_are_not_replayed() {
         Message::user_text("go"),
         Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![text("before "), text(""), text(" \n"), text("after")],
         },
         Message::user_text("next"),
@@ -1063,6 +1080,7 @@ fn searched_request(checkpoint_index: Option<usize>) -> ProviderRequest {
         Message::user_text("go"),
         Message {
             role: Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 opaque(json!({
                     "type": "server_tool_use",
@@ -1169,4 +1187,131 @@ async fn rejections_unrelated_to_searches_are_not_retried() {
         );
         assert_eq!(captured.lock().expect("captured").len(), 1);
     }
+}
+
+#[test]
+fn bp2_stays_pinned_on_turn1_head_when_compaction_summary_merges_into_messages_zero() {
+    let p = AnthropicProvider::new("test-key".into());
+    let mut req = server_call_request(vec![
+        Message {
+            role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
+            content: vec![
+                ContentBlock::Text {
+                    text: "[project-instructions]\nlarge CLAUDE.md".into(),
+                },
+                ContentBlock::Text {
+                    text: "initial goal".into(),
+                },
+            ],
+        },
+        Message::user_text("[carnot:compaction mode=soft]\nsummary text"),
+        Message::assistant_text("continuing work"),
+        Message::user_text("next step"),
+    ]);
+    req.cache_ttl = CacheTtl::Hybrid;
+    req.checkpoint_index = Some(1);
+
+    let body = p.build_body(&req);
+    let msgs = body["messages"].as_array().expect("messages");
+    assert_eq!(msgs.len(), 3, "Turn-1 and summary merge into messages[0]");
+
+    let m0 = msgs[0]["content"].as_array().expect("m0 blocks");
+    assert_eq!(m0.len(), 3);
+    assert!(m0[0].get("cache_control").is_none());
+    assert_eq!(
+        m0[1]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"}),
+        "BP2 must stay pinned on Turn-1 head's last block with 1h TTL"
+    );
+    assert_eq!(
+        m0[2]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "5m"}),
+        "BP3 must land on the merged compaction summary with 5m TTL"
+    );
+    assert_eq!(
+        msgs[2]["content"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "5m"}),
+        "BP4 must land on the rolling tail with 5m TTL"
+    );
+
+    let total_bps: usize = body["system"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(
+            msgs.iter()
+                .flat_map(|m| m["content"].as_array().into_iter().flatten()),
+        )
+        .filter(|b| b.get("cache_control").is_some())
+        .count();
+    assert_eq!(total_bps, 4, "must stay within Anthropic's 4-BP limit");
+}
+
+#[test]
+fn merged_messages_zero_handles_empty_tail_user_tail_and_skip_tail_write() {
+    let p = AnthropicProvider::new("test-key".into());
+
+    // Case A: kept_tail_count == 0 (Turn-1 + Summary only)
+    let mut empty_tail = server_call_request(vec![
+        Message::user_text("turn 1 head"),
+        Message::user_text("[carnot:compaction mode=soft]\nsummary"),
+    ]);
+    empty_tail.cache_ttl = CacheTtl::Hybrid;
+    empty_tail.checkpoint_index = Some(1);
+    let body_a = p.build_body(&empty_tail);
+    let m0_a = body_a["messages"][0]["content"].as_array().expect("m0_a");
+    assert_eq!(m0_a.len(), 2);
+    assert_eq!(
+        m0_a[0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
+    assert_eq!(
+        m0_a[1]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "5m"})
+    );
+
+    // Case B: Turn-1 + Summary + UserTail all merged into messages[0] -> BP2 + BP3 + BP4
+    let mut user_tail = server_call_request(vec![
+        Message::user_text("turn 1 head"),
+        Message::user_text("[carnot:compaction mode=soft]\nsummary"),
+        Message::user_text("fresh user follow-up"),
+    ]);
+    user_tail.cache_ttl = CacheTtl::Hybrid;
+    user_tail.checkpoint_index = Some(1);
+    let body_b = p.build_body(&user_tail);
+    let m0_b = body_b["messages"][0]["content"].as_array().expect("m0_b");
+    assert_eq!(m0_b.len(), 3);
+    assert_eq!(
+        m0_b[0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
+    assert_eq!(
+        m0_b[1]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "5m"})
+    );
+    assert_eq!(
+        m0_b[2]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "5m"})
+    );
+
+    // Case C: skip_tail_cache_write on merged [Turn-1, SideQuestion] keeps BP2 on Turn-1 only
+    let mut skip_tail = server_call_request(vec![
+        Message::user_text("turn 1 head"),
+        Message::user_text("ephemeral side question"),
+    ]);
+    skip_tail.cache_ttl = CacheTtl::Hybrid;
+    skip_tail.skip_tail_cache_write = true;
+    let body_c = p.build_body(&skip_tail);
+    let m0_c = body_c["messages"][0]["content"].as_array().expect("m0_c");
+    assert_eq!(m0_c.len(), 2);
+    assert_eq!(
+        m0_c[0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"}),
+        "BP2 should still read the cached Turn-1 head"
+    );
+    assert!(
+        m0_c[1].get("cache_control").is_none(),
+        "uncached tail block must not get cache_control when skip_tail_cache_write is set"
+    );
 }

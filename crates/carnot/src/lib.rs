@@ -15,8 +15,9 @@
 //! ```
 
 pub use carnot_agent::{
-    Agent, COMPACT_TOOL_NAME, EventLog, EventStream, PromptInspection, PromptLayerFootprint,
-    READ_TRANSCRIPT_TOOL_NAME, RunOutcome, SideQuestionOutcome, ToolFootprint,
+    Agent, COMPACT_TOOL_NAME, CompactionMode, EventLog, EventStream, PromptInspection,
+    PromptLayerFootprint, READ_TRANSCRIPT_TOOL_NAME, RunOutcome, SideQuestionOutcome,
+    ToolFootprint,
 };
 pub use carnot_ai::{
     Provider,
@@ -52,9 +53,9 @@ pub use carnot_cassette::{
 pub use carnot_core::{
     AgentEvent, CacheTtl, CarnotConfig, CarnotError, ContentBlock, ContextBreakdown,
     EgressProxyConfig, EventEnvelope, Message, ModelPricing, ModuleSwitches, NativeWebConfig,
-    Profile, ProviderWebCapabilities, RateLimitWindow, ReasoningEffort, Result, SessionMetrics,
-    StopReason, ToolEffects, ToolOutput, ToolSpec, Usage, UserQuestion, UserQuestionAnswer,
-    UserQuestionOption, canonicalize_json, display, fsutil,
+    Profile, PromptProvenance, ProviderWebCapabilities, RateLimitWindow, ReasoningEffort, Result,
+    SessionMetrics, StopReason, ToolEffects, ToolOutput, ToolSpec, Usage, UserQuestion,
+    UserQuestionAnswer, UserQuestionOption, canonicalize_json, display, fsutil,
 };
 pub use carnot_ext::{
     BoundaryAction, CompactionHookAction, CompactionHookContext, GoalController, Module,

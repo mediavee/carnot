@@ -128,6 +128,7 @@ mod tests {
     fn oversized_tool_result_image_is_scaled_to_the_edge_limit() {
         let mut message = Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::ToolResult {
                 tool_use_id: "tu_1".into(),
                 content: vec![ToolResultBlock::Image {
@@ -157,6 +158,7 @@ mod tests {
         let original = png(64, 48);
         let mut message = Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::Image {
                 media_type: "image/png".into(),
                 data_base64: original.clone(),
@@ -199,6 +201,7 @@ mod tests {
         let original = noisy_png(600, 400, u8::MAX);
         let mut message = Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::ToolResult {
                 tool_use_id: "t1".into(),
                 content: vec![ToolResultBlock::Image {
@@ -228,6 +231,7 @@ mod tests {
         let original = noisy_png(600, 400, 128);
         let mut message = Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::Image {
                 media_type: "image/png".into(),
                 data_base64: original.clone(),

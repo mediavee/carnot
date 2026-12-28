@@ -1,13 +1,16 @@
 //! Session management, forking, steering/follow-up queues, model/effort configuration,
 //! manual compaction, and gated tool invocation helpers on [`Agent`].
 
-use crate::compaction::{CompactionMode, execute_compaction, hydrate_anchors_from_session};
+use crate::compaction::{
+    CompactionMode, execute_compaction, hard_compaction_trigger, hydrate_anchors_from_session,
+    proactive_compaction_allowed,
+};
 use crate::context::{clip_utf8_preview, last_date_tag_in_messages};
 use crate::{Agent, EventLog, EventStream, ForkSnapshot, add_cost_micros, tool_search};
 use carnot_ai::Provider;
 use carnot_core::{
-    AgentEvent, CacheTtl, CarnotConfig, CarnotError, ContextBreakdown, Message, ReasoningEffort,
-    Result, SessionMetrics, ToolOutput, ToolSpec,
+    AgentEvent, CacheTtl, CarnotConfig, CarnotError, ContextBreakdown, Message, PromptProvenance,
+    ReasoningEffort, Result, SessionMetrics, ToolOutput, ToolSpec,
 };
 use carnot_ext::{PermissionBroker, UserQuestionBroker};
 use carnot_session::SessionStore;
@@ -252,10 +255,21 @@ impl Agent {
     /// Pops one queued steer or follow-up message if present (used by worker lifecycle loops so
     /// messages queued right as a turn finishes are never stranded while transitioning to idle).
     pub async fn take_pending_wakeup(&self) -> Option<String> {
+        self.take_pending_wakeup_with_provenance()
+            .await
+            .map(|(text, _)| text)
+    }
+
+    /// Pops one queued steer or follow-up together with its [`PromptProvenance`] (steers are
+    /// always `Directive`; follow-ups retain whatever provenance the caller queued).
+    pub async fn take_pending_wakeup_with_provenance(&self) -> Option<(String, PromptProvenance)> {
         {
             let mut steers = self.pending_steers.lock().await;
             if !steers.is_empty() {
-                return Some(std::mem::take(&mut *steers).join("\n"));
+                return Some((
+                    std::mem::take(&mut *steers).join("\n"),
+                    PromptProvenance::Directive,
+                ));
             }
         }
         self.pending_follow_ups.lock().await.pop_front()
@@ -438,9 +452,23 @@ impl Agent {
     /// Queues a post-turn follow-up prompt delivered ONLY after the current turn settles
     /// (unlike `steer()`, which interrupts mid-turn right after the next tool batch).
     pub async fn follow_up(&self, message: impl Into<String>) {
+        self.follow_up_with_provenance(message, PromptProvenance::Directive)
+            .await;
+    }
+
+    /// Queues a post-turn follow-up prompt with explicit [`PromptProvenance`] (`Notice` wakes
+    /// run as ordinary user turns without entering `[carnot:user-followups]`).
+    pub async fn follow_up_with_provenance(
+        &self,
+        message: impl Into<String>,
+        provenance: PromptProvenance,
+    ) {
         let msg = message.into();
         if !msg.trim().is_empty() {
-            self.pending_follow_ups.lock().await.push_back(msg);
+            self.pending_follow_ups
+                .lock()
+                .await
+                .push_back((msg, provenance));
         }
     }
 
@@ -818,14 +846,46 @@ impl Agent {
     /// Manually compacts the active session with an optional caller focus instruction
     /// (e.g. `/compact preserve SQL migration schema and failing test output`).
     pub async fn compact_now_with_focus(&self, focus: Option<&str>) -> Result<(u64, u64, bool)> {
+        let (before, after, semantic, _) = self
+            .compact_with_focus_and_mode(focus, CompactionMode::Manual)
+            .await?;
+        Ok((before, after, semantic))
+    }
+
+    /// Compacts the active session in `Manual` (always attempts compaction) or `Soft` mode
+    /// (honors the persisted compaction cooldown unless context has reached the hard trigger).
+    /// Returns `(tokens_before, tokens_after, used_semantic_llm, applied)`.
+    pub async fn compact_with_focus_and_mode(
+        &self,
+        focus: Option<&str>,
+        mode: CompactionMode,
+    ) -> Result<(u64, u64, bool, bool)> {
         let _run_guard = self.run_lock.lock().await;
         let (eff_cfg, eff_provider) = self.effective_config_and_provider().await;
+        if mode == CompactionMode::Soft {
+            let (pre_est, turns_since) = {
+                let s = self.session.lock().await;
+                (
+                    s.effective_context_tokens(),
+                    s.turns_since_last_compaction(),
+                )
+            };
+            let hard_trigger = hard_compaction_trigger(&eff_cfg);
+            if !proactive_compaction_allowed(
+                turns_since,
+                eff_cfg.compaction_cooldown_turns,
+                pre_est,
+                hard_trigger,
+            ) {
+                return Ok((pre_est, pre_est, false, false));
+            }
+        }
         let seg_snapshot = {
             let g = self.active_segment.lock().await;
             g.clone()
         };
         let outcome = execute_compaction(
-            CompactionMode::Manual,
+            mode,
             &eff_cfg,
             &eff_provider,
             &self.tools,
@@ -850,6 +910,7 @@ impl Agent {
             outcome.tokens_before,
             outcome.tokens_after,
             outcome.used_semantic_llm,
+            outcome.applied,
         ))
     }
 }

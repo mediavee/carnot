@@ -773,6 +773,7 @@ mod tests {
                 Arc::new(Message::user_text("inspect main.rs")),
                 Arc::new(Message {
                     role: Role::Assistant,
+                    provenance: carnot_core::PromptProvenance::Directive,
                     content: vec![
                         ContentBlock::Opaque {
                             raw: json!({"type": "reasoning", "id": "rs_same", "encrypted_content": "enc_ok"}),
@@ -794,6 +795,7 @@ mod tests {
                 }),
                 Arc::new(Message {
                     role: Role::User,
+                    provenance: carnot_core::PromptProvenance::Directive,
                     content: vec![ContentBlock::ToolResult {
                         tool_use_id: "call_1".into(),
                         content: vec![ToolResultBlock::text("fn main() {}")],

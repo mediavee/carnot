@@ -478,6 +478,7 @@ mod tests {
         store2
             .push_message(Message {
                 role: Role::Assistant,
+                provenance: carnot_core::PromptProvenance::Directive,
                 content: vec![ContentBlock::ToolUse {
                     id: "tc_deep".into(),
                     name: "Bash".into(),

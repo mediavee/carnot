@@ -362,6 +362,7 @@ impl Agent {
 
         self.session.lock().await.push_message(Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: result_blocks,
         })?;
 
@@ -395,6 +396,7 @@ impl Agent {
         });
         let tool_result = |text: &str, is_error: bool| Message {
             role: Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![ContentBlock::ToolResult {
                 tool_use_id: call_id.to_string(),
                 content: vec![ToolResultBlock::text(text)],

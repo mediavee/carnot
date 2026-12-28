@@ -671,6 +671,7 @@ async fn read_truncating_long_lines_blocks_line_range_edit_but_allows_untruncate
     let msgs = vec![
         Arc::new(carnot_core::Message {
             role: carnot_core::Role::Assistant,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 carnot_core::ContentBlock::ToolUse {
                     id: "r1".into(),
@@ -692,6 +693,7 @@ async fn read_truncating_long_lines_blocks_line_range_edit_but_allows_untruncate
         }),
         Arc::new(carnot_core::Message {
             role: carnot_core::Role::User,
+            provenance: carnot_core::PromptProvenance::Directive,
             content: vec![
                 carnot_core::ContentBlock::ToolResult {
                     tool_use_id: "r1".into(),
