@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-28
+
+### Performance
+- Preserve Anthropic cache breakpoint 2 (`1h` in `Hybrid`) on the stable Turn-1 head across compaction consecutive-user merges, placing breakpoint 3 (`5m`) on the merged compaction summary instead of rewriting Turn 1 on every compaction (#55).
+- Persist `turns_since_last_compaction` in `SessionManager` so compaction cooldown survives process restarts and RPC reconnects, and add `mode: "soft"` to RPC `compact` so maintenance compactions respect cooldown unless at or above the hard trigger (#55).
+
+### Features
+- Add `PromptProvenance::{Directive, Notice}` to `Message` and optional `provenance` on RPC `prompt`/`follow_up` so non-directive machine wakes are excluded from anchored objectives and user follow-up extraction (#55).
 ## [0.2.5] - 2026-12-28
 
 ### Features
