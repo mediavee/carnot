@@ -9,33 +9,49 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
 
 jobs:
-  check:
-    name: Format, Clippy & Rustdoc
+  changes:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+      full: ${{ steps.diff.outputs.full }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
-      - name: Decide matrix scope
-        id: scope
+      - id: diff
         shell: bash
         run: |
+          set -euo pipefail
+          code=true
           full=true
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
-            paths=$(git diff --name-only --no-renames HEAD^1 HEAD) &&
-            ! grep -qE '(^|/)Cargo\.(toml|lock)$|^\.github/workflows/ci\.yml$' <<<"$paths"; then
-            full=false
+            paths=$(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD --) && [[ -n "$paths" ]]; then
+            if ! grep -qvE '^(docs/|\.github/ISSUE_TEMPLATE/|LICENSE)|\.md$' <<<"$paths"; then
+              code=false
+              full=false
+            elif ! grep -qE '(^|/)Cargo\.(toml|lock)$|^\.github/workflows/ci\.yml$|^crates/carnot-sandbox/' <<<"$paths"; then
+              full=false
+            fi
           fi
-          echo "full=$full" | tee -a "$GITHUB_OUTPUT"
+          printf 'code=%s\nfull=%s\n' "$code" "$full" | tee -a "$GITHUB_OUTPUT"
+
+  check:
+    name: Format, Clippy & Rustdoc
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -50,7 +66,7 @@ jobs:
           cargo check -p carnot-tools --no-default-features
           cargo check -p carnot-cli --no-default-features
       - name: Clippy default
-        if: steps.scope.outputs.full == 'true'
+        if: needs.changes.outputs.full == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy all-features (core + all extensions)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -67,6 +83,8 @@ jobs:
 
   msrv:
     name: MSRV (Rust 1.90)
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -82,6 +100,8 @@ jobs:
   windows:
     # Compile-only gate: Windows has no native OS sandbox backend yet (requires --no-sandbox at runtime).
     name: Windows compile check (no OS sandbox)
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -96,41 +116,30 @@ jobs:
 
   test:
     name: Test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ needs.changes.outputs.full == 'true' && fromJSON('["ubuntu-latest","macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-      - name: Decide matrix scope
-        id: scope
-        shell: bash
-        run: |
-          full=true
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
-            paths=$(git diff --name-only --no-renames HEAD^1 HEAD) &&
-            ! grep -qE '(^|/)Cargo\.(toml|lock)$|^\.github/workflows/ci\.yml$' <<<"$paths"; then
-            full=false
-          fi
-          echo "full=$full" | tee -a "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
       - name: Run workspace test suite (default features)
-        if: steps.scope.outputs.full == 'true'
+        if: needs.changes.outputs.full == 'true'
         run: cargo test --workspace
       - name: Run workspace test suite (all features)
         run: cargo test --workspace --all-features
       - name: Prefix invariance, doctor & Python SDK RPC smoke test
         shell: bash
         env:
-          FULL_MATRIX: ${{ steps.scope.outputs.full }}
+          FULL_MATRIX: ${{ needs.changes.outputs.full }}
         run: |
           set -euo pipefail
           if [[ "$FULL_MATRIX" == true || ! -x ./target/debug/carnot ]]; then
