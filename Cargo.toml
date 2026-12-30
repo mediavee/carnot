@@ -105,6 +105,7 @@ regex = "1.13"
 regex-syntax = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "http2", "gzip"] }
 rustix = { version = "1.1", default-features = false, features = ["std", "process", "fs"] }
+saphyr-parser = "0.5"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 similar = "3.2"
