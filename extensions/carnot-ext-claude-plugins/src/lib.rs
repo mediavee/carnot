@@ -780,4 +780,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&plug);
     }
+
+    #[test]
+    fn plugin_block_descriptions_stay_on_one_catalogue_line() {
+        let ws = std::env::temp_dir();
+        let plug = ws.join(format!("carnot-cc-folded-{}", uuid::Uuid::new_v4()));
+        for (file, name) in [
+            ("skills/modernize/SKILL.md", "modernize"),
+            ("commands/audit.md", "audit"),
+            ("agents/reviewer.md", "reviewer"),
+        ] {
+            let path = plug.join(file);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(
+                path,
+                format!("---\nname: {name}\ndescription: >-\n  Modernize \"old\"\n  code.\n---\n"),
+            )
+            .expect("write");
+        }
+
+        let module = ClaudePluginsModule::load(
+            &ws,
+            &ClaudePluginsConfig {
+                plugin_dirs: vec![plug.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("load plugin");
+        let catalog = module.format_turn1_catalog().expect("catalog");
+        for name in ["modernize", "audit", "reviewer"] {
+            let entry = format!("`{name}` — Modernize \"old\" code. (Read `");
+            assert!(catalog.contains(&entry), "{catalog}");
+        }
+
+        let _ = std::fs::remove_dir_all(&plug);
+    }
 }

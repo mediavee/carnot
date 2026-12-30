@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixes
+- Decode the `name` and `description` of skill, command and agent frontmatter as YAML in the Turn-1 catalogues (`--skills-dir`, `--claude-plugin`): folded and literal blocks, multi-line values, quotes and escapes now show their text on one line instead of `>-`, `\"` or a clipped apostrophe, and nested keys no longer replace the top-level ones. Headers that are not valid YAML still load.
+
 ## [0.2.6] - 2026-12-28
 
 ### Performance

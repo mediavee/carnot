@@ -646,6 +646,47 @@ mod tests {
     }
 
     #[test]
+    fn agent_skill_block_descriptions_stay_on_one_catalogue_line() {
+        let root = std::env::temp_dir().join(format!("carnot-folded-{}", uuid::Uuid::new_v4()));
+        for (dir, header) in [
+            (
+                "a",
+                "name: folded\ndescription: >-\n  Modernize \"old\"\n  code.".to_string(),
+            ),
+            (
+                "b",
+                "name: literal\ndescription: |\n  One.\n  - two".to_string(),
+            ),
+            (
+                "c",
+                format!("name: long\ndescription: >-\n  {}", "word\n  ".repeat(60)),
+            ),
+        ] {
+            fs::create_dir_all(root.join(dir)).expect("mkdir");
+            fs::write(
+                root.join(dir).join("SKILL.md"),
+                format!("---\n{header}\n---\n# Body\n"),
+            )
+            .expect("write");
+        }
+
+        let found = discover_agent_skills(Path::new("/nonexistent"), std::slice::from_ref(&root));
+        let desc = |name: &str| {
+            let skill = found.iter().find(|(n, ..)| n == name);
+            skill.map(|(_, _, desc)| desc.as_str()).expect(name)
+        };
+        assert_eq!(desc("folded"), "Modernize \"old\" code.");
+        assert_eq!(desc("literal"), "One. - two");
+        assert_eq!(
+            desc("long").len(),
+            180,
+            "the description budget still applies"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn worktree_specific_facts_come_last() {
         let base = std::env::temp_dir().join(format!("carnot-order-{}", uuid::Uuid::new_v4()));
         let facts_for = |name: &str| {
